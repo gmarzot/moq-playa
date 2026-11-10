@@ -505,8 +505,7 @@ describe('MediaPublisher — LOC Video Config', () => {
 describe('MediaPublisher — self-describing LOC objects', () => {
   const wall = 1_700_000_000_000_000;
   const selfDescribing = { videoCodec: 'avc1.42001f', audioCodec: 'opus', audioConfig: new Uint8Array([1, 2]) };
-  const codecOf = (h: ReturnType<typeof parseLocHeaders>) =>
-    new TextDecoder().decode(h.unknown?.get(0x11n) as Uint8Array);
+  const codecOf = (h: ReturnType<typeof parseLocHeaders>) => h.codecString;
 
   it.each([16, 18] as const)('draft-%i video and audio carry a wall-clock Timestamp and codec string', async (draft) => {
     const conn = recordingConnection();
@@ -519,6 +518,8 @@ describe('MediaPublisher — self-describing LOC objects', () => {
     const profile = { wireProfile: locWireProfileForDraft(draft) };
     const [video, audio] = [1, 2].map((tag) =>
       parseLocHeaders(conn.sends.find((s) => s.payload[0] === tag)!.extensions!, profile));
+    expect(video!.version).toBe(5);
+    expect(audio!.version).toBe(5);
     expect(video!.timescale).toBeUndefined();
     expect(video!.captureTimestamp).toBe(BigInt(wall));
     expect(codecOf(video!)).toBe('avc1.42001f');
@@ -554,7 +555,7 @@ describe('MediaPublisher — self-describing LOC objects', () => {
     await settle();
     const headers = parseLocHeaders(conn.sends[0]!.extensions!, { wireProfile: locWireProfileForDraft(16) });
     expect(headers.timescale).toBeUndefined();
-    expect(headers.unknown?.has(0x11n)).toBeFalsy();
+    expect(headers.codecString).toBeUndefined();
   });
 });
 

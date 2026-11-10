@@ -187,8 +187,9 @@ export interface MediaPublisherOptions {
   packaging?: 'loc' | 'cmaf' | 'locmaf';
   /**
    * LOC objects for receivers without a catalog: each also carries the codec
-   * string (0x11, not in LOC-04) and the audio config; video keeps its video
-   * config. Timestamps stay wall clock (no Timescale, LOC-04 §2.3.1.1).
+   * string (LOC-05 Codec String, so the objects are LOC-05) and the audio
+   * config; video keeps its video config. Timestamps stay wall clock (no
+   * Timescale, LOC-04 §2.3.1.1).
    * With CMAF packaging, the CMAF header (init segment) instead rides the first
    * object of a group, at most once a second per track.
    */
@@ -214,8 +215,6 @@ export interface MediaPublisherOptions {
 /** Drafts whose wire behavior this publisher implements explicitly. */
 const SUPPORTED_DRAFTS: readonly DraftVersion[] = [14, 16, 18, 22];
 
-/** Codec string property (proposed for LOC; odd id, bytes). */
-const LOC_PROP_CODECSTRING = 0x11n;
 const MICROS_PER_SECOND = 1_000_000n;
 /** Shortest gap between in-band CMAF headers on one track. */
 const CMAF_HEADER_REPEAT_US = 1_000_000n;
@@ -1047,16 +1046,15 @@ export class MediaPublisher {
   }
 
   /** Draft 18 and later give LOC-01's 0x02/0x04 Track scope, so they carry LOC-04's ids;
-   *  self-describing objects use LOC-04's ids on every draft. */
-  private locOptions(): { wireProfile: ReturnType<typeof locWireProfileForDraft>; locVersion: 1 | 4 } {
-    const locVersion = isRequestStreamDraft(this.draft) || this.selfDescribing || this.locTimescale ? 4 : 1;
+   *  self-describing objects carry the LOC-05 Codec String on every draft. */
+  private locOptions(): { wireProfile: ReturnType<typeof locWireProfileForDraft>; locVersion: 1 | 4 | 5 } {
+    const locVersion = this.selfDescribing ? 5 : isRequestStreamDraft(this.draft) || this.locTimescale ? 4 : 1;
     return { wireProfile: locWireProfileForDraft(this.draft), locVersion };
   }
 
   /** Capture time (with Timescale if asked), plus the codec string on a self-describing object. */
   private timing(captureUs: bigint, codec: string | undefined): LocHeaders {
-    const codecString = this.selfDescribing && codec !== undefined
-      ? { unknown: new Map([[LOC_PROP_CODECSTRING, new TextEncoder().encode(codec)]]) } : {};
+    const codecString = this.selfDescribing && codec !== undefined ? { codecString: codec } : {};
     return this.locTimescale
       ? { timestamp: captureUs, timescale: MICROS_PER_SECOND, ...codecString }
       : { captureTimestamp: captureUs, ...codecString };
