@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { PlaybackSample } from '../player-acceptance/assessment.mjs';
-import { abrReport, abrSwitch, assessSoak, catchUpReport, latencyReport, quietIntervals, recoveryReport } from './assess.mjs';
+import { abrReport, abrScore, abrSwitch, assessSoak, catchUpReport, latencyReport, netemRateKbit, quietIntervals, recoveryReport } from './assess.mjs';
 import { MttClient } from './mtt.mjs';
 
 const T0 = 1_000_000;
@@ -190,6 +190,38 @@ describe('player soak ABR ladder', () => {
     expect(assessSoak({ samples: s, ticks: t }).abr).toBeUndefined();
     const r = assessSoak({ samples: s, ticks: t, abrLog: [], startup: { clickedEpochMs: T0 - 3000 } });
     expect(r.abr).toMatchObject({ downshifts: 1, firstDownshiftS: 8 });
+  });
+
+  it('reads the rate of a netem spec', () => {
+    expect(netemRateKbit('delay 30ms rate 2200kbit limit 200')).toBe(2200);
+    expect(netemRateKbit('delay 30ms rate 3mbit limit 200')).toBe(3000);
+    expect(netemRateKbit('delay 20ms slot 20ms 450ms')).toBeNull();
+    expect(netemRateKbit(undefined)).toBeNull();
+  });
+
+  it('scores bitrate, switches, rebuffering and the time above a capacity timeline', () => {
+    const t = ticks(60, (s) => (s < 20 ? 4500 : s < 40 ? 2500 : 4500));
+    const capacity = [{ epochMs: 0, kbit: 8000 }, { epochMs: T0 + 10_000, kbit: 2200 }, { epochMs: T0 + 40_000, kbit: 8000 }];
+    const stall = [{ startEpochMs: T0 + 30_000, endEpochMs: T0 + 31_500 }];
+    // 221.75 Mbps·s over 57.5 s played of 59; 298 Mbps·s of capacity; 4500 over 2200 for 10 s, 2500 over it for 20 s.
+    expect(abrScore(t, stall, capacity)).toEqual({ meanMbps: 3.86, capacityMbps: 5.05, utilisation: 0.76, overCapacityS: 30,
+      switches: 2, switchedMbps: 4, rebufferS: 1.5, qoePerMin: 214.9 });
+    expect(abrScore(t)).toMatchObject({ capacityMbps: null, utilisation: null, overCapacityS: null, switches: 2 });
+    expect(abrScore(ticks(1, () => 4500))).toBeNull();
+  });
+
+  it('splits a tick interval at a capacity step inside it', () => {
+    const t = [0, 2000].map((ms) => ({ wallEpochMs: T0 + ms, stats: { bitrate: 4_500_000 } }));
+    expect(abrScore(t, [], [{ epochMs: 0, kbit: 8000 }, { epochMs: T0 + 1000, kbit: 1000 }]))
+      .toMatchObject({ capacityMbps: 4.5, overCapacityS: 1 });
+  });
+
+  it('adds the score to a ladder case, with utilisation when the profile sets a rate', () => {
+    const s = samples(40, () => ({}));
+    const t = ticks(10, () => 2500);
+    expect(assessSoak({ samples: s, ticks: t, abrLog: [] }).abr?.score).toMatchObject({ meanMbps: 2.5, capacityMbps: null });
+    expect(assessSoak({ samples: s, ticks: t, abrLog: [], capacity: [{ epochMs: 0, kbit: 3000 }] }).abr?.score)
+      .toMatchObject({ capacityMbps: 3, utilisation: 0.83, overCapacityS: 0 });
   });
 
   it('counts catch-up starts and time at a rate other than 1 from the page counters', () => {

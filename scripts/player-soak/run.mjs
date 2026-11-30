@@ -26,7 +26,7 @@ import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { chromium } from 'playwright';
 import { MttClient } from './mtt.mjs';
-import { assessSoak } from './assess.mjs';
+import { assessSoak, netemRateKbit } from './assess.mjs';
 import { prepareCamera } from './fixture.mjs';
 import { Impairment } from './impair.mjs';
 import { broadcasterPageQuery, playerPageQuery, variantProfile } from './pages.mjs';
@@ -200,6 +200,11 @@ async function playCase(browser, webUrl, c, impair = null) {
     const ticks = [];
     const disruptions = [];
     const events = [...(c.profile?.events ?? [])];
+    // Downlink rate steps, and the capacity timeline they give for the ABR score.
+    const trace = [...(c.profile?.trace ?? [])];
+    if (trace.length && !impair) throw new Error('a rate trace needs network shaping');
+    const startKbit = netemRateKbit(c.profile?.down ?? c.profile?.netem);
+    const capacity = startKbit === null ? [] : [{ epochMs: 0, kbit: startKbit }];
     const finishDisruption = async () => {
       const { stop, ...record } = active;
       await stop();
@@ -212,6 +217,11 @@ async function playCase(browser, webUrl, c, impair = null) {
     while (Date.now() < end) {
       await sleep(1000);
       if (active && Date.now() - active.startEpochMs >= active.plannedMs) await finishDisruption();
+      while (trace.length && Date.now() - observedAt >= trace[0].atS * 1000) {
+        const step = trace.shift();
+        await impair.apply({ down: step.down, up: c.profile.up });
+        capacity.push({ epochMs: Date.now(), kbit: netemRateKbit(step.down) });
+      }
       if (!active && events.length && Date.now() - observedAt >= events[0].atS * 1000) {
         active = await startDisruption(events.shift(), { impair, context, page });
         log(c.name, `${active.kind} for ${active.plannedMs} ms`);
@@ -237,7 +247,8 @@ async function playCase(browser, webUrl, c, impair = null) {
       ...(c.profileName ? { profile: c.profileName } : {}),
       ...(args['player-query'] ? { playerQuery: args['player-query'] } : {}),
       ...(publisherEnded ? { publisherEnded } : {}),
-      ...assessSoak({ samples, ticks, expected: c.expected, startup, disruptions, adverse: Boolean(c.profile), abrLog }) };
+      ...assessSoak({ samples, ticks, expected: c.expected, startup, disruptions, adverse: Boolean(c.profile), abrLog,
+        capacity: capacity.length ? capacity : null }) };
     await writeFile(join(dir, 'summary.json'), `${json(summary)}\n`);
     return summary;
   } catch (error) {
@@ -313,7 +324,7 @@ async function runLadders(browser, webUrl, cases, specs) {
     const names = plays.map((l) => `${l.profile}-${l.id}-${relay}-d${draft}`);
     let job;
     try {
-      const ttl = Math.ceil(plays.length * (minutes + 2) * 60) + 300;
+      const ttl = Math.ceil(plays.reduce((s, l) => s + (l.minutes ?? minutes) + 2, 0) * 60) + 300;
       job = await client.start({ namespace, relay, draft: relayInfo.publishDraft, mode: 'publish', ttl_s: ttl },
         { log: (m) => log(relay, namespace, m) });
       log(relay, `job ${job.id} ${job.joined ? 'joined' : 'started'}: ${job.namespace ?? namespace}`);
@@ -324,7 +335,7 @@ async function runLadders(browser, webUrl, cases, specs) {
         log(`profile ${l.profile}: shaping ${impair.addresses.join(', ')} on ${impair.dev}`);
         results.push(await playCase(browser, webUrl, { name: names[i], url: relayInfo.url,
           namespace: job.namespace ?? namespace, draft, packaging: l.packaging, expected: l.expected, profile,
-          profileName: l.profile, auto: l.auto, level: l.level, abr: true }, impair));
+          profileName: l.profile, auto: l.auto, level: l.level, minutes: l.minutes, abr: true }, impair));
         await impair.apply({});
       }
     } catch (error) {
@@ -483,6 +494,13 @@ const abrRow = (r) => {
     + `| ${pb.audioGaps.count} / ${pb.audioGaps.totalMs} / ${pb.audioGaps.p99Ms ?? '—'} | ${r.player?.audioUnderruns ?? '—'} `
     + `| ${latencyCell(r, 'video')} | ${latencyCell(r, 'audio')} |`;
 };
+const abrScoreRow = (r) => {
+  const s = r.abr.score;
+  if (!s) return `| ${r.name} | — | — | — | — | — | — |`;
+  const or = (v) => (v === null ? '—' : v);
+  return `| ${r.name} | ${s.meanMbps} / ${or(s.capacityMbps)} | ${or(s.utilisation)} | ${or(s.overCapacityS)} `
+    + `| ${s.switches} / ${s.switchedMbps} | ${s.rebufferS} | ${s.qoePerMin} |`;
+};
 const catchUpCell = (c) => (c ? `${c.rateUps} / ${(c.timeAtRateMs / 1000).toFixed(1)} s` : '—');
 const startupCell = (b) => (b ? [b.transportConnectedMs, b.setupCompleteMs, b.catalogReceivedMs, b.firstObjectReceivedMs,
   b.firstFrameRenderedMs].map((v) => (v == null ? '—' : Math.round(v))).join(' / ') : '—');
@@ -513,6 +531,9 @@ async function report(results) {
     md.push('#### ABR ladders', '', '| case | time at each level | down / up shifts | first downshift s '
       + '| downshift reasons | audio gaps n / total / p99 ms | audio underruns | video latency p50 / p95 ms '
       + '| audio latency p50 / p95 ms |', '|---|---|---|---|---|---|---|---|---|', ...ladders.map(abrRow), '');
+    md.push('#### ABR score', '', '| case | played / capacity Mbps | utilisation | over capacity s '
+      + '| switches / Mbps switched | rebuffer s | QoE per min |', '|---|---|---|---|---|---|---|',
+      ...ladders.map(abrScoreRow), '');
   }
   const text = md.join('\n');
   await writeFile(join(out, 'summary.md'), text);
