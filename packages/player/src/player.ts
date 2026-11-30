@@ -125,6 +125,8 @@ const SWITCH_STAGING_TIMEOUT_MS = 3_000;
  * encoder down), which would otherwise block every later switch.
  */
 const SWITCH_NO_DATA_TIMEOUT_MS = 10_000;
+/** SUBSCRIBER_PRIORITY a publisher assumes when SUBSCRIBE omits it (§9.20.7). */
+const DEFAULT_SUBSCRIBER_PRIORITY = 128;
 
 /** Pipeline drain cadence (~60fps), for both the timer and the arrival pump. */
 const TICK_INTERVAL_MS = 16;
@@ -1064,7 +1066,11 @@ export class MoqtPlayer {
    */
   private readonly activeSubscriptions = new Map<
     bigint,
-    { trackName: string; mediaType: 'video' | 'audio' | 'mediatimeline' | 'eventtimeline'; trackAlias: bigint | null }
+    {
+      trackName: string; mediaType: 'video' | 'audio' | 'mediatimeline' | 'eventtimeline'; trackAlias: bigint | null;
+      /** SUBSCRIBER_PRIORITY sent in the SUBSCRIBE. */
+      subscriberPriority?: number;
+    }
   >();
 
   /**
@@ -2145,6 +2151,7 @@ export class MoqtPlayer {
     packaging: TrackPackaging,
     subscribeOptions: object,
     onRegistered?: (requestId: bigint) => void,
+    subscriberPriority = this.mediaSubscriberPriority(mediaType),
   ): Promise<bigint> {
     const conn = this.connection!;
     const nsBytes = encodeNamespace(this.config.namespace, this.enc);
@@ -2155,13 +2162,13 @@ export class MoqtPlayer {
       registeredId = id;
       if (!this.subscriptionManager || this.connection !== conn) return;
       this.pendingAliasBinds.add(id);
-      this.activeSubscriptions.set(id, { trackName, mediaType, trackAlias: null });
+      this.activeSubscriptions.set(id, { trackName, mediaType, trackAlias: null, subscriberPriority });
       this.pendingMediaSubs.set(id, { trackName, mediaType, packaging, ...this.catalogInitConfig(trackName) });
       onRegistered?.(id);
     };
     try {
-      const reqId = await conn.subscribe(nsBytes, nameBytes,
-        { ...subscribeOptions, onRequestId: (id: bigint) => register(BigInt(id)) } as never);
+      const reqId = await conn.subscribe(nsBytes, nameBytes, { ...subscribeOptions,
+        subscriberPriority: varint(BigInt(subscriberPriority)), onRequestId: (id: bigint) => register(BigInt(id)) } as never);
       register(BigInt(reqId));
       return BigInt(reqId);
     } catch (err) {
@@ -3282,7 +3289,8 @@ export class MoqtPlayer {
     // Determine packaging from catalog
     const packaging: TrackPackaging = mediaTrackPackaging(targetTrack.packaging);
     const switchConn = this.connection;
-    const reqIdBigInt = await this.subscribeReplacementTrack(trackName, 'video', packaging, subscribeOptions);
+    const reqIdBigInt = await this.subscribeReplacementTrack(trackName, 'video', packaging, subscribeOptions,
+      undefined, this.videoSwitchPriority(currentVideoRequestId, currentTrack, targetTrack));
 
     if (!this.subscriptionManager) return; // destroyed during await
     // Refused (REQUEST_ERROR) or superseded by a session migration while the
@@ -4317,7 +4325,7 @@ export class MoqtPlayer {
             }
             this.pendingAliasBinds.add(reqIdBigInt);
             this.activeSubscriptions.set(reqIdBigInt, {
-              trackName: track.name, mediaType, trackAlias: null,
+              trackName: track.name, mediaType, trackAlias: null, subscriberPriority: this.mediaSubscriberPriority(mediaType),
             });
             this.pendingMediaSubs.set(reqIdBigInt, { trackName: track.name, mediaType, ...this.catalogInitConfig(track.name) });
             // Authorization may delay this registration until after the catalog
@@ -4331,7 +4339,8 @@ export class MoqtPlayer {
           try {
             const reqId = await conn.subscribe(
               nsBytes, this.enc.encode(track.name),
-              { ...(knownTrackOptions ?? {}), onRequestId: (id: bigint) => { knownRegisteredId = id; registerKnownSub(id); } } as never,
+              { ...(knownTrackOptions ?? {}), subscriberPriority: varint(BigInt(this.mediaSubscriberPriority(mediaType))),
+                onRequestId: (id: bigint) => { knownRegisteredId = id; registerKnownSub(id); } } as never,
             );
             if (this._destroyed || this.isTerminalState() || this.connection !== conn) {
               if (knownRegisteredId === null) void conn.unsubscribe(varint(BigInt(reqId))).catch(() => { /* best effort */ });
@@ -7126,6 +7135,55 @@ export class MoqtPlayer {
   /** When the link was last found behind a rung: within ABR_LINK_LAG_MEMORY_US it corroborates a short link rate. */
   private lastLinkLagUs = Number.NEGATIVE_INFINITY;
   private static readonly ABR_LINK_LAG_MEMORY_US = 30_000_000;
+  /** An emergency step-down picks a rung at most this share of the received rate. */
+  private static readonly ABR_EMERGENCY_GOODPUT_SHARE = 0.7;
+  /** MSE: a gap this short just ahead of the playhead is a switch's, not starvation. */
+  private static readonly MSE_SHORT_HOLE_SEC = 2;
+
+  /** SUBSCRIBER_PRIORITY of a media subscription: audio two steps more urgent than video. */
+  private mediaSubscriberPriority(mediaType: 'video' | 'audio'): number {
+    const base = this.config.subscriberPriority ?? DEFAULT_SUBSCRIBER_PRIORITY;
+    return mediaType === 'audio' ? Math.max(0, base - 2) : base;
+  }
+
+  /**
+   * SUBSCRIBER_PRIORITY of a video switch target: a lower rung one step more urgent than
+   * the rung it replaces while still less urgent than audio, else the same; any other the base.
+   */
+  private videoSwitchPriority(outgoingId: bigint | null, from: CatalogTrack, to: CatalogTrack): number {
+    const base = this.mediaSubscriberPriority('video');
+    if ((to.bitrate ?? 0) >= (from.bitrate ?? 0)) return base;
+    const outgoing = (outgoingId === null ? undefined : this.activeSubscriptions.get(outgoingId)?.subscriberPriority) ?? base;
+    return outgoing - 1 > this.mediaSubscriberPriority('audio') ? outgoing - 1 : outgoing;
+  }
+
+  /** Emergency step-down target: the highest lower rung the received rate carries, at least one rung down. */
+  private emergencyDownTarget(): CatalogTrack | null {
+    const qc = this.qualityController;
+    if (!qc) return null;
+    const goodputKbps = (this.bandwidthEstimator?.getEstimateKbps() ?? 0) * MoqtPlayer.ABR_EMERGENCY_GOODPUT_SHARE;
+    return goodputKbps > 0 ? qc.peekVideoQualityAtMost(goodputKbps) : qc.peekLowerVideoQuality(true);
+  }
+
+  /** MSE: the playhead sits in a short gap between buffered ranges. */
+  private mediaBufferedPastShortHole(source: { readonly mediaElement: unknown }): boolean {
+    const element = source.mediaElement as { readonly currentTime?: unknown; readonly buffered?: TimeRanges } | null;
+    try {
+      const ct = element?.currentTime;
+      const buffered = element?.buffered;
+      if (typeof ct !== 'number' || !Number.isFinite(ct) || !buffered) return false;
+      let previousEnd: number | null = null;
+      for (let i = 0; i < buffered.length; i++) {
+        const start = buffered.start(i);
+        if (start > ct) {
+          return previousEnd !== null && start > previousEnd && start - previousEnd <= MoqtPlayer.MSE_SHORT_HOLE_SEC
+            && buffered.end(i) > start;
+        }
+        previousEnd = buffered.end(i);
+      }
+    } catch { /* A detached element shows no coverage. */ }
+    return false;
+  }
   /** Timestamp (µs) of last MSE stall — gates live CMAF upshift. */
   private lastMseStallUs = 0;
   /** Timestamp (µs) of last video stall — gates LOC upshift. */
@@ -7329,6 +7387,9 @@ export class MoqtPlayer {
         effectiveBufferUs = 0;
       } else if (bufferUs === null) {
         return; // no trustworthy signal yet — hold
+      } else if (bufferUs === 0 && this.mediaBufferedPastShortHole(this.mediaSource)) {
+        // A switch's gap ahead of the playhead: thin, not empty; a lower rung would not fill it.
+        effectiveBufferUs = this.bufferAbrController.lowThresholdUs;
       } else if (bufferUs === 0) {
         // Truly empty — always report emergency, don't let stale
         // bandwidth estimates suppress the downshift.
@@ -7378,7 +7439,7 @@ export class MoqtPlayer {
     const isEmergency = isDown && effectiveBufferUs < this.bufferAbrController.lowThresholdUs;
     // Non-mutating peek — state only changes on commit.
     const newTrack = isDown
-      ? this.qualityController.peekLowerVideoQuality(isEmergency)
+      ? (isEmergency ? this.emergencyDownTarget() : this.qualityController.peekLowerVideoQuality(false))
       : this.qualityController.peekHigherVideoQuality();
     if (!isDown && newTrack && this.decodeCap && (newTrack.bitrate ?? 0) / 1000 >= this.decodeCap.kbps) return;
 
@@ -9650,7 +9711,7 @@ export class MoqtPlayer {
 
         // Emergency downshift: non-mutating peek, deferred commit.
         if (this.qualityController && this.bufferAbrController) {
-          const newTrack = this.qualityController.peekLowerVideoQuality(true);
+          const newTrack = this.emergencyDownTarget();
           if (newTrack) {
             this.noteAbrDownshift(this.clock.now(), true);
             this.log.warn('MSE stall %dms → emergency downshift to %s', durationMs, newTrack.name);
@@ -10284,6 +10345,7 @@ export class MoqtPlayer {
           }
           : (subscribeOptions ?? defaultMediaSubscriptionFilter(track?.isLive === true))),
         ...(newGroupRequest ? { newGroupRequest: 0n } : {}),
+        subscriberPriority: varint(BigInt(this.mediaSubscriberPriority(mediaType))),
       };
       // Pre-send ownership (§9.10): register inside onRequestId — a
       // zero-latency SUBSCRIBE_OK must find the pending entry already in place. Adapters
@@ -10300,7 +10362,9 @@ export class MoqtPlayer {
         subRegistered = true;
         if (!live()) throw new Error('Media subscription retired before emission');
         this.pendingAliasBinds.add(reqIdBigInt);
-        this.activeSubscriptions.set(reqIdBigInt, { trackName: name, mediaType, trackAlias: null });
+        this.activeSubscriptions.set(reqIdBigInt, {
+          trackName: name, mediaType, trackAlias: null, subscriberPriority: this.mediaSubscriberPriority(mediaType),
+        });
         this.pendingMediaSubs.set(reqIdBigInt, { trackName: name, mediaType, packaging, ...this.catalogInitConfig(name) });
         this.recordMediaSubWire(reqIdBigInt, wireDetail);
         this.log.info('SUBSCRIBE media reqId=%s %s', reqIdBigInt.toString(), wireDetail);

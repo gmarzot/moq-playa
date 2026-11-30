@@ -337,6 +337,23 @@ export class QualityController {
   }
 
   /**
+   * Peek at the highest lower track whose bitrate is at most `kbps`, else the lowest,
+   * WITHOUT mutating state; one step when a lower track's bitrate is unknown. Bypasses
+   * the cooldown. Returns null if autoQuality is off or already at lowest.
+   */
+  peekVideoQualityAtMost(kbps: number): CatalogTrack | null {
+    if (!this.autoQuality) return null;
+    const alts = this.videoAlternatives;
+    if (this.videoIndex >= alts.length - 1) return null;
+    for (let i = this.videoIndex + 1; i < alts.length; i++) {
+      const bitrate = alts[i]!.bitrate;
+      if (bitrate === undefined || !(bitrate > 0)) return alts[this.videoIndex + 1] ?? null;
+      if (bitrate / 1000 <= kbps) return alts[i]!;
+    }
+    return alts[alts.length - 1] ?? null;
+  }
+
+  /**
    * Peek at the next higher quality track WITHOUT mutating state.
    * Returns null if blocked by cooldown, autoQuality, or already at highest.
    */

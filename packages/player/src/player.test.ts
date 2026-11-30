@@ -9712,6 +9712,27 @@ describe('MoqtPlayer', () => {
         await t.player.destroy();
       });
 
+      it('sends audio two steps more urgent than video, and a down-switch target one step', async () => {
+        const t = await setupAbrTest();
+        const calls = (t.adapter.subscribe as any).mock.calls;
+        const priorityOf = (name: string) => calls
+          .filter((c: any) => { try { return new TextDecoder().decode(c[1]) === name; } catch { return false; } })
+          .at(-1)?.[2]?.subscriberPriority;
+        expect(priorityOf('video-1')).toBe(128n);
+        expect(priorityOf('audio')).toBe(126n);
+        feedTimed(t, 8, (us) => 200_000 + us * 0.15);
+        expect(priorityOf('video-2')).toBe(127n);
+
+        const p = t.player as any;
+        const track = (name: string) => p._catalogState.tracks.find((x: any) => x.name === name);
+        p.activeSubscriptions.set(999n, { trackName: 'video-1', mediaType: 'video', trackAlias: null, subscriberPriority: 127 });
+        // One more step would tie audio: the target stays with the rung it replaces.
+        expect(p.videoSwitchPriority(999n, track('video-1'), track('video-2'))).toBe(127);
+        expect(p.videoSwitchPriority(999n, track('video-1'), track('video-0'))).toBe(128);
+        expect(p.videoSwitchPriority(null, track('video-1'), track('video-2'))).toBe(127);
+        await t.player.destroy();
+      });
+
       it('never steps down a manual pick', async () => {
         const t = await setupAbrTest();
         t.player.setAutoQuality(false);
@@ -10464,6 +10485,72 @@ describe('MoqtPlayer', () => {
       );
       expect(downshiftSub).toBeDefined();
 
+      await player.destroy();
+    });
+
+    async function loadCmafAbr(ms: ReturnType<typeof createMockMediaSource>, overrides: Partial<MoqtPlayerConfig> = {}) {
+      const adapter = createMockAdapter();
+      const player = new MoqtPlayer({
+        ...createConfig(adapter),
+        createMediaSource: () => ms as any,
+        createCmafAssembler: () => ({ push: vi.fn(), setInitSegment: vi.fn(), destroy: vi.fn() }),
+        qualitySwitchCooldownMs: 1,
+        ...overrides,
+      } as MoqtPlayerConfig);
+      const loadPromise = player.load();
+      await resolveConnect(adapter);
+      await loadPromise;
+      ackCatalog(adapter);
+      adapter._triggerObject(0n, {
+        kind: 'data', trackAlias: varint(1), groupId: varint(0), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(CMAF_ABR_CATALOG),
+      } as MoqtObject);
+      await new Promise(r => setTimeout(r, 0));
+      return { adapter, player };
+    }
+    const ranges = (...r: [number, number][]) => ({ length: r.length, start: (i: number) => r[i]![0], end: (i: number) => r[i]![1] });
+    const subscribedSince = (adapter: ReturnType<typeof createMockAdapter>, from: number): string[] =>
+      (adapter.subscribe as any).mock.calls.slice(from).map((c: any) => { try { return new TextDecoder().decode(c[1]); } catch { return ''; } });
+
+    it('holds while the playhead sits in a short gap before buffered media', async () => {
+      const ms = { ...createMockMediaSource(0), mediaElement: { currentTime: 10.5, buffered: ranges([8, 10.2], [11, 15]) } };
+      const { adapter, player } = await loadCmafAbr(ms);
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).not.toContain('video-2');
+      // A gap over 2 s is starvation.
+      ms.mediaElement.buffered = ranges([8, 10.2], [13, 15]);
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-2');
+      await player.destroy();
+    });
+
+    it('an emergency steps to the rung the received rate carries, past rungs above it', async () => {
+      const ms = createMockMediaSource(0);
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
+      // 600 kbps received: 0.7 of it is under every lower rung, so the lowest.
+      for (let i = 0; i <= 6; i++) (player as any).bandwidthEstimator.recordGroup(75_000, i * 1_000_000);
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-2');
+      expect(subscribedSince(adapter, before)).not.toContain('video-1');
+      await player.destroy();
+    });
+
+    it('an emergency without a received rate steps one rung', async () => {
+      const ms = createMockMediaSource(0);
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-1');
+      expect(subscribedSince(adapter, before)).not.toContain('video-2');
+      await player.destroy();
+    });
+
+    it('takes audio and video priorities from a configured base', async () => {
+      const { player } = await loadCmafAbr(createMockMediaSource(null), { subscriberPriority: 64 });
+      expect((player as any).mediaSubscriberPriority('video')).toBe(64);
+      expect((player as any).mediaSubscriberPriority('audio')).toBe(62);
       await player.destroy();
     });
 
