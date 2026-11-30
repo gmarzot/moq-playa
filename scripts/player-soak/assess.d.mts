@@ -41,6 +41,17 @@ export interface AbrReport {
   firstDownshiftS: number | null;
   logged: { downshifts: number; upshifts: number; reasons: Record<string, number>; switches: (AbrSwitch & { atS: number })[] };
 }
+export interface CapacityStep { epochMs: number; kbit: number }
+export interface AbrScore {
+  meanMbps: number;
+  capacityMbps: number | null;
+  utilisation: number | null;
+  overCapacityS: number | null;
+  switches: number;
+  switchedMbps: number;
+  rebufferS: number;
+  qoePerMin: number;
+}
 
 export interface CatchUpReport {
   /** Rate rising above 1: catch-up starts. */
@@ -54,6 +65,8 @@ export interface CatchUpReport {
 
 export function catchUpReport(samples: PlaybackSample[]): CatchUpReport | null;
 export function abrSwitch(text: string): AbrSwitch | null;
+export function netemRateKbit(spec: string | undefined): number | null;
+export function abrScore(ticks: SoakTick[], rebufferMs: number, capacity?: CapacityStep[] | null): AbrScore | null;
 export function abrReport(ticks: SoakTick[], log?: { t: number; text: string }[], startEpochMs?: number): AbrReport;
 export function quietIntervals(samples: PlaybackSample[], active: (s: PlaybackSample) => boolean, minMs: number): Interval[];
 export function latencyReport(ticks: SoakTick[]): Record<string, LatencyKeyReport>;
@@ -67,6 +80,8 @@ export function assessSoak(input: {
   adverse?: boolean;
   /** Player console lines; adds `abr`. */
   abrLog?: { t: number; text: string }[] | null;
+  /** Downlink capacity timeline; adds utilisation to `abr.score`. */
+  capacity?: CapacityStep[] | null;
 }): {
   verdict: 'played' | 'no-playback' | 'no-audio' | 'unrecovered';
   audio: { advertised: boolean; audible: boolean };
@@ -93,7 +108,7 @@ export function assessSoak(input: {
   };
   latency: Record<string, LatencyKeyReport>;
   catchUp: CatchUpReport | null;
-  abr?: AbrReport;
+  abr?: AbrReport & { score: AbrScore | null };
   player: Record<string, unknown>;
   events: Record<string, number>;
 };
