@@ -202,11 +202,18 @@ describe('player soak ABR ladder', () => {
   it('scores bitrate, switches, rebuffering and the time above a capacity timeline', () => {
     const t = ticks(60, (s) => (s < 20 ? 4500 : s < 40 ? 2500 : 4500));
     const capacity = [{ epochMs: 0, kbit: 8000 }, { epochMs: T0 + 10_000, kbit: 2200 }, { epochMs: T0 + 40_000, kbit: 8000 }];
-    // 225.5 Mbps·s over 59 s; 298 Mbps·s of capacity; 4500 over 2200 for 10 s, 2500 over it for 20 s.
-    expect(abrScore(t, 1500, capacity)).toEqual({ meanMbps: 3.82, capacityMbps: 5.05, utilisation: 0.76, overCapacityS: 30,
-      switches: 2, switchedMbps: 4, rebufferS: 1.5, qoePerMin: 218.7 });
-    expect(abrScore(t, 0)).toMatchObject({ capacityMbps: null, utilisation: null, overCapacityS: null, switches: 2 });
-    expect(abrScore(ticks(1, () => 4500), 0)).toBeNull();
+    const stall = [{ startEpochMs: T0 + 30_000, endEpochMs: T0 + 31_500 }];
+    // 221.75 Mbps·s over 57.5 s played of 59; 298 Mbps·s of capacity; 4500 over 2200 for 10 s, 2500 over it for 20 s.
+    expect(abrScore(t, stall, capacity)).toEqual({ meanMbps: 3.86, capacityMbps: 5.05, utilisation: 0.76, overCapacityS: 30,
+      switches: 2, switchedMbps: 4, rebufferS: 1.5, qoePerMin: 214.9 });
+    expect(abrScore(t)).toMatchObject({ capacityMbps: null, utilisation: null, overCapacityS: null, switches: 2 });
+    expect(abrScore(ticks(1, () => 4500))).toBeNull();
+  });
+
+  it('splits a tick interval at a capacity step inside it', () => {
+    const t = [0, 2000].map((ms) => ({ wallEpochMs: T0 + ms, stats: { bitrate: 4_500_000 } }));
+    expect(abrScore(t, [], [{ epochMs: 0, kbit: 8000 }, { epochMs: T0 + 1000, kbit: 1000 }]))
+      .toMatchObject({ capacityMbps: 4.5, overCapacityS: 1 });
   });
 
   it('adds the score to a ladder case, with utilisation when the profile sets a rate', () => {

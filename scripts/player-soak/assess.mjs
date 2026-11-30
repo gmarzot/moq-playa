@@ -197,19 +197,32 @@ export function netemRateKbit(spec) {
  * ABR score of a ladder play from its per-second stats: the video bitrate played,
  * switches, rebuffering, and with a `capacity` timeline ([{ epochMs, kbit }], each
  * step holding until the next) utilisation and seconds on a rung above capacity.
- * QoE is the MPC paper's (Yin et al., SIGCOMM 2015): Σ bitrate·s − Σ|Δbitrate|
- * − 4.3 × rebuffer s, in Mbps, per minute played. Null when nothing played.
+ * Stalled time earns no bitrate. QoE is the MPC paper's (Yin et al., SIGCOMM 2015):
+ * Σ bitrate·s − Σ|Δbitrate| − 4.3 × rebuffer s, in Mbps, per minute. Null when
+ * nothing played.
  */
-export function abrScore(ticks, rebufferMs, capacity = null) {
+export function abrScore(ticks, stalls = [], capacity = null) {
   const played = ticks.filter((t) => Number(t.stats?.bitrate) > 0);
   if (played.length < 2) return null;
   const mbps = (t) => Number(t.stats.bitrate) / 1e6;
-  const capacityAt = (ms) => {
+  const overlapMs = (a, b) => stalls.reduce((n, x) => n + Math.max(0, Math.min(b, x.endEpochMs) - Math.max(a, x.startEpochMs)), 0);
+  /** [from, to, kbit] pieces of [a, b) under the capacity in effect. */
+  const pieces = (a, b) => {
+    const out = [];
     let kbit = null;
-    for (const c of capacity ?? []) if (c.epochMs <= ms) kbit = c.kbit;
-    return kbit;
+    let at = a;
+    for (const c of capacity ?? []) {
+      if (c.epochMs <= a) { kbit = c.kbit; continue; }
+      if (c.epochMs >= b) break;
+      if (kbit !== null) out.push([at, c.epochMs, kbit]);
+      at = c.epochMs;
+      kbit = c.kbit;
+    }
+    if (kbit !== null) out.push([at, b, kbit]);
+    return out;
   };
-  let seconds = 0;
+  let wallS = 0;
+  let playedS = 0;
   let mbpsS = 0;
   let capacityS = 0;
   let cappedS = 0;
@@ -224,19 +237,23 @@ export function abrScore(ticks, rebufferMs, capacity = null) {
     }
     const next = played[i + 1];
     if (!next) return;
-    const dt = (next.wallEpochMs - t.wallEpochMs) / 1000;
-    seconds += dt;
-    mbpsS += mbps(t) * dt;
-    const kbit = capacityAt(t.wallEpochMs);
-    if (kbit === null) return;
-    capacityS += (kbit / 1000) * dt;
-    cappedS += dt;
-    if (mbps(t) > kbit / 1000) overS += dt;
+    const a = t.wallEpochMs;
+    const b = next.wallEpochMs;
+    const playing = Math.max(0, b - a - overlapMs(a, b)) / 1000;
+    wallS += (b - a) / 1000;
+    playedS += playing;
+    mbpsS += mbps(t) * playing;
+    for (const [from, to, kbit] of pieces(a, b)) {
+      const dt = (to - from) / 1000;
+      capacityS += (kbit / 1000) * dt;
+      cappedS += dt;
+      if (mbps(t) > kbit / 1000) overS += dt;
+    }
   });
   const round = (v, d = 2) => +v.toFixed(d);
-  const meanMbps = mbpsS / seconds;
+  const meanMbps = playedS > 0 ? mbpsS / playedS : 0;
   const capacityMbps = cappedS > 0 ? capacityS / cappedS : null;
-  const rebufferS = rebufferMs / 1000;
+  const rebufferS = stalls.reduce((n, x) => n + (x.endEpochMs - x.startEpochMs), 0) / 1000;
   return {
     meanMbps: round(meanMbps),
     capacityMbps: capacityMbps === null ? null : round(capacityMbps),
@@ -245,7 +262,7 @@ export function abrScore(ticks, rebufferMs, capacity = null) {
     switches,
     switchedMbps: round(switchedMbps),
     rebufferS: round(rebufferS, 1),
-    qoePerMin: round((mbpsS - switchedMbps - 4.3 * rebufferS) / (seconds / 60), 1),
+    qoePerMin: round((mbpsS - switchedMbps - 4.3 * rebufferS) / (wallS / 60), 1),
   };
 }
 
@@ -288,6 +305,8 @@ export function assessSoak({ samples, ticks, expected = {}, startup = {}, disrup
     return moved || s.visibility === 'hidden';
   };
   const stalls = quietIntervals(samples, advanced({}), STALL_MS);
+  /** Sample wall time to epoch time. */
+  const epochOffsetMs = first?.wallEpochMs !== undefined ? first.wallEpochMs - first.wallMs : 0;
   const frozen = quietIntervals(samples, (() => {
     let previous;
     return (s) => {
@@ -362,7 +381,9 @@ export function assessSoak({ samples, ticks, expected = {}, startup = {}, disrup
     latency: latencyReport(ticks),
     catchUp: catchUpReport(samples),
     ...(abrLog ? { abr: { ...abrReport(ticks, abrLog, startup.clickedEpochMs),
-      score: abrScore(ticks, intervalSummary(stalls).totalMs, capacity) } } : {}),
+      score: abrScore(ticks, stalls.map((x) => ({ startEpochMs: x.startMs + epochOffsetMs,
+        endEpochMs: x.startMs + x.durationMs + epochOffsetMs })), capacity),
+      ...(capacity ? { capacity } : {}) } } : {}),
     player,
     events,
     intervals: { stalls, frozen, audioGaps },

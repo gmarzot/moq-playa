@@ -66,7 +66,8 @@ export interface CatchUpReport {
 export function catchUpReport(samples: PlaybackSample[]): CatchUpReport | null;
 export function abrSwitch(text: string): AbrSwitch | null;
 export function netemRateKbit(spec: string | undefined): number | null;
-export function abrScore(ticks: SoakTick[], rebufferMs: number, capacity?: CapacityStep[] | null): AbrScore | null;
+export function abrScore(ticks: SoakTick[], stalls?: { startEpochMs: number; endEpochMs: number }[],
+  capacity?: CapacityStep[] | null): AbrScore | null;
 export function abrReport(ticks: SoakTick[], log?: { t: number; text: string }[], startEpochMs?: number): AbrReport;
 export function quietIntervals(samples: PlaybackSample[], active: (s: PlaybackSample) => boolean, minMs: number): Interval[];
 export function latencyReport(ticks: SoakTick[]): Record<string, LatencyKeyReport>;
@@ -108,7 +109,7 @@ export function assessSoak(input: {
   };
   latency: Record<string, LatencyKeyReport>;
   catchUp: CatchUpReport | null;
-  abr?: AbrReport & { score: AbrScore | null };
+  abr?: AbrReport & { score: AbrScore | null; capacity?: CapacityStep[] };
   player: Record<string, unknown>;
   events: Record<string, number>;
 };
