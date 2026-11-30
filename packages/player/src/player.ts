@@ -7154,7 +7154,7 @@ export class MoqtPlayer {
     const base = this.mediaSubscriberPriority('video');
     if ((to.bitrate ?? 0) >= (from.bitrate ?? 0)) return base;
     const outgoing = (outgoingId === null ? undefined : this.activeSubscriptions.get(outgoingId)?.subscriberPriority) ?? base;
-    return outgoing - 1 > this.mediaSubscriberPriority('audio') ? outgoing - 1 : outgoing;
+    return outgoing - 1 > this.mediaSubscriberPriority('audio') ? base : base;
   }
 
   /** Emergency step-down target: the highest lower rung the received rate carries, at least one rung down. */
