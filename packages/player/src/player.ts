@@ -7143,7 +7143,7 @@ export class MoqtPlayer {
   /** SUBSCRIBER_PRIORITY of a media subscription: audio two steps more urgent than video. */
   private mediaSubscriberPriority(mediaType: 'video' | 'audio'): number {
     const base = this.config.subscriberPriority ?? DEFAULT_SUBSCRIBER_PRIORITY;
-    return mediaType === 'audio' ? Math.max(0, base - 2) : base;
+    return mediaType === 'audio' ? base : base;
   }
 
   /**
@@ -7154,7 +7154,7 @@ export class MoqtPlayer {
     const base = this.mediaSubscriberPriority('video');
     if ((to.bitrate ?? 0) >= (from.bitrate ?? 0)) return base;
     const outgoing = (outgoingId === null ? undefined : this.activeSubscriptions.get(outgoingId)?.subscriberPriority) ?? base;
-    return outgoing - 1 > this.mediaSubscriberPriority('audio') ? outgoing - 1 : outgoing;
+    return outgoing - 1 > this.mediaSubscriberPriority('audio') ? outgoing : outgoing;
   }
 
   /** Emergency step-down target: the highest lower rung the received rate carries, at least one rung down. */
