@@ -186,6 +186,86 @@ export function abrReport(ticks, log = [], startEpochMs = ticks[0]?.wallEpochMs 
   };
 }
 
+/** The rate of a netem spec in kbit/s, or null when it sets none. */
+export function netemRateKbit(spec) {
+  const m = /\brate\s+(\d+(?:\.\d+)?)(bit|kbit|mbit|gbit)\b/.exec(spec ?? '');
+  if (!m) return null;
+  return Number(m[1]) * { bit: 0.001, kbit: 1, mbit: 1000, gbit: 1_000_000 }[m[2]];
+}
+
+/**
+ * ABR score of a ladder play from its per-second stats: the video bitrate played,
+ * switches, rebuffering, and with a `capacity` timeline ([{ epochMs, kbit }], each
+ * step holding until the next) utilisation and seconds on a rung above capacity.
+ * Stalled time earns no bitrate. QoE is the MPC paper's (Yin et al., SIGCOMM 2015):
+ * Σ bitrate·s − Σ|Δbitrate| − 4.3 × rebuffer s, in Mbps, per minute. Null when
+ * nothing played.
+ */
+export function abrScore(ticks, stalls = [], capacity = null) {
+  const played = ticks.filter((t) => Number(t.stats?.bitrate) > 0);
+  if (played.length < 2) return null;
+  const mbps = (t) => Number(t.stats.bitrate) / 1e6;
+  const overlapMs = (a, b) => stalls.reduce((n, x) => n + Math.max(0, Math.min(b, x.endEpochMs) - Math.max(a, x.startEpochMs)), 0);
+  /** [from, to, kbit] pieces of [a, b) under the capacity in effect. */
+  const pieces = (a, b) => {
+    const out = [];
+    let kbit = null;
+    let at = a;
+    for (const c of capacity ?? []) {
+      if (c.epochMs <= a) { kbit = c.kbit; continue; }
+      if (c.epochMs >= b) break;
+      if (kbit !== null) out.push([at, c.epochMs, kbit]);
+      at = c.epochMs;
+      kbit = c.kbit;
+    }
+    if (kbit !== null) out.push([at, b, kbit]);
+    return out;
+  };
+  let wallS = 0;
+  let playedS = 0;
+  let mbpsS = 0;
+  let capacityS = 0;
+  let cappedS = 0;
+  let overS = 0;
+  let switches = 0;
+  let switchedMbps = 0;
+  played.forEach((t, i) => {
+    const prev = played[i - 1];
+    if (prev && mbps(t) !== mbps(prev)) {
+      switches++;
+      switchedMbps += Math.abs(mbps(t) - mbps(prev));
+    }
+    const next = played[i + 1];
+    if (!next) return;
+    const a = t.wallEpochMs;
+    const b = next.wallEpochMs;
+    const playing = Math.max(0, b - a - overlapMs(a, b)) / 1000;
+    wallS += (b - a) / 1000;
+    playedS += playing;
+    mbpsS += mbps(t) * playing;
+    for (const [from, to, kbit] of pieces(a, b)) {
+      const dt = (to - from) / 1000;
+      capacityS += (kbit / 1000) * dt;
+      cappedS += dt;
+      if (mbps(t) > kbit / 1000) overS += dt;
+    }
+  });
+  const round = (v, d = 2) => +v.toFixed(d);
+  const meanMbps = playedS > 0 ? mbpsS / playedS : 0;
+  const capacityMbps = cappedS > 0 ? capacityS / cappedS : null;
+  const rebufferS = stalls.reduce((n, x) => n + (x.endEpochMs - x.startEpochMs), 0) / 1000;
+  return {
+    meanMbps: round(meanMbps),
+    capacityMbps: capacityMbps === null ? null : round(capacityMbps),
+    utilisation: capacityMbps === null ? null : round(meanMbps / capacityMbps),
+    overCapacityS: capacityMbps === null ? null : Math.round(overS),
+    switches,
+    switchedMbps: round(switchedMbps),
+    rebufferS: round(rebufferS, 1),
+    qoePerMin: round((mbpsS - switchedMbps - 4.3 * rebufferS) / (wallS / 60), 1),
+  };
+}
+
 /**
  * Rate catch-up over the run: rate-up starts (rate rising above 1) and time at a
  * rate other than 1, from the page's running counters, or from the sampled rate
@@ -213,7 +293,8 @@ export function catchUpReport(samples) {
 
 const COUNTERS = ['stallCount', 'stallDurationMs', 'framesDropped', 'audioUnderruns', 'gapCount', 'framesRendered'];
 
-export function assessSoak({ samples, ticks, expected = {}, startup = {}, disruptions = [], adverse = false, abrLog = null }) {
+export function assessSoak({ samples, ticks, expected = {}, startup = {}, disruptions = [], adverse = false, abrLog = null,
+  capacity = null }) {
   const first = samples[0];
   const last = samples.at(-1);
   const durationMs = first && last ? last.wallMs - first.wallMs : 0;
@@ -224,6 +305,8 @@ export function assessSoak({ samples, ticks, expected = {}, startup = {}, disrup
     return moved || s.visibility === 'hidden';
   };
   const stalls = quietIntervals(samples, advanced({}), STALL_MS);
+  /** Sample wall time to epoch time. */
+  const epochOffsetMs = first?.wallEpochMs !== undefined ? first.wallEpochMs - first.wallMs : 0;
   const frozen = quietIntervals(samples, (() => {
     let previous;
     return (s) => {
@@ -297,7 +380,10 @@ export function assessSoak({ samples, ticks, expected = {}, startup = {}, disrup
     },
     latency: latencyReport(ticks),
     catchUp: catchUpReport(samples),
-    ...(abrLog ? { abr: abrReport(ticks, abrLog, startup.clickedEpochMs) } : {}),
+    ...(abrLog ? { abr: { ...abrReport(ticks, abrLog, startup.clickedEpochMs),
+      score: abrScore(ticks, stalls.map((x) => ({ startEpochMs: x.startMs + epochOffsetMs,
+        endEpochMs: x.startMs + x.durationMs + epochOffsetMs })), capacity),
+      ...(capacity ? { capacity } : {}) } } : {}),
     player,
     events,
     intervals: { stalls, frozen, audioGaps },
