@@ -1066,11 +1066,7 @@ export class MoqtPlayer {
    */
   private readonly activeSubscriptions = new Map<
     bigint,
-    {
-      trackName: string; mediaType: 'video' | 'audio' | 'mediatimeline' | 'eventtimeline'; trackAlias: bigint | null;
-      /** SUBSCRIBER_PRIORITY sent in the SUBSCRIBE. */
-      subscriberPriority?: number;
-    }
+    { trackName: string; mediaType: 'video' | 'audio' | 'mediatimeline' | 'eventtimeline'; trackAlias: bigint | null }
   >();
 
   /**
@@ -2151,7 +2147,6 @@ export class MoqtPlayer {
     packaging: TrackPackaging,
     subscribeOptions: object,
     onRegistered?: (requestId: bigint) => void,
-    subscriberPriority = this.mediaSubscriberPriority(mediaType),
   ): Promise<bigint> {
     const conn = this.connection!;
     const nsBytes = encodeNamespace(this.config.namespace, this.enc);
@@ -2162,13 +2157,14 @@ export class MoqtPlayer {
       registeredId = id;
       if (!this.subscriptionManager || this.connection !== conn) return;
       this.pendingAliasBinds.add(id);
-      this.activeSubscriptions.set(id, { trackName, mediaType, trackAlias: null, subscriberPriority });
+      this.activeSubscriptions.set(id, { trackName, mediaType, trackAlias: null });
       this.pendingMediaSubs.set(id, { trackName, mediaType, packaging, ...this.catalogInitConfig(trackName) });
       onRegistered?.(id);
     };
     try {
       const reqId = await conn.subscribe(nsBytes, nameBytes, { ...subscribeOptions,
-        subscriberPriority: varint(BigInt(subscriberPriority)), onRequestId: (id: bigint) => register(BigInt(id)) } as never);
+        subscriberPriority: varint(BigInt(this.mediaSubscriberPriority(mediaType))),
+        onRequestId: (id: bigint) => register(BigInt(id)) } as never);
       register(BigInt(reqId));
       return BigInt(reqId);
     } catch (err) {
@@ -3289,8 +3285,7 @@ export class MoqtPlayer {
     // Determine packaging from catalog
     const packaging: TrackPackaging = mediaTrackPackaging(targetTrack.packaging);
     const switchConn = this.connection;
-    const reqIdBigInt = await this.subscribeReplacementTrack(trackName, 'video', packaging, subscribeOptions,
-      undefined, this.videoSwitchPriority(currentVideoRequestId, currentTrack, targetTrack));
+    const reqIdBigInt = await this.subscribeReplacementTrack(trackName, 'video', packaging, subscribeOptions);
 
     if (!this.subscriptionManager) return; // destroyed during await
     // Refused (REQUEST_ERROR) or superseded by a session migration while the
@@ -4325,7 +4320,7 @@ export class MoqtPlayer {
             }
             this.pendingAliasBinds.add(reqIdBigInt);
             this.activeSubscriptions.set(reqIdBigInt, {
-              trackName: track.name, mediaType, trackAlias: null, subscriberPriority: this.mediaSubscriberPriority(mediaType),
+              trackName: track.name, mediaType, trackAlias: null,
             });
             this.pendingMediaSubs.set(reqIdBigInt, { trackName: track.name, mediaType, ...this.catalogInitConfig(track.name) });
             // Authorization may delay this registration until after the catalog
@@ -7144,17 +7139,6 @@ export class MoqtPlayer {
   private mediaSubscriberPriority(mediaType: 'video' | 'audio'): number {
     const base = this.config.subscriberPriority ?? DEFAULT_SUBSCRIBER_PRIORITY;
     return mediaType === 'audio' ? Math.max(0, base - 2) : base;
-  }
-
-  /**
-   * SUBSCRIBER_PRIORITY of a video switch target: a lower rung one step more urgent than
-   * the rung it replaces while still less urgent than audio, else the same; any other the base.
-   */
-  private videoSwitchPriority(outgoingId: bigint | null, from: CatalogTrack, to: CatalogTrack): number {
-    const base = this.mediaSubscriberPriority('video');
-    if ((to.bitrate ?? 0) >= (from.bitrate ?? 0)) return base;
-    const outgoing = (outgoingId === null ? undefined : this.activeSubscriptions.get(outgoingId)?.subscriberPriority) ?? base;
-    return outgoing - 1 > this.mediaSubscriberPriority('audio') ? outgoing - 1 : outgoing;
   }
 
   /** Emergency step-down target: the highest lower rung the received rate carries, at least one rung down. */
@@ -10362,9 +10346,7 @@ export class MoqtPlayer {
         subRegistered = true;
         if (!live()) throw new Error('Media subscription retired before emission');
         this.pendingAliasBinds.add(reqIdBigInt);
-        this.activeSubscriptions.set(reqIdBigInt, {
-          trackName: name, mediaType, trackAlias: null, subscriberPriority: this.mediaSubscriberPriority(mediaType),
-        });
+        this.activeSubscriptions.set(reqIdBigInt, { trackName: name, mediaType, trackAlias: null });
         this.pendingMediaSubs.set(reqIdBigInt, { trackName: name, mediaType, packaging, ...this.catalogInitConfig(name) });
         this.recordMediaSubWire(reqIdBigInt, wireDetail);
         this.log.info('SUBSCRIBE media reqId=%s %s', reqIdBigInt.toString(), wireDetail);

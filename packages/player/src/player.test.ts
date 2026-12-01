@@ -9712,7 +9712,7 @@ describe('MoqtPlayer', () => {
         await t.player.destroy();
       });
 
-      it('sends audio two steps more urgent than video, and a down-switch target one step', async () => {
+      it('sends audio two steps more urgent than video, and a switch target at the video base', async () => {
         const t = await setupAbrTest();
         const calls = (t.adapter.subscribe as any).mock.calls;
         const priorityOf = (name: string) => calls
@@ -9721,15 +9721,7 @@ describe('MoqtPlayer', () => {
         expect(priorityOf('video-1')).toBe(128n);
         expect(priorityOf('audio')).toBe(126n);
         feedTimed(t, 8, (us) => 200_000 + us * 0.15);
-        expect(priorityOf('video-2')).toBe(127n);
-
-        const p = t.player as any;
-        const track = (name: string) => p._catalogState.tracks.find((x: any) => x.name === name);
-        p.activeSubscriptions.set(999n, { trackName: 'video-1', mediaType: 'video', trackAlias: null, subscriberPriority: 127 });
-        // One more step would tie audio: the target stays with the rung it replaces.
-        expect(p.videoSwitchPriority(999n, track('video-1'), track('video-2'))).toBe(127);
-        expect(p.videoSwitchPriority(999n, track('video-1'), track('video-0'))).toBe(128);
-        expect(p.videoSwitchPriority(null, track('video-1'), track('video-2'))).toBe(127);
+        expect(priorityOf('video-2')).toBe(128n);
         await t.player.destroy();
       });
 
