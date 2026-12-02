@@ -9510,6 +9510,7 @@ describe('MoqtPlayer', () => {
       adapter: ReturnType<typeof createMockAdapter>,
       renderer: ReturnType<typeof createMockRenderer>,
       decoder: ReturnType<typeof createMockVideoDecoder>,
+      overrides: Partial<MoqtPlayerConfig> = {},
     ) {
       clockTimeUs = 0;
       const player = new MoqtPlayer({
@@ -9522,6 +9523,7 @@ describe('MoqtPlayer', () => {
         qualitySwitchCooldownMs: 1,
         createVideoDecoder: () => decoder,
         createRenderer: () => renderer,
+        ...overrides,
       });
 
       const loadPromise = player.load();
@@ -9543,11 +9545,11 @@ describe('MoqtPlayer', () => {
       return player;
     }
 
-    async function setupAbrTest(payloadSize = 2_000_000) {
+    async function setupAbrTest(payloadSize = 2_000_000, overrides: Partial<MoqtPlayerConfig> = {}) {
       const adapter = createMockAdapter();
       const renderer = createMockRenderer();
       const decoder = createMockVideoDecoder();
-      const player = await loadWithAbr(adapter, renderer, decoder);
+      const player = await loadWithAbr(adapter, renderer, decoder, overrides);
 
       const videoReqId = await (adapter.subscribe as any).mock.results[1]?.value;
       const videoAlias = varint(BigInt(videoReqId) + 100n);
@@ -9712,16 +9714,16 @@ describe('MoqtPlayer', () => {
         await t.player.destroy();
       });
 
-      it('sends audio two steps more urgent than video, and a switch target at the video base', async () => {
-        const t = await setupAbrTest();
+      it('carries the configured subscriber priority on media and switch SUBSCRIBEs', async () => {
+        const t = await setupAbrTest(undefined, { subscriberPriority: 64 });
         const calls = (t.adapter.subscribe as any).mock.calls;
         const priorityOf = (name: string) => calls
           .filter((c: any) => { try { return new TextDecoder().decode(c[1]) === name; } catch { return false; } })
           .at(-1)?.[2]?.subscriberPriority;
-        expect(priorityOf('video-1')).toBe(128n);
-        expect(priorityOf('audio')).toBe(126n);
+        expect(priorityOf('video-1')).toBe(64n);
+        expect(priorityOf('audio')).toBe(64n);
         feedTimed(t, 8, (us) => 200_000 + us * 0.15);
-        expect(priorityOf('video-2')).toBe(128n);
+        expect(priorityOf('video-2')).toBe(64n);
         await t.player.destroy();
       });
 
@@ -10536,13 +10538,6 @@ describe('MoqtPlayer', () => {
       for (let i = 0; i < 5; i++) player.tick();
       expect(subscribedSince(adapter, before)).toContain('video-1');
       expect(subscribedSince(adapter, before)).not.toContain('video-2');
-      await player.destroy();
-    });
-
-    it('takes audio and video priorities from a configured base', async () => {
-      const { player } = await loadCmafAbr(createMockMediaSource(null), { subscriberPriority: 64 });
-      expect((player as any).mediaSubscriberPriority('video')).toBe(64);
-      expect((player as any).mediaSubscriberPriority('audio')).toBe(62);
       await player.destroy();
     });
 

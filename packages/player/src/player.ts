@@ -125,8 +125,6 @@ const SWITCH_STAGING_TIMEOUT_MS = 3_000;
  * encoder down), which would otherwise block every later switch.
  */
 const SWITCH_NO_DATA_TIMEOUT_MS = 10_000;
-/** SUBSCRIBER_PRIORITY a publisher assumes when SUBSCRIBE omits it (§9.20.7). */
-const DEFAULT_SUBSCRIBER_PRIORITY = 128;
 
 /** Pipeline drain cadence (~60fps), for both the timer and the arrival pump. */
 const TICK_INTERVAL_MS = 16;
@@ -2162,9 +2160,8 @@ export class MoqtPlayer {
       onRegistered?.(id);
     };
     try {
-      const reqId = await conn.subscribe(nsBytes, nameBytes, { ...subscribeOptions,
-        subscriberPriority: varint(BigInt(this.mediaSubscriberPriority(mediaType))),
-        onRequestId: (id: bigint) => register(BigInt(id)) } as never);
+      const reqId = await conn.subscribe(nsBytes, nameBytes,
+        { ...subscribeOptions, onRequestId: (id: bigint) => register(BigInt(id)) } as never);
       register(BigInt(reqId));
       return BigInt(reqId);
     } catch (err) {
@@ -3272,15 +3269,17 @@ export class MoqtPlayer {
     const currentGroup = this.videoPipeline?.currentGroupId ?? -1n;
     const isLive = targetTrack?.isLive === true;
     const nextGroup = currentGroup >= 0n && !(viewChange && isLive) ? currentGroup + 1n : undefined;
+    const configured = buildSubscribeOptions(this.config);
     const subscribeOptions = nextGroup !== undefined
       ? {
+          ...(configured?.subscriberPriority !== undefined ? { subscriberPriority: configured.subscriberPriority } : {}),
           subscriptionFilter: {
             type: 'AbsoluteStart' as const,
             startGroup: varint(nextGroup),
             startObject: varint(0n),
           },
         }
-      : (buildSubscribeOptions(this.config) ?? defaultMediaSubscriptionFilter(isLive));
+      : (configured ?? defaultMediaSubscriptionFilter(isLive));
     this.log.info('[SWITCH] subscribing at group=%s (current=%s)', nextGroup ?? 'latest', currentGroup);
     // Determine packaging from catalog
     const packaging: TrackPackaging = mediaTrackPackaging(targetTrack.packaging);
@@ -4334,8 +4333,7 @@ export class MoqtPlayer {
           try {
             const reqId = await conn.subscribe(
               nsBytes, this.enc.encode(track.name),
-              { ...(knownTrackOptions ?? {}), subscriberPriority: varint(BigInt(this.mediaSubscriberPriority(mediaType))),
-                onRequestId: (id: bigint) => { knownRegisteredId = id; registerKnownSub(id); } } as never,
+              { ...(knownTrackOptions ?? {}), onRequestId: (id: bigint) => { knownRegisteredId = id; registerKnownSub(id); } } as never,
             );
             if (this._destroyed || this.isTerminalState() || this.connection !== conn) {
               if (knownRegisteredId === null) void conn.unsubscribe(varint(BigInt(reqId))).catch(() => { /* best effort */ });
@@ -7134,12 +7132,6 @@ export class MoqtPlayer {
   private static readonly ABR_EMERGENCY_GOODPUT_SHARE = 0.7;
   /** MSE: a gap this short just ahead of the playhead is a switch's, not starvation. */
   private static readonly MSE_SHORT_HOLE_SEC = 2;
-
-  /** SUBSCRIBER_PRIORITY of a media subscription: audio two steps more urgent than video. */
-  private mediaSubscriberPriority(mediaType: 'video' | 'audio'): number {
-    const base = this.config.subscriberPriority ?? DEFAULT_SUBSCRIBER_PRIORITY;
-    return mediaType === 'audio' ? Math.max(0, base - 2) : base;
-  }
 
   /** Emergency step-down target: the highest lower rung the received rate carries, at least one rung down. */
   private emergencyDownTarget(): CatalogTrack | null {
@@ -10329,7 +10321,6 @@ export class MoqtPlayer {
           }
           : (subscribeOptions ?? defaultMediaSubscriptionFilter(track?.isLive === true))),
         ...(newGroupRequest ? { newGroupRequest: 0n } : {}),
-        subscriberPriority: varint(BigInt(this.mediaSubscriberPriority(mediaType))),
       };
       // Pre-send ownership (§9.10): register inside onRequestId — a
       // zero-latency SUBSCRIBE_OK must find the pending entry already in place. Adapters
