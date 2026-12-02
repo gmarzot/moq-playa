@@ -7140,12 +7140,23 @@ export class MoqtPlayer {
     return r.rate.read(this.clock.now()) ?? 0;
   }
 
-  /** Emergency step-down target: the highest lower rung the received rate carries, at least one rung down. */
+  /** Received rate for an emergency: the lower of the smoothed rate, which lags a capacity drop, and the last window. Null while warming up. */
+  private videoEmergencyKbps(): number | null {
+    const r = this.videoReceivedRate;
+    if (!r || r.track !== this.qualityController?.currentVideoTrack?.name) return null;
+    const now = this.clock.now();
+    const smoothed = r.rate.read(now);
+    const latest = r.rate.readLatest(now);
+    return smoothed === null || latest === null ? smoothed : Math.min(smoothed, latest);
+  }
+
+  /** Emergency step-down target: the highest lower rung the recent received rate carries, at least one rung down. */
   private emergencyDownTarget(): CatalogTrack | null {
     const qc = this.qualityController;
     if (!qc) return null;
-    const goodputKbps = this.videoReceivedKbps() * MoqtPlayer.ABR_EMERGENCY_GOODPUT_SHARE;
-    return qc.peekVideoQualityAtMost(goodputKbps > 0 ? goodputKbps : Number.POSITIVE_INFINITY, this.undecodableVideoTracks);
+    const kbps = this.videoEmergencyKbps();
+    const goodputKbps = kbps === null ? Number.POSITIVE_INFINITY : kbps * MoqtPlayer.ABR_EMERGENCY_GOODPUT_SHARE;
+    return qc.peekVideoQualityAtMost(goodputKbps, this.undecodableVideoTracks);
   }
 
   /** MSE: the playhead sits in a short gap between buffered ranges. */

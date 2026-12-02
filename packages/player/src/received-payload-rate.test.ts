@@ -64,6 +64,19 @@ describe('selected-source received payload rate', () => {
     expect(rate.read(10_000_000)).toBeLessThanOrEqual(1000);
     expect(rate.read(10_000_000)).toBeGreaterThan(900);
   });
+  it('the latest window reads its own rate, unsmoothed, after warmup', () => {
+    const rate = new ReceivedPayloadRate(); rate.observe(1, 0);
+    for (let n = 1; n <= 4; n++) rate.observe(500_000, n * 1_000_000);
+    expect(rate.readLatest(4_000_000)).toBeNull();
+    rate.observe(500_000, 5_000_000);
+    expect(rate.readLatest(5_000_000)).toBeCloseTo(4000, 6);
+    rate.observe(125_000, 6_000_000);
+    expect(rate.readLatest(6_000_000)).toBeCloseTo(1000, 6);
+    expect(rate.read(6_000_000)).toBeGreaterThan(3000);
+    expect(rate.readLatest(8_000_000)).toBe(0);
+    rate.reset();
+    expect(rate.readLatest(8_000_000)).toBeNull();
+  });
   it('reset drops unfinished bytes and all prior source evidence', () => {
     const rate = stream(20_000, 20_000); rate.reset();
     expect(rate.read(10_000_000)).toBeNull();

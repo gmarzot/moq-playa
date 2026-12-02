@@ -10533,6 +10533,40 @@ describe('MoqtPlayer', () => {
       await player.destroy();
     });
 
+    it('an emergency right after a capacity drop steps to the rung the last window carries', async () => {
+      const ms = createMockMediaSource(0);
+      let nowUs = 0;
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0, clock: { now: () => nowUs } });
+      // 4 Mbps, then a 1 Mbps window: the smoothed rate still carries video-1, the last window only video-2.
+      for (let i = 0; i <= 6; i++) {
+        nowUs = i * 1_000_000;
+        (player as any).observeVideoPayload('video-0', 500_000);
+      }
+      nowUs = 7_000_000;
+      (player as any).observeVideoPayload('video-0', 125_000);
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-2');
+      expect(subscribedSince(adapter, before)).not.toContain('video-1');
+      await player.destroy();
+    });
+
+    it('an emergency after a window with nothing received steps to the lowest rung', async () => {
+      const ms = createMockMediaSource(0);
+      let nowUs = 0;
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0, clock: { now: () => nowUs } });
+      for (let i = 0; i <= 6; i++) {
+        nowUs = i * 1_000_000;
+        (player as any).observeVideoPayload('video-0', 500_000);
+      }
+      nowUs = 7_000_000;
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-2');
+      expect(subscribedSince(adapter, before)).not.toContain('video-1');
+      await player.destroy();
+    });
+
     it('an emergency passes over a rung that does not decode', async () => {
       const ms = createMockMediaSource(0);
       let nowUs = 0;

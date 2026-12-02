@@ -11,6 +11,7 @@ export class ReceivedPayloadRate {
   private bytes = 0;
   private observedUs = 0;
   private estimateKbps: number | null = null;
+  private windowKbps: number | null = null;
 
   /** The first arrival seeds the clock; its transfer began before observation. */
   observe(bytes: number, nowUs: number): void {
@@ -35,8 +36,14 @@ export class ReceivedPayloadRate {
     return this.observedUs >= ReceivedPayloadRate.WARMUP_US ? this.estimateKbps : null;
   }
 
+  /** Rate over the last closed window, unsmoothed; null while warming up. */
+  readLatest(nowUs: number): number | null {
+    this.advance(nowUs);
+    return this.observedUs >= ReceivedPayloadRate.WARMUP_US ? this.windowKbps : null;
+  }
+
   reset(): void {
-    this.startUs = this.lastUs = this.estimateKbps = null;
+    this.startUs = this.lastUs = this.estimateKbps = this.windowKbps = null;
     this.bytes = this.observedUs = 0;
   }
 
@@ -52,6 +59,7 @@ export class ReceivedPayloadRate {
     const elapsedUs = nowUs - this.startUs;
     if (elapsedUs < ReceivedPayloadRate.WINDOW_US) return;
     const rate = this.bytes * 8000 / elapsedUs;
+    this.windowKbps = rate;
     const weight = -Math.expm1(-elapsedUs / ReceivedPayloadRate.TAU_US);
     this.estimateKbps = this.estimateKbps === null ? rate
       : weight * rate + (1 - weight) * this.estimateKbps;
