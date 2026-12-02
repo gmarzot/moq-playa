@@ -7138,7 +7138,7 @@ export class MoqtPlayer {
     const qc = this.qualityController;
     if (!qc) return null;
     const goodputKbps = (this.bandwidthEstimator?.getEstimateKbps() ?? 0) * MoqtPlayer.ABR_EMERGENCY_GOODPUT_SHARE;
-    return goodputKbps > 0 ? qc.peekVideoQualityAtMost(goodputKbps, this.undecodableVideoTracks) : qc.peekLowerVideoQuality(true);
+    return qc.peekVideoQualityAtMost(goodputKbps > 0 ? goodputKbps : Number.POSITIVE_INFINITY, this.undecodableVideoTracks);
   }
 
   /** MSE: the playhead sits in a short gap between buffered ranges. */
