@@ -10533,6 +10533,55 @@ describe('MoqtPlayer', () => {
       await player.destroy();
     });
 
+    it('an emergency passes over a rung that does not decode', async () => {
+      const ms = createMockMediaSource(0);
+      let nowUs = 0;
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0, clock: { now: () => nowUs } });
+      (player as any).undecodableVideoTracks.add('video-2');
+      for (let i = 0; i <= 6; i++) {
+        nowUs = i * 1_000_000;
+        (player as any).observeVideoPayload('video-0', 75_000);
+      }
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-1');
+      expect(subscribedSince(adapter, before)).not.toContain('video-2');
+      await player.destroy();
+    });
+
+    it('an emergency retries past a rung canDecodeVideo rejects', async () => {
+      const ms = createMockMediaSource(0);
+      const canDecodeVideo = vi.fn(async (t: { name: string }) => t.name !== 'video-2');
+      let nowUs = 0;
+      const { adapter, player } = await loadCmafAbr(ms, {
+        startLevel: 0, canDecodeVideo, clock: { now: () => nowUs },
+      } as Partial<MoqtPlayerConfig>);
+      for (let i = 0; i <= 6; i++) {
+        nowUs = i * 1_000_000;
+        (player as any).observeVideoPayload('video-0', 75_000);
+      }
+      const before = (adapter.subscribe as any).mock.calls.length;
+      player.tick();
+      await new Promise(r => setTimeout(r, 0));
+      expect(canDecodeVideo).toHaveBeenCalledWith(expect.objectContaining({ name: 'video-2' }));
+      for (let i = 0; i < 5; i++) player.tick();
+      await new Promise(r => setTimeout(r, 0));
+      expect(subscribedSince(adapter, before)).toContain('video-1');
+      expect(subscribedSince(adapter, before)).not.toContain('video-2');
+      await player.destroy();
+    });
+
+    it('an emergency without a received rate passes over a rung that does not decode', async () => {
+      const ms = createMockMediaSource(0);
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
+      (player as any).undecodableVideoTracks.add('video-1');
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-2');
+      expect(subscribedSince(adapter, before)).not.toContain('video-1');
+      await player.destroy();
+    });
+
     it('an emergency without a received rate steps one rung', async () => {
       const ms = createMockMediaSource(0);
       const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
@@ -13047,7 +13096,7 @@ describe('MSE gap-jump escalation and wiring', () => {
   it('media-gap stalls are counted but exempt from the ABR emergency downshift', async () => {
     const { player, mockMs } = await cmafPlayer();
     const peek = vi.fn(() => null);
-    (player as any).qualityController = { peekLowerVideoQuality: peek };
+    (player as any).qualityController = { peekVideoQualityAtMost: peek };
     (player as any).bufferAbrController = {};
 
     const stallEvents: any[] = [];

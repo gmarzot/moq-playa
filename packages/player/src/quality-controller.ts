@@ -338,19 +338,25 @@ export class QualityController {
 
   /**
    * Peek at the highest lower track whose bitrate is at most `kbps`, else the lowest,
-   * WITHOUT mutating state; one step when a lower track's bitrate is unknown. Bypasses
-   * the cooldown. Returns null if autoQuality is off or already at lowest.
+   * WITHOUT mutating state; one step when a lower track's bitrate is unknown. Tracks
+   * named in `skip` are passed over. Bypasses the cooldown. Returns null if autoQuality
+   * is off or no lower track is left.
    */
-  peekVideoQualityAtMost(kbps: number): CatalogTrack | null {
+  peekVideoQualityAtMost(kbps: number, skip: ReadonlySet<string> = new Set()): CatalogTrack | null {
     if (!this.autoQuality) return null;
     const alts = this.videoAlternatives;
-    if (this.videoIndex >= alts.length - 1) return null;
+    let first: CatalogTrack | null = null;
+    let last: CatalogTrack | null = null;
     for (let i = this.videoIndex + 1; i < alts.length; i++) {
-      const bitrate = alts[i]!.bitrate;
-      if (bitrate === undefined || !(bitrate > 0)) return alts[this.videoIndex + 1] ?? null;
-      if (bitrate / 1000 <= kbps) return alts[i]!;
+      const track = alts[i]!;
+      if (skip.has(track.name)) continue;
+      first ??= track;
+      const bitrate = track.bitrate;
+      if (bitrate === undefined || !(bitrate > 0)) return first;
+      if (bitrate / 1000 <= kbps) return track;
+      last = track;
     }
-    return alts[alts.length - 1] ?? null;
+    return last;
   }
 
   /**

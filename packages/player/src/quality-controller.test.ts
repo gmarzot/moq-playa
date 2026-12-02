@@ -738,4 +738,13 @@ describe('QualityController — emergency step target', () => {
     qc.commitVideoTrack('video-1080p');
     expect(qc.peekVideoQualityAtMost(100)?.name).toBe('video-720p');
   });
+
+  it('passes over skipped rungs', () => {
+    const qc = new QualityController();
+    qc.selectInitialTracks(createTestCatalog());
+    qc.commitVideoTrack('video-1080p');
+    expect(qc.peekVideoQualityAtMost(100, new Set(['video-360p']))?.name).toBe('video-720p');
+    expect(qc.peekVideoQualityAtMost(9000, new Set(['video-720p']))?.name).toBe('video-360p');
+    expect(qc.peekVideoQualityAtMost(100, new Set(['video-720p', 'video-360p']))).toBeNull();
+  });
 });
