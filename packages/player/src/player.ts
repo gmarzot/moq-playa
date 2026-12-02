@@ -3269,15 +3269,17 @@ export class MoqtPlayer {
     const currentGroup = this.videoPipeline?.currentGroupId ?? -1n;
     const isLive = targetTrack?.isLive === true;
     const nextGroup = currentGroup >= 0n && !(viewChange && isLive) ? currentGroup + 1n : undefined;
+    const configured = buildSubscribeOptions(this.config);
     const subscribeOptions = nextGroup !== undefined
       ? {
+          ...(configured?.subscriberPriority !== undefined ? { subscriberPriority: configured.subscriberPriority } : {}),
           subscriptionFilter: {
             type: 'AbsoluteStart' as const,
             startGroup: varint(nextGroup),
             startObject: varint(0n),
           },
         }
-      : (buildSubscribeOptions(this.config) ?? defaultMediaSubscriptionFilter(isLive));
+      : (configured ?? defaultMediaSubscriptionFilter(isLive));
     this.log.info('[SWITCH] subscribing at group=%s (current=%s)', nextGroup ?? 'latest', currentGroup);
     // Determine packaging from catalog
     const packaging: TrackPackaging = mediaTrackPackaging(targetTrack.packaging);
@@ -7126,6 +7128,38 @@ export class MoqtPlayer {
   /** When the link was last found behind a rung: within ABR_LINK_LAG_MEMORY_US it corroborates a short link rate. */
   private lastLinkLagUs = Number.NEGATIVE_INFINITY;
   private static readonly ABR_LINK_LAG_MEMORY_US = 30_000_000;
+  /** An emergency step-down picks a rung at most this share of the received rate. */
+  private static readonly ABR_EMERGENCY_GOODPUT_SHARE = 0.7;
+  /** MSE: a gap this short just ahead of the playhead is a switch's, not starvation. */
+  private static readonly MSE_SHORT_HOLE_SEC = 2;
+
+  /** Emergency step-down target: the highest lower rung the received rate carries, at least one rung down. */
+  private emergencyDownTarget(): CatalogTrack | null {
+    const qc = this.qualityController;
+    if (!qc) return null;
+    const goodputKbps = (this.bandwidthEstimator?.getEstimateKbps() ?? 0) * MoqtPlayer.ABR_EMERGENCY_GOODPUT_SHARE;
+    return qc.peekVideoQualityAtMost(goodputKbps > 0 ? goodputKbps : Number.POSITIVE_INFINITY, this.undecodableVideoTracks);
+  }
+
+  /** MSE: the playhead sits in a short gap between buffered ranges. */
+  private mediaBufferedPastShortHole(source: { readonly mediaElement: unknown }): boolean {
+    const element = source.mediaElement as { readonly currentTime?: unknown; readonly buffered?: TimeRanges } | null;
+    try {
+      const ct = element?.currentTime;
+      const buffered = element?.buffered;
+      if (typeof ct !== 'number' || !Number.isFinite(ct) || !buffered) return false;
+      let previousEnd: number | null = null;
+      for (let i = 0; i < buffered.length; i++) {
+        const start = buffered.start(i);
+        if (start > ct) {
+          return previousEnd !== null && start > previousEnd && start - previousEnd <= MoqtPlayer.MSE_SHORT_HOLE_SEC
+            && buffered.end(i) > start;
+        }
+        previousEnd = buffered.end(i);
+      }
+    } catch { /* A detached element shows no coverage. */ }
+    return false;
+  }
   /** Timestamp (µs) of last MSE stall — gates live CMAF upshift. */
   private lastMseStallUs = 0;
   /** Timestamp (µs) of last video stall — gates LOC upshift. */
@@ -7329,6 +7363,9 @@ export class MoqtPlayer {
         effectiveBufferUs = 0;
       } else if (bufferUs === null) {
         return; // no trustworthy signal yet — hold
+      } else if (bufferUs === 0 && this.mediaBufferedPastShortHole(this.mediaSource)) {
+        // A switch's gap ahead of the playhead: thin, not empty; a lower rung would not fill it.
+        effectiveBufferUs = this.bufferAbrController.lowThresholdUs;
       } else if (bufferUs === 0) {
         // Truly empty — always report emergency, don't let stale
         // bandwidth estimates suppress the downshift.
@@ -7378,7 +7415,7 @@ export class MoqtPlayer {
     const isEmergency = isDown && effectiveBufferUs < this.bufferAbrController.lowThresholdUs;
     // Non-mutating peek — state only changes on commit.
     const newTrack = isDown
-      ? this.qualityController.peekLowerVideoQuality(isEmergency)
+      ? (isEmergency ? this.emergencyDownTarget() : this.qualityController.peekLowerVideoQuality(false))
       : this.qualityController.peekHigherVideoQuality();
     if (!isDown && newTrack && this.decodeCap && (newTrack.bitrate ?? 0) / 1000 >= this.decodeCap.kbps) return;
 
@@ -9650,7 +9687,7 @@ export class MoqtPlayer {
 
         // Emergency downshift: non-mutating peek, deferred commit.
         if (this.qualityController && this.bufferAbrController) {
-          const newTrack = this.qualityController.peekLowerVideoQuality(true);
+          const newTrack = this.emergencyDownTarget();
           if (newTrack) {
             this.noteAbrDownshift(this.clock.now(), true);
             this.log.warn('MSE stall %dms → emergency downshift to %s', durationMs, newTrack.name);
