@@ -11459,30 +11459,48 @@ describe('MoqtPlayer', () => {
         await player.destroy();
       });
 
-      it('dropping over 5% of frames on a rung steps down', async () => {
+      it('dropping over 15% of frames on a rung steps down', async () => {
         const { player, subscribedTo, ms } = await loadLive(500_000);
         let q = { totalFrames: 1000, droppedFrames: 0 };
         ms.getPlaybackQuality = vi.fn(() => q);
         clockUs = 1 * S;
         player.tick();
-        q = { totalFrames: 1300, droppedFrames: 30 };
-        clockUs = 7 * S;
+        q = { totalFrames: 1400, droppedFrames: 80 };
+        clockUs = 14 * S;
         player.tick();
         expect(subscribedTo('video-2')).toBe(true);
-        expect((player as any).decodeCap).toEqual({ kbps: 1500, untilUs: 7 * S + 300 * S });
+        expect((player as any).decodeCap).toEqual({ kbps: 1500, untilUs: 14 * S + 300 * S });
         await player.destroy();
       });
 
-      it('a few dropped frames do not step down', async () => {
+      it('dropping under 15% of frames does not step down', async () => {
         const { player, subscribedTo, ms } = await loadLive(500_000);
         let q = { totalFrames: 1000, droppedFrames: 0 };
         ms.getPlaybackQuality = vi.fn(() => q);
         clockUs = 1 * S;
         player.tick();
-        q = { totalFrames: 1300, droppedFrames: 10 };
-        clockUs = 7 * S;
+        q = { totalFrames: 1400, droppedFrames: 40 };
+        clockUs = 14 * S;
         player.tick();
         expect(subscribedTo('video-2')).toBe(false);
+        await player.destroy();
+      });
+
+      it('frames dropped at a switch splice do not step down', async () => {
+        const { player, subscribedTo, ms } = await loadLive(500_000);
+        let q = { totalFrames: 1000, droppedFrames: 0 };
+        ms.getPlaybackQuality = vi.fn(() => q);
+        clockUs = 1 * S;
+        player.tick();
+        q = { totalFrames: 1150, droppedFrames: 10 };     // a burst, short of a window
+        clockUs = 6 * S;
+        player.tick();
+        expect((player as any).decodeCap).toBeNull();
+        q = { totalFrames: 1400, droppedFrames: 10 };
+        clockUs = 14 * S;
+        player.tick();
+        expect(subscribedTo('video-2')).toBe(false);
+        expect((player as any).decodeCap).toBeNull();
         await player.destroy();
       });
 
@@ -11495,8 +11513,8 @@ describe('MoqtPlayer', () => {
         q = { totalFrames: 1060, droppedFrames: 60 };     // no new frame presented
         clockUs = 1.6 * S;
         player.tick();
-        q = { totalFrames: 1300, droppedFrames: 150 };
-        clockUs = 7 * S;
+        q = { totalFrames: 1400, droppedFrames: 150 };
+        clockUs = 14 * S;
         player.tick();
         expect(subscribedTo('video-2')).toBe(false);
         expect((player as any).decodeCap).toBeNull();
@@ -11511,8 +11529,8 @@ describe('MoqtPlayer', () => {
         player.tick();
         clockUs = 3 * S;
         ms.onStall?.(300, 'media-gap');
-        q = { totalFrames: 1300, droppedFrames: 30 };
-        clockUs = 7 * S;
+        q = { totalFrames: 1400, droppedFrames: 80 };
+        clockUs = 14 * S;
         player.tick();
         expect(subscribedTo('video-2')).toBe(false);
         expect((player as any).decodeCap).toBeNull();

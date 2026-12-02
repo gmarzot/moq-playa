@@ -7082,9 +7082,9 @@ export class MoqtPlayer {
   /** A stall this soon after an ABR upshift fails it: a rung the device cannot keep up with can take that long to stall. */
   private static readonly ABR_UPSHIFT_STALL_TRIAL_US = 120_000_000;
   /** MSE: a rung whose dropped share of video frames tops this over a window is beyond the device's decoder. */
-  private static readonly DECODE_DROP_SHARE = 0.05;
-  private static readonly DECODE_WINDOW_US = 5_000_000;
-  private static readonly DECODE_MIN_FRAMES = 60;
+  private static readonly DECODE_DROP_SHARE = 0.15;
+  /** Video frames per decode window. */
+  private static readonly DECODE_WINDOW_FRAMES = 375;
   /** How long Auto stays below a rung the device could not decode. */
   private static readonly DECODE_CAP_US = 300_000_000;
   /** No new frame presented for this long: the picture is frozen, and frames dropped meanwhile are not judged. */
@@ -7241,11 +7241,11 @@ export class MoqtPlayer {
       this.decodeWindow = { atUs: now, total: q.totalFrames, dropped: q.droppedFrames, track };
       return false;
     }
-    if (now - w.atUs < MoqtPlayer.DECODE_WINDOW_US) return false;
     const frames = q.totalFrames - w.total;
+    if (frames < MoqtPlayer.DECODE_WINDOW_FRAMES) return false;
     const dropped = q.droppedFrames - w.dropped;
     this.decodeWindow = { atUs: now, total: q.totalFrames, dropped: q.droppedFrames, track };
-    return frames >= MoqtPlayer.DECODE_MIN_FRAMES && dropped / frames > MoqtPlayer.DECODE_DROP_SHARE;
+    return dropped / frames > MoqtPlayer.DECODE_DROP_SHARE;
   }
 
   private noteAbrDownshift(now: number, stall = false): void {
