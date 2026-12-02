@@ -10531,6 +10531,18 @@ describe('MoqtPlayer', () => {
       await player.destroy();
     });
 
+    it('an emergency passes over a rung that does not decode', async () => {
+      const ms = createMockMediaSource(0);
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
+      (player as any).undecodableVideoTracks.add('video-2');
+      for (let i = 0; i <= 6; i++) (player as any).bandwidthEstimator.recordGroup(75_000, i * 1_000_000);
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-1');
+      expect(subscribedSince(adapter, before)).not.toContain('video-2');
+      await player.destroy();
+    });
+
     it('an emergency without a received rate steps one rung', async () => {
       const ms = createMockMediaSource(0);
       const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
