@@ -221,3 +221,22 @@ describe('Buffer-based ABR — unknown bitrates', () => {
         }
     });
 });
+
+describe('Buffer-based ABR — per-evaluation upshift multiple', () => {
+    it('an evaluation may replace the configured multiple', () => {
+        const ctrl = new BufferBasedController({
+            clock: new SimClock(),
+            ladder: [{ name: 'top', bitrateKbps: 3000 }, { name: 'low', bitrateKbps: 1500 }],
+            initialIndex: 1,
+            lowThresholdUs: 500_000,
+            highThresholdUs: 4_000_000,
+        });
+        const at = (kbps: number, upshiftBandwidthMultiple?: number) => ctrl.evaluate({
+            bufferDepthUs: 10_000_000, bandwidthEstimateKbps: kbps,
+            ...(upshiftBandwidthMultiple !== undefined ? { upshiftBandwidthMultiple } : {}),
+        }).action;
+        expect(at(5000)).toBe('hold');
+        expect(at(5000, 1.5)).toBe('upshift');
+        expect(at(4400, 1.5)).toBe('hold');
+    });
+});
