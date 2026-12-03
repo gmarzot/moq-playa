@@ -471,8 +471,6 @@ export class MoqtPlayer {
   private bufferAbrController: BufferBasedController | null = null;
   /** Received payload rate of the playing video track; a committed switch starts a new one. */
   private videoReceivedRate: { track: string; rate: ReceivedPayloadRate } | null = null;
-  /** When the last video switch committed (µs). */
-  private lastVideoSwitchCommitUs = Number.NEGATIVE_INFINITY;
   /** Estimated GOP duration in µs, computed from first two group arrivals. */
   private estimatedGopDurationUs = 2_000_000; // default 2s
   private subscriptionManager: SubscriptionManager | null = null;
@@ -3560,7 +3558,6 @@ export class MoqtPlayer {
     }
     this.pendingVideoSwitch = null;
     this.switchInProgress = false;
-    this.lastVideoSwitchCommitUs = this.clock.now();
 
     // Switch is now committed — commit controllers, record stat, fire event.
     // All mutation is deferred to this point. ABR/recovery initiation paths
@@ -7119,8 +7116,6 @@ export class MoqtPlayer {
   private static readonly ABR_EMERGENCY_GOODPUT_SHARE = 0.7;
   /** Live: an upshift needs the measured link rate at this multiple of the target rung. */
   private static readonly ABR_LINK_UPSHIFT_MULTIPLE = 1.5;
-  /** MSE: buffer depth this soon after a switch commits reads the splice, not the link. */
-  private static readonly ABR_SWITCH_SETTLE_US = 2_000_000;
   /** MSE: a gap this short just ahead of the playhead is a switch's, not starvation. */
   private static readonly MSE_SHORT_HOLE_SEC = 2;
 
@@ -7381,8 +7376,6 @@ export class MoqtPlayer {
         effectiveBufferUs = 0;
       } else if (bufferUs === null) {
         return; // no trustworthy signal yet — hold
-      } else if (now - this.lastVideoSwitchCommitUs < MoqtPlayer.ABR_SWITCH_SETTLE_US) {
-        return; // stalls still step down through the MSE stall handler
       } else if (bufferUs === 0 && this.mediaBufferedPastShortHole(this.mediaSource)) {
         // A switch's gap ahead of the playhead: thin, not empty; a lower rung would not fill it.
         effectiveBufferUs = this.bufferAbrController.lowThresholdUs;
@@ -7392,9 +7385,9 @@ export class MoqtPlayer {
         effectiveBufferUs = 0;
       } else if (bufferUs < this.bufferAbrController.lowThresholdUs
         && !(bandwidthKbps > currentBitrateKbps * 1.5)) {
-        // Live with no link rate yet: arrival alone is the publisher's pace, not a slow link.
-        // An empty buffer or a stall still downshifts.
-        if (live && linkKbps === 0) return;
+        // Live: thin coverage is normal for source-paced media and shows no congestion.
+        // An empty buffer, a stall or a link-short reason still downshifts.
+        if (live) return;
         effectiveBufferUs = bufferUs;
       } else if (live && this.isMseDeliveryHealthy(now, upshiftWaitUs)) {
         // Live holds a sub-second cushion: health and link rate gate the upshift, not depth.

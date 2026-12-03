@@ -11029,12 +11029,17 @@ describe('MoqtPlayer', () => {
         await player.destroy();
       });
 
-      it('a thin buffer holds until there is a rate, then downshifts on a slow link', async () => {
+      it('a thin buffer on a link under the rung holds until video lags', async () => {
         const { player, subscribedTo } = await loadLive(400_000);
         clockUs = 1 * S;
+        timeObjects(player, 1_000);
+        player.tick();
+        clockUs = 5 * S;
+        timeObjects(player, 1_000);
         player.tick();
         expect(subscribedTo('video-2')).toBe(false);
-        timeObjects(player, 1_000);
+        (player as any).lastLinkLagUs = clockUs;
+        clockUs = 5.5 * S;
         player.tick();
         expect(subscribedTo('video-2')).toBe(true);
         await player.destroy();
@@ -11090,21 +11095,29 @@ describe('MoqtPlayer', () => {
           oldTrackName: 'video-0', newTrackName: 'video-1', reason: 'bandwidth', abrAction: 'downshift',
         });
 
-        it('an empty buffer does not step down until the splice has settled', async () => {
+        it('a thin buffer holds while the link carries the rung', async () => {
+          const { player, subscribedTo } = await loadLive(200_000);
+          clockUs = 10 * S;
+          timeObjects(player, 2_000);
+          commitSwitch(player);
+          player.tick();
+          clockUs = 13 * S;
+          timeObjects(player, 2_000);
+          player.tick();
+          expect(subscribedTo('video-2')).toBe(false);
+          await player.destroy();
+        });
+
+        it('an empty buffer with nothing ahead steps down at once', async () => {
           const { player, subscribedTo } = await loadLive(0);
           clockUs = 10 * S;
           commitSwitch(player);
-          player.tick();
-          clockUs = 11.9 * S;
-          player.tick();
-          expect(subscribedTo('video-2')).toBe(false);
-          clockUs = 12 * S;
           player.tick();
           expect(subscribedTo('video-2')).toBe(true);
           await player.destroy();
         });
 
-        it('a stall still steps down while the splice settles', async () => {
+        it('a stall steps down', async () => {
           const { player, subscribedTo, ms } = await loadLive(0);
           clockUs = 10 * S;
           commitSwitch(player);
