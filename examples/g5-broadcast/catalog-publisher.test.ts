@@ -211,13 +211,14 @@ describe('broadcast catalog subscription lifecycle', () => {
     expect(parseCatalog(bytes).tracks.map((t) => t.name)).toEqual(parseCatalog(buildCatalogPayload(PARAMS)).tracks.map((t) => t.name));
   });
 
-  it('the catalog version is "draft-01" with and without initialization data (MSF-01 §5.1.1)', () => {
+  it('the catalog version is "draft-02" with and without initialization data, "draft-01" on request (MSF §5.1.1)', () => {
     const version = (params: BroadcastCatalogParams) =>
       JSON.parse(new TextDecoder().decode(buildCatalogPayload(params))).version;
-    expect(version(PARAMS)).toBe('draft-01');
-    expect(version({ ...PARAMS, locVideoConfig: new Uint8Array([1, 2, 3]) })).toBe('draft-01');
+    expect(version(PARAMS)).toBe('draft-02');
+    expect(version({ ...PARAMS, locVideoConfig: new Uint8Array([1, 2, 3]) })).toBe('draft-02');
     expect(version({ ...PARAMS, packaging: 'cmaf', cmaf: { videoInit: new Uint8Array([1]), audioInit: new Uint8Array([2]) } }))
-      .toBe('draft-01');
+      .toBe('draft-02');
+    expect(version({ ...PARAMS, msfVersion: 'draft-01' })).toBe('draft-01');
   });
 
   it('CMAF: an audio track without an init segment is refused', () => {
