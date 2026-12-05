@@ -160,8 +160,10 @@ export function parseCmafChunk(chunk: Uint8Array, context: LocmafTrackContext): 
         if (trFlags & 0x800) compositionTimeOffsets[i] = trVersion === 0 ? view.getUint32((q += 4) - 4) : view.getInt32((q += 4) - 4);
         else compositionTimeOffsets[i] = 0;
     }
-    if (compositionTimeOffsets.some((c) => c > 0x7fffffff) && canonicalTrunVersion(compositionTimeOffsets, context) === 1) {
-        return outside('composition time offsets do not fit a version 1 trun');
+    // Above 0x7FFFFFFF fits only a 0.3 version 0 trun; 0.4 offsets are signed 32-bit (section 15.6).
+    if (compositionTimeOffsets.some((c) => c > 0x7fffffff)
+        && (context.version !== '0.3' || canonicalTrunVersion(compositionTimeOffsets, context) === 1)) {
+        return outside('composition time offsets exceed the signed 32-bit range');
     }
 
     const payload = chunk.subarray(mdat.contentStart, mdat.end);

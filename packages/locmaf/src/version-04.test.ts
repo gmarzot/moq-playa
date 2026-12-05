@@ -196,6 +196,31 @@ describe('canonical trun version (section 15.6)', () => {
         expect(sectionOf(() => reconstructor.reconstruct(object, new LocmafGroupState(), video('0.4'), 0n))).toBe('18');
         expect(reconstructor.reconstruct(object, new LocmafGroupState(), video('0.3'), 0n).kind).toBe('chunk');
     });
+
+    it('0.4 audio and 0.4 video with an edit list reject an offset above 0x7FFFFFFF; 0.3 accepts it', () => {
+        const h = fullHeader(1, 0);
+        h.set(F.TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS, { kind: 'list', values: zz(0x80000000) });
+        const object: LocmafObject = { kind: 'moof', genBoxes: [], header: h, mdat: new Uint8Array(1) };
+        const audio = (version: LocmafVersion) => parseLocmafTrackContext(audioInit(), version);
+        for (const context of [audio('0.4'), elst('0.4')]) {
+            expect(sectionOf(() => reconstructor.reconstruct(object, new LocmafGroupState(), context, 0n))).toBe('18');
+        }
+        for (const context of [audio('0.3'), elst('0.3')]) {
+            expect(reconstructor.reconstruct(object, new LocmafGroupState(), context, 0n).kind).toBe('chunk');
+        }
+    });
+
+    it('0.4 does not compress a version 0 trun with an offset above 0x7FFFFFFF; 0.3 does', () => {
+        const kind = (context: LocmafTrackContext) => {
+            const chunk = buildChunk({ trackId: context.trackId, bmdt: 0, trunVersion: 0, samples: [{ duration: 1024, size: 4, flags: SYNC_FLAGS, cto: 0x80000000 }] });
+            return encoder.encode(chunk, new LocmafGroupState(), context, true, 0n).kind;
+        };
+        const audio = (version: LocmafVersion) => parseLocmafTrackContext(audioInit(), version);
+        expect(kind(audio('0.4'))).toBe('rawBoxes');
+        expect(kind(elst('0.4'))).toBe('rawBoxes');
+        expect(kind(audio('0.3'))).toBe('moof');
+        expect(kind(elst('0.3'))).toBe('moof');
+    });
 });
 
 describe('boxes after or inside the moof/mdat pair (section 8)', () => {

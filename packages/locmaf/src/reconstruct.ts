@@ -281,9 +281,10 @@ export class LocmafReconstructor {
         let compositionTimeOffsets: number[] = new Array<number>(n).fill(0);
         if (r.has(F.TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS)) {
             const signed = requireLength(r, F.TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS, n).map(zigzagDecode);
-            const signedTrun = signed.some((c) => c < 0n) || canonicalTrunVersion([], context) === 1;
+            // Only 0.3 with no negative offset takes the unsigned range; 0.4 offsets are signed 32-bit (section 15.6).
+            const unsigned = context.version === '0.3' && !signed.some((c) => c < 0n);
             compositionTimeOffsets = signed.map((c) => {
-                if (c < I32_MIN || c > (signedTrun ? I32_MAX : U32_MAX)) {
+                if (c < I32_MIN || c > (unsigned ? U32_MAX : I32_MAX)) {
                     throw new LocmafFormatError('18', 0, `composition time offset ${c} does not fit the trun field`);
                 }
                 return Number(c);
