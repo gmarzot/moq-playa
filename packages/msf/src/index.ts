@@ -58,7 +58,7 @@ export { parseMsf01Delta, applyMsf01Delta } from './catalog-delta-msf01.js';
 // ─── Catalog builder (publisher) ────────────────────────────────────
 
 export { buildCatalog } from './catalog-builder.js';
-export type { CatalogBuilderTrack, CatalogBuilderInitDataEntry, BuildCatalogOptions } from './catalog-builder.js';
+export type { CatalogBuilderTrack, CatalogBuilderInitDataEntry, CatalogBuilderPublishTrack, BuildCatalogOptions } from './catalog-builder.js';
 
 // ─── Delta updates ───────────────────────────────────────────────────
 

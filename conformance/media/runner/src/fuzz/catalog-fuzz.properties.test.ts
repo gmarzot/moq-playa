@@ -154,6 +154,8 @@ describe('Catalog crash fuzz — parseCatalogAuto', () => {
       packagingMetadata: 'streamMapping=group', accessibleWindowTime: 30000, keyframeSpacing: 60,
       connectionURI: 'moqt://c.example', authInfo: { cat: 't' }, encryptionScheme: 'moq-secure-objects',
       cipherSuite: 'aes-128-gcm-sha256', keyId: 'k1', trackBaseKey: 'AAAA',
+      // draft-marzot-moq-analytics.
+      metricSets: ['playback'], reportInterval: 2000,
     } satisfies Required<CatalogTrack>;
     const cat: Catalog = { version: 1, generatedAt: 1700000000, isComplete: true, tracks: [track] };
 

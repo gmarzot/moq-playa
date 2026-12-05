@@ -759,6 +759,12 @@ export interface DebugConfig {
    * @see DESIGN-production-readiness.md §6
    */
   readonly logger?: LoggerLike;
+
+  /**
+   * Publish Metric Reports when the catalog asks for them (draft-marzot-moq-analytics).
+   * Default true; false never publishes.
+   */
+  readonly analytics?: boolean;
 }
 
 // ─── MoqtPlayerConfig ─────────────────────────────────────────────────────

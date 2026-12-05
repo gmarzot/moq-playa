@@ -52,7 +52,9 @@ parameter overrides a saved value
 | Advanced | dynamic groups, self-describing objects, LOC timescale, voice processing, H.264 Annex B, certificate hash, status overlay, verbose logging |
 
 URL only: `msf=draft-01` publishes an MSF-01 catalog, for players that do not read MSF-02
-(the default).
+(the default). `analytics=1` asks viewers for analytics (draft-marzot-moq-analytics): each G5
+player publishes a JSON Metric Report every 2 s on `<ns>/analytics/<reporter id>`, track
+`qoe`, over its own session, and the broadcaster reports its own sets on the same layout.
 
 Readouts: SETUP / PUB_NS / per-track FWD badges (green = a relay
 subscription forwarding); BITRATE A/V, FPS ENC, TARGET, OBJECTS A/V,
@@ -78,7 +80,7 @@ repair (`audio order restored/missing/late`) and catch-up starts.
 ### URL parameters
 
 The Connection settings dialog edits most of these; `nsField=`, `locmaf=`,
-`compat=`, `clockUrl=`, `cushion=`, `cushionMax=` and `catchUp=` are set in the
+`compat=`, `clockUrl=`, `cushion=`, `cushionMax=`, `catchUp=` and `analytics=` are set in the
 URL only. A URL with the retired `latency=smooth&latencyMin=X` is rewritten at
 load to `targetLatency=X`; `latency=` and `latencyMax=` are dropped. The page log prints
 `Options: …` at load with what reached the engine.
@@ -95,6 +97,7 @@ load to `targetLatency=X`; `latency=` and `latencyMax=` are dropped. The page lo
 | `warmStart=0` | off: LOC no longer fetches the current group, CMAF/LOCMAF no longer ask for a new one | on |
 | `autoResume=0` | off: a hidden tab waits until it is viewed, retries after a relay refusal included | on |
 | `locmaf=frame` | LOCMAF through WebCodecs instead of MSE | MSE |
+| `analytics=0` | never publish the Metric Reports a broadcast's catalog asks for | follow the catalog |
 | `congestionControl=` | `low-latency` (Low latency) / `throughput` (Smooth): the QUIC hint and the latency posture; see below | browser default |
 | `compat=` | `request-credit`, `empty-objects`: leniency for non-conformant relays | none |
 | `authority=` | CLIENT_SETUP AUTHORITY for tenant-routed relays | none |

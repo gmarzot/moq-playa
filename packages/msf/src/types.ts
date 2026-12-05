@@ -14,8 +14,9 @@
  * @see draft-ietf-moq-cmsf-00 §3.5.1 (adds 'cmaf')
  * @see draft-einarsson-moq-locmaf-01 §5 (adds 'locmaf'; CMSF catalogs only)
  * @see draft-ietf-moq-msf-02 §5.2.4 (adds 'catalog')
+ * @see draft-marzot-moq-analytics (adds 'moqanalytics', a publish track for Metric Reports)
  */
-export type Packaging = 'loc' | 'mediatimeline' | 'eventtimeline' | 'cmaf' | 'locmaf' | 'catalog';
+export type Packaging = 'loc' | 'mediatimeline' | 'eventtimeline' | 'cmaf' | 'locmaf' | 'catalog' | 'moqanalytics';
 
 /**
  * MSF-01 media-timeline template (§5.2.15 / §7.4): the inline fixed-duration
@@ -222,6 +223,13 @@ export interface CatalogTrack {
     readonly keyId?: string;
     /** @see draft-ietf-moq-msf-02 §5.2.41 — base64 */
     readonly trackBaseKey?: string;
+
+    // ─── moqanalytics publish track fields (draft-marzot-moq-analytics) ──
+
+    /** Metric set types the subscriber is asked to report. */
+    readonly metricSets?: readonly string[];
+    /** Requested time between reports, in ms. */
+    readonly reportInterval?: number;
 }
 
 /**

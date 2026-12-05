@@ -1,0 +1,160 @@
+/**
+ * Publishes Metric Reports on an analytics track with PUBLISH: one report per group, the group
+ * id the report's generatedAt (kept increasing), one object per group, lowest priority.
+ *
+ * @see draft-marzot-moq-analytics, Analytics Tracks
+ * @module
+ */
+
+import { isRequestStreamDraft, PublishDoneCode, PublishDoneCode18 } from '@openmoq/transport';
+import type { ControlMessage, DraftVersion, Varint } from '@openmoq/transport';
+import { encodeReportJson } from './report.js';
+import type { MetricReport } from './report.js';
+
+/** The subset of MoqtConnection an analytics track uses. */
+export interface AnalyticsPublishConnection {
+  readonly draftVersion: DraftVersion;
+  publish(namespace: Uint8Array[], name: Uint8Array, trackAlias: bigint): Promise<bigint>;
+  openSubgroup(
+    trackAlias: bigint, groupId: bigint, subgroupId: bigint,
+    opts?: { publisherPriority?: number; endOfGroup?: boolean; firstObject?: boolean },
+  ): Promise<bigint>;
+  sendObject(streamId: bigint, objectId: bigint, payload: Uint8Array): Promise<void>;
+  closeSubgroup(streamId: bigint): Promise<void>;
+  publishDone(requestId: bigint, statusCode: Varint, reason: string): Promise<void>;
+  /** False while the peer holds the track at Forward State 0. */
+  getPublishForwardState?(requestId: bigint): boolean | undefined;
+}
+
+export interface AnalyticsLog {
+  info(msg: string, ...args: unknown[]): void;
+  warn(msg: string, ...args: unknown[]): void;
+}
+
+export type AnalyticsTrackState = 'idle' | 'pending' | 'active' | 'stopped';
+
+/** Publisher priority of analytics objects: after all media. */
+export const ANALYTICS_PUBLISHER_PRIORITY = 255;
+
+export class AnalyticsTrackPublisher {
+  private _state: AnalyticsTrackState = 'idle';
+  private requestId: bigint | null = null;
+  private lastGroupId = -1;
+  private sending = false;
+  /** Responses seen before publish() returned the request id: the peer can answer first. */
+  private early: ControlMessage[] = [];
+  private paused = false;
+
+  constructor(
+    private readonly conn: AnalyticsPublishConnection,
+    private readonly namespace: readonly string[],
+    private readonly trackName: string,
+    private readonly trackAlias: bigint,
+    private readonly log?: AnalyticsLog,
+  ) {}
+
+  get state(): AnalyticsTrackState { return this._state; }
+
+  /** Send PUBLISH. Reports go out once the peer accepts it. */
+  async start(): Promise<void> {
+    if (this._state !== 'idle') return;
+    this._state = 'pending';
+    const te = new TextEncoder();
+    try {
+      this.requestId = await this.conn.publish(this.namespace.map((p) => te.encode(p)), te.encode(this.trackName), this.trackAlias);
+    } catch (err) {
+      this._state = 'stopped';
+      this.log?.warn('Analytics: PUBLISH %s failed: %s', this.label(), (err as Error)?.message ?? String(err));
+    }
+    const early = this.early;
+    this.early = [];
+    for (const msg of early) this.onControlMessage(msg);
+  }
+
+  /** Claim this track's responses. Returns true when the message was this track's. */
+  onControlMessage(msg: ControlMessage): boolean {
+    if (!('requestId' in msg)) return false;
+    if (this.requestId === null) {
+      if (this._state === 'pending') this.early.push(msg);
+      return false;
+    }
+    if (BigInt((msg as { requestId: bigint | number }).requestId) !== this.requestId) return false;
+    switch (msg.type) {
+      case 'PUBLISH_OK':
+      case 'REQUEST_OK':
+        if (this._state === 'pending') {
+          this._state = 'active';
+          this.log?.info('Analytics: publishing %s', this.label());
+        }
+        return true;
+      case 'REQUEST_ERROR':
+      case 'UNSUBSCRIBE':
+        this._state = 'stopped';
+        this.log?.warn('Analytics: %s ended by the peer (%s)', this.label(), msg.type);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** Send one report as a new group. False when not active, paused by the peer, or a send is in flight. */
+  async send(report: MetricReport): Promise<boolean> {
+    if (this._state !== 'active' || this.sending) return false;
+    if (this.forwardPaused()) return false;
+    this.sending = true;
+    const groupId = Math.max(report.generatedAt, this.lastGroupId + 1);
+    try {
+      const sid = await this.conn.openSubgroup(this.trackAlias, BigInt(groupId), 0n, {
+        publisherPriority: ANALYTICS_PUBLISHER_PRIORITY,
+        endOfGroup: true,
+        ...(isRequestStreamDraft(this.conn.draftVersion) ? { firstObject: true } : {}),
+      });
+      this.lastGroupId = groupId;
+      try {
+        await this.conn.sendObject(sid, 0n, encodeReportJson(report));
+      } finally {
+        await this.conn.closeSubgroup(sid);
+      }
+      return true;
+    } catch (err) {
+      if (this.forwardPaused()) return false;
+      this._state = 'stopped';
+      this.log?.warn('Analytics: sending on %s failed: %s', this.label(), (err as Error)?.message ?? String(err));
+      return false;
+    } finally {
+      this.sending = false;
+    }
+  }
+
+  /** The Largest Location of this track when `requestId` is its PUBLISH, else null. */
+  largestLocation(requestId: bigint): { group: bigint; object: bigint } | null {
+    return requestId === this.requestId && this.lastGroupId >= 0 ? { group: BigInt(this.lastGroupId), object: 0n } : null;
+  }
+
+  /** End the track: PUBLISH_DONE (TRACK_ENDED) when it was accepted. */
+  async stop(): Promise<void> {
+    const wasActive = this._state === 'active';
+    this._state = 'stopped';
+    if (!wasActive || this.requestId === null || this.sending) return;
+    const code = isRequestStreamDraft(this.conn.draftVersion) ? PublishDoneCode18.TRACK_ENDED : PublishDoneCode.TRACK_ENDED;
+    try {
+      await this.conn.publishDone(this.requestId, code, 'analytics stopped');
+    } catch {
+      // The session is closing; nothing to end.
+    }
+  }
+
+  /** Whether the peer holds the track at Forward State 0; logs each change. */
+  private forwardPaused(): boolean {
+    const paused = this.requestId !== null && this.conn.getPublishForwardState?.(this.requestId) === false;
+    if (paused !== this.paused) {
+      this.paused = paused;
+      this.log?.info(paused ? 'Analytics: %s paused (Forward State 0)' : 'Analytics: %s resumed', this.label());
+    }
+    return paused;
+  }
+
+  private label(): string {
+    return `${this.namespace.join('/')}/${this.trackName}`;
+  }
+}
