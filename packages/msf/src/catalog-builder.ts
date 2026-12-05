@@ -12,13 +12,23 @@
 
 import { assertFiniteBuilderInput } from './catalog-validate.js';
 
+/**
+ * Track fields that signal a LOCMAF packaging version: `locmafVersion` for 0.3
+ * (LOCMAF-01), the `packagingMetadata` key `version` for 0.4 and later
+ * (LOCMAF-02, which also requires `initRef`).
+ * @see draft-einarsson-moq-locmaf-02 §5
+ */
+export function locmafVersionFields(version: string): { locmafVersion: string } | { packagingMetadata: string } {
+  return version === '0.3' ? { locmafVersion: version } : { packagingMetadata: `version=${version}` };
+}
+
 /** Track definition for catalog construction. */
 export interface CatalogBuilderTrack {
   /** Track name (unique within namespace). @see §5.1.11 */
   readonly name: string;
   /** Packaging format. @see §5.1.12 */
   readonly packaging: 'loc' | 'cmaf' | 'locmaf' | 'mediatimeline' | 'eventtimeline';
-  /** LOCMAF packaging version; present iff packaging is "locmaf". @see draft-einarsson-moq-locmaf-01 §5 */
+  /** LOCMAF-01 version field (0.3); see {@link locmafVersionFields}. @see draft-einarsson-moq-locmaf-01 §5 */
   readonly locmafVersion?: string;
   /** `key=value;…` parameters for the packaging. @see draft-ietf-moq-msf-02 §5.2.5 */
   readonly packagingMetadata?: string;

@@ -44,7 +44,7 @@ export { MSF_VERSION, CATALOG_TRACK_NAME, CMSF_SAP_EVENT_TYPE, LOCMAF_VERSION, S
 
 // ─── Catalog parsing ─────────────────────────────────────────────────
 
-export { parseMsfCatalog, isDelta, parsePackagingMetadata, packagingMetadataValue } from './catalog-msf00.js';
+export { parseMsfCatalog, isDelta, parsePackagingMetadata, packagingMetadataValue, locmafVersionOf } from './catalog-msf00.js';
 // Backward compat alias
 export { parseMsfCatalog as parseCatalog } from './catalog-msf00.js';
 // catalogformat-01
@@ -57,7 +57,7 @@ export { parseMsf01Delta, applyMsf01Delta } from './catalog-delta-msf01.js';
 
 // ─── Catalog builder (publisher) ────────────────────────────────────
 
-export { buildCatalog } from './catalog-builder.js';
+export { buildCatalog, locmafVersionFields } from './catalog-builder.js';
 export type { CatalogBuilderTrack, CatalogBuilderInitDataEntry, BuildCatalogOptions } from './catalog-builder.js';
 
 // ─── Delta updates ───────────────────────────────────────────────────

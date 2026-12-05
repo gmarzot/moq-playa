@@ -9,7 +9,7 @@
  * Pacing: `paceMs > 0` sleeps between chunks (timestamp-style pacing for a live
  * demo); the smoke uses 0 (as fast as possible).
  */
-import { buildCatalog, CATALOG_TRACK_NAME } from '@openmoq/msf';
+import { buildCatalog, CATALOG_TRACK_NAME, locmafVersionFields } from '@openmoq/msf';
 import { LOCMAF_VERSION } from '@openmoq/locmaf';
 import type { MoqtConnection } from '@openmoq/webtransport';
 import type { LoadedFixture, LoadedTrack } from './fixture.js';
@@ -116,8 +116,8 @@ export async function publishObjects(
  * root `initDataList` and tracks reference them by `initRef` (no per-track inline
  * init). Both are built with the same @openmoq/msf `buildCatalog`.
  *
- * `packaging` `locmaf` signals every track as `packaging: "locmaf"` with
- * `locmafVersion` (draft-einarsson-moq-locmaf-01 section 5); the init is
+ * `packaging` `locmaf` signals every track as `packaging: "locmaf"` with its
+ * LOCMAF version (draft-einarsson-moq-locmaf-02 section 5); the init is
  * referenced through the CMSF initDataList/initRef form required by section 6.
  */
 export function buildFixtureCatalog(
@@ -131,7 +131,7 @@ export function buildFixtureCatalog(
   const common = (t: LoadedTrack) => ({
     name: t.meta.name,
     ...(packaging === 'locmaf'
-      ? { packaging: 'locmaf' as const, locmafVersion: LOCMAF_VERSION }
+      ? { packaging: 'locmaf' as const, ...locmafVersionFields(LOCMAF_VERSION) }
       : { packaging: t.meta.packaging }),
     isLive: true as const,
     role: t.meta.role,

@@ -505,8 +505,7 @@ describe('MediaPublisher — LOC Video Config', () => {
 describe('MediaPublisher — self-describing LOC objects', () => {
   const wall = 1_700_000_000_000_000;
   const selfDescribing = { videoCodec: 'avc1.42001f', audioCodec: 'opus', audioConfig: new Uint8Array([1, 2]) };
-  const codecOf = (h: ReturnType<typeof parseLocHeaders>) =>
-    new TextDecoder().decode(h.unknown?.get(0x11n) as Uint8Array);
+  const codecOf = (h: ReturnType<typeof parseLocHeaders>) => h.codecString;
 
   it.each([16, 18] as const)('draft-%i video and audio carry a wall-clock Timestamp and codec string', async (draft) => {
     const conn = recordingConnection();
@@ -519,6 +518,8 @@ describe('MediaPublisher — self-describing LOC objects', () => {
     const profile = { wireProfile: locWireProfileForDraft(draft) };
     const [video, audio] = [1, 2].map((tag) =>
       parseLocHeaders(conn.sends.find((s) => s.payload[0] === tag)!.extensions!, profile));
+    expect(video!.version).toBe(5);
+    expect(audio!.version).toBe(5);
     expect(video!.timescale).toBeUndefined();
     expect(video!.captureTimestamp).toBe(BigInt(wall));
     expect(codecOf(video!)).toBe('avc1.42001f');
@@ -554,7 +555,7 @@ describe('MediaPublisher — self-describing LOC objects', () => {
     await settle();
     const headers = parseLocHeaders(conn.sends[0]!.extensions!, { wireProfile: locWireProfileForDraft(16) });
     expect(headers.timescale).toBeUndefined();
-    expect(headers.unknown?.has(0x11n)).toBeFalsy();
+    expect(headers.codecString).toBeUndefined();
   });
 });
 
@@ -571,10 +572,12 @@ describe('MediaPublisher — LOCMAF packaging', () => {
   const frame = (isKeyframe: boolean, timestampUs: number) => ({ isKeyframe, timestampUs, durationUs: 40_000 });
 
   /** The same video frames through a CMAF and a LOCMAF publisher. */
-  async function publishBoth(frames: ReturnType<typeof frame>[]) {
+  async function publishBoth(frames: ReturnType<typeof frame>[], locmafVersion?: '0.3' | '0.4') {
     const run = async (packaging: 'cmaf' | 'locmaf') => {
       const conn = recordingConnection();
-      const pub = makePublisher(conn, { packaging, cmafInit, wallClockUs: () => wall });
+      const pub = makePublisher(conn, {
+        packaging, cmafInit, wallClockUs: () => wall, ...(packaging === 'locmaf' && locmafVersion ? { locmafVersion } : {}),
+      });
       pub.addVideoAlias(2n);
       frames.forEach((f, i) => pub.publishVideo(chunk(i), f));
       await settle();
@@ -584,13 +587,13 @@ describe('MediaPublisher — LOCMAF packaging', () => {
   }
 
   /** Rebuild each LOCMAF object of one track, group by group. */
-  function reconstructAll(sends: SendRecord[], init: Uint8Array): Uint8Array[] {
-    const context = parseLocmafTrackContext(init);
+  function reconstructAll(sends: SendRecord[], init: Uint8Array, version: '0.3' | '0.4' = '0.4'): Uint8Array[] {
+    const context = parseLocmafTrackContext(init, version);
     const reconstructor = new LocmafReconstructor();
     let state = new LocmafGroupState();
     return sends.map((sent) => {
       if (sent.objectId === 0n) state = new LocmafGroupState();
-      const rebuilt = reconstructor.reconstruct(deserializeLocmafObject(sent.payload), state, context, sent.objectId);
+      const rebuilt = reconstructor.reconstruct(deserializeLocmafObject(sent.payload, version), state, context, sent.objectId);
       expect(rebuilt.kind).toBe('chunk');
       return rebuilt.bytes;
     });
@@ -612,6 +615,30 @@ describe('MediaPublisher — LOCMAF packaging', () => {
     locmaf.conn.sends.forEach((s, i) => {
       expect(s.payload.byteLength).toBeLessThan(cmaf.conn.sends[i]!.payload.byteLength);
     });
+  });
+
+  it('encodes 0.4 by default and 0.3 on request; each rebuilds under its own version', async () => {
+    const frames = [frame(true, 0), frame(false, 40_000), frame(false, 80_000), frame(true, 120_000)];
+    const mfhdSequence = (c: Uint8Array) => new DataView(c.buffer, c.byteOffset).getUint32(20);
+    const trunVersion = (c: Uint8Array) => c[c.findIndex((_, i) => String.fromCharCode(...c.subarray(i, i + 4)) === 'trun') + 4];
+    const v04 = (await publishBoth(frames)).locmaf.conn.sends;
+    const v03 = (await publishBoth(frames, '0.3')).locmaf.conn.sends;
+    const cmafSends = (await publishBoth(frames)).cmaf.conn.sends;
+    const rebuilt04 = reconstructAll(v04, videoInit, '0.4');
+    const rebuilt03 = reconstructAll(v03, videoInit, '0.3');
+    expect(rebuilt04.map(mfhdSequence)).toEqual(cmafSends.map((s) => mfhdSequence(s.payload)));
+    expect(rebuilt04.map(mfhdSequence).some((n) => n !== 0)).toBe(true);
+    expect(rebuilt03.map(mfhdSequence)).toEqual(frames.map(() => 0));
+    expect(rebuilt04.map(trunVersion)).toEqual(frames.map(() => 1));
+    const samples = (c: Uint8Array) => { const { effective, mdat } = samplesOf(c, videoInit); return { ...effective, sequenceNumber: 0, mdat }; };
+    expect(rebuilt04.map(samples)).toEqual(rebuilt03.map(samples));
+    // Fields 18/20 (mfhd sequence number) appear on the wire only under 0.4.
+    const hasSeqField = (sends: SendRecord[]) => sends.some((s) => {
+      const o = deserializeLocmafObject(s.payload, '0.4');
+      return o.kind === 'moof' && (o.header.has(18) || o.header.has(20));
+    });
+    expect(hasSeqField(v04)).toBe(true);
+    expect(hasSeqField(v03)).toBe(false);
   });
 
   it('starts each group with a full header and chains deltas inside it', async () => {
