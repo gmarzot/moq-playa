@@ -39,9 +39,9 @@ import { BufferBasedController } from '@openmoq/playback';
 import type { ClockSource, DecoderCommand, PlaybackEvent, RecoveryAction, RecoveryController, DecoderFeedback } from '@openmoq/playback';
 import type { AltGroup, CatalogState, CatalogTrack } from '@openmoq/msf';
 import type { LocHeaders } from '@openmoq/loc';
-import { LocmafFormatError, LocmafTrackDecoder, deserializeLocmafObject, readVi64, sliceFrames, ticksToMicros, codecDescriptionFromInit, isCmafHeader, isSyncSampleFlags, readCmafChunkSamples, parseEmsgBoxes } from '@openmoq/locmaf';
+import { LocmafFormatError, LocmafTrackDecoder, isSupportedLocmafVersion, deserializeLocmafObject, readVi64, sliceFrames, ticksToMicros, codecDescriptionFromInit, isCmafHeader, isSyncSampleFlags, readCmafChunkSamples, parseEmsgBoxes } from '@openmoq/locmaf';
 import type { EmsgEvent, LocmafEffectiveSamples, GenBox } from '@openmoq/locmaf';
-import { groupByAlt, parseSapTimeline, parseEventTimeline, CMSF_SAP_EVENT_TYPE, isTrackPackagingSupported } from '@openmoq/msf';
+import { groupByAlt, parseSapTimeline, parseEventTimeline, CMSF_SAP_EVENT_TYPE, isTrackPackagingSupported, locmafVersionOf } from '@openmoq/msf';
 
 import { TypedEmitter } from './emitter.js';
 import { HookChain } from './hooks.js';
@@ -1934,7 +1934,7 @@ export class MoqtPlayer {
     const target = this._catalogState.tracks.find((t: CatalogTrack) => t.name === trackName && t.role === 'audio');
     if (!target) throw new Error(`Unknown audio track: "${trackName}"`);
     if (!isTrackPackagingSupported(target)) {
-      throw new Error(`Cannot switch to "${trackName}": unsupported locmafVersion "${target.locmafVersion ?? ''}" (LOCMAF §5)`);
+      throw new Error(`Cannot switch to "${trackName}": unsupported LOCMAF version "${locmafVersionOf(target) ?? ''}" (LOCMAF §5)`);
     }
     if (target.packaging === 'locmaf') {
       throw new Error(`Cannot switch to "${trackName}": audio track switching is not supported for LOCMAF yet`);
@@ -2861,7 +2861,7 @@ export class MoqtPlayer {
     });
   }
 
-  /** The track's LOCMAF decoder, created from its CMAF Header on first use. */
+  /** The track's LOCMAF decoder, created from its CMAF Header and catalog version on first use. */
   private locmafDecoderFor(mediaType: 'video' | 'audio' | 'eventtimeline', trackName: string, trackAlias: bigint): LocmafTrackDecoder | null {
     const existing = this.locmafDecoders.get(trackName);
     if (existing) return existing;
@@ -2874,8 +2874,16 @@ export class MoqtPlayer {
       }
       return null;
     }
+    const version = locmafVersionOf(this._catalogState?.tracks.find((t: CatalogTrack) => t.name === trackName) ?? { packaging: 'locmaf' });
+    if (!isSupportedLocmafVersion(version)) {
+      if (!this.locmafWarned.has(`version:${trackName}`)) {
+        this.locmafWarned.add(`version:${trackName}`);
+        this.log.warn('[LOCMAF] "%s" (%s): unsupported LOCMAF version "%s" — dropping objects', trackName, mediaType, version ?? '');
+      }
+      return null;
+    }
     try {
-      const decoder = new LocmafTrackDecoder(init);
+      const decoder = new LocmafTrackDecoder(init, version);
       this.locmafDecoders.set(trackName, decoder);
       this.locmafDecoderInit.set(trackName, init);
       return decoder;
@@ -3164,10 +3172,10 @@ export class MoqtPlayer {
     if (!targetTrack) {
       throw new Error(`Unknown video track: "${trackName}"`);
     }
-    // LOCMAF §5: a receiver MUST NOT subscribe to a locmafVersion it does not support.
+    // LOCMAF §5: a receiver MUST NOT subscribe to a LOCMAF version it does not support.
     if (!isTrackPackagingSupported(targetTrack)) {
       throw new Error(
-        `Cannot switch to "${trackName}": unsupported locmafVersion "${targetTrack.locmafVersion ?? ''}" (LOCMAF §5)`,
+        `Cannot switch to "${trackName}": unsupported LOCMAF version "${locmafVersionOf(targetTrack) ?? ''}" (LOCMAF §5)`,
       );
     }
     if (!this.undecodableVideoTracks.has(trackName) && this.config.canDecodeVideo

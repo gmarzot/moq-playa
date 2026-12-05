@@ -273,21 +273,35 @@ export function validateReferences(catalog: {
 }
 
 /**
- * Validate the LOCMAF locmafVersion presence rule: it MUST be present (as a JSON
- * string) when packaging is "locmaf" and MUST NOT be present otherwise. The
- * version VALUE is not checked here — an unsupported version parses and is
- * excluded from subscription by `isTrackPackagingSupported`.
+ * Validate how a track signals its LOCMAF version. A locmaf track carries
+ * either `packagingMetadata` (LOCMAF-02 form, version 0.4 on: `initRef` is then
+ * required too) or a string `locmafVersion` (LOCMAF-01 form, version 0.3).
+ * `locmafVersion` MUST NOT be present on any other track. The version VALUE is
+ * not checked here: an unsupported or missing version key parses, and
+ * `isTrackPackagingSupported` excludes the track from subscription.
+ * @see draft-einarsson-moq-locmaf-02 §5
  * @see draft-einarsson-moq-locmaf-01 §5
  */
 export function validateLocmafVersion(track: {
     readonly name: string;
     readonly packaging: string;
     readonly locmafVersion?: unknown;
+    readonly packagingMetadata?: unknown;
+    readonly initRef?: unknown;
 }): void {
     if (track.packaging === 'locmaf') {
-        if (typeof track.locmafVersion !== 'string') {
+        if (track.locmafVersion !== undefined && typeof track.locmafVersion !== 'string') {
+            throw new Error(`Track "${track.name}": locmafVersion must be a string (LOCMAF-01 §5)`);
+        }
+        if (typeof track.packagingMetadata === 'string') {
+            if (typeof track.initRef !== 'string') {
+                throw new Error(
+                    `Track "${track.name}": initRef is required on a locmaf track carrying packagingMetadata (LOCMAF-02 §5)`,
+                );
+            }
+        } else if (track.locmafVersion === undefined) {
             throw new Error(
-                `Track "${track.name}": locmafVersion is required and must be a string when packaging is "locmaf" (LOCMAF §5)`,
+                `Track "${track.name}": a locmaf track requires packagingMetadata with a version key (LOCMAF-02 §5) or locmafVersion (LOCMAF-01 §5)`,
             );
         }
     } else if (track.locmafVersion !== undefined) {
@@ -378,11 +392,12 @@ function parseTrack(
         );
     }
 
-    // LOCMAF §5: locmafVersion (a JSON string) required iff packaging="locmaf".
-    // Checked on the RAW value so a non-string is rejected, not silently dropped.
-    // An unsupported version is NOT a parse error — the track is filtered at
-    // selection time (isTrackPackagingSupported).
-    validateLocmafVersion({ name, packaging, locmafVersion: obj['locmafVersion'] });
+    // LOCMAF §5 version signalling, checked on the RAW values so a non-string is
+    // rejected, not silently dropped. An unsupported version is not a parse
+    // error: the track is filtered at selection time (isTrackPackagingSupported).
+    validateLocmafVersion({
+        name, packaging, locmafVersion: obj['locmafVersion'], packagingMetadata: obj['packagingMetadata'], initRef: obj['initRef'],
+    });
 
     // §7.2 / §8.2: mediatimeline/eventtimeline tracks MUST carry a depends array;
     // MSF-02 §8.3 requires it on an eventtimeline only when its index refers to a
@@ -600,6 +615,22 @@ export function parsePackagingMetadata(value: string): ReadonlyMap<string, strin
 /** One key of a track's `packagingMetadata`, or undefined. @see draft-ietf-moq-msf-02 §5.2.5 */
 export function packagingMetadataValue(track: { readonly packagingMetadata?: string }, key: string): string | undefined {
     return track.packagingMetadata === undefined ? undefined : parsePackagingMetadata(track.packagingMetadata).get(key);
+}
+
+/**
+ * The LOCMAF packaging version a locmaf track signals: the `version` key of its
+ * `packagingMetadata` (LOCMAF-02), else its `locmafVersion` (LOCMAF-01).
+ * Undefined for any other packaging, or when neither carries a version.
+ * @see draft-einarsson-moq-locmaf-02 §5
+ */
+export function locmafVersionOf(track: {
+    readonly packaging: string;
+    readonly packagingMetadata?: string;
+    readonly locmafVersion?: string;
+}): string | undefined {
+    if (track.packaging !== 'locmaf') return undefined;
+    if (track.packagingMetadata !== undefined) return packagingMetadataValue(track, 'version');
+    return track.locmafVersion;
 }
 
 /** Parse the §5.2.15 template 6-tuple; a malformed template is a PROTO error (not silently dropped). */

@@ -39,7 +39,7 @@ import { isRequestStreamDraft } from '@openmoq/transport';
 import { buildChunk } from '../shared/browser/cmaf-mux.js';
 import { GroupBurstConnection, type GroupBurstOptions } from './group-burst.js';
 import {
-  LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, serializeLocmafObject,
+  LOCMAF_VERSION, LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, serializeLocmafObject, type LocmafVersion,
   type LocmafTrackContext,
 } from '@openmoq/locmaf';
 
@@ -182,13 +182,16 @@ export interface MediaPublisherOptions {
    * Object payload format. `loc` (default): the encoded frame. `cmaf`: one
    * CMAF chunk (moof + mdat) per frame, decode time in microseconds so it
    * matches the capture timestamp property (CMSF-01 §3.3). `locmaf`: that
-   * chunk as a LOCMAF Object (draft-einarsson-moq-locmaf-01); subgroups only.
+   * chunk as a LOCMAF Object (draft-einarsson-moq-locmaf-02); subgroups only.
    */
   packaging?: 'loc' | 'cmaf' | 'locmaf';
+  /** LOCMAF version to encode. Default 0.4; must match the catalog. */
+  locmafVersion?: LocmafVersion;
   /**
    * LOC objects for receivers without a catalog: each also carries the codec
-   * string (0x11, not in LOC-04) and the audio config; video keeps its video
-   * config. Timestamps stay wall clock (no Timescale, LOC-04 §2.3.1.1).
+   * string (LOC-05 Codec String, so the objects are LOC-05) and the audio
+   * config; video keeps its video config. Timestamps stay wall clock (no
+   * Timescale, LOC-04 §2.3.1.1).
    * With CMAF packaging, the CMAF header (init segment) instead rides the first
    * object of a group, at most once a second per track.
    */
@@ -214,8 +217,6 @@ export interface MediaPublisherOptions {
 /** Drafts whose wire behavior this publisher implements explicitly. */
 const SUPPORTED_DRAFTS: readonly DraftVersion[] = [14, 16, 18, 22];
 
-/** Codec string property (proposed for LOC; odd id, bytes). */
-const LOC_PROP_CODECSTRING = 0x11n;
 const MICROS_PER_SECOND = 1_000_000n;
 /** Shortest gap between in-band CMAF headers on one track. */
 const CMAF_HEADER_REPEAT_US = 1_000_000n;
@@ -296,6 +297,7 @@ export class MediaPublisher {
   private readonly cmafHeaderSentUs: { video: bigint | null; audio: bigint | null } = { video: null, audio: null };
   private readonly locTimescale: boolean;
   private readonly locmafEncoder = new LocmafEncoder();
+  private readonly locmafVersion: LocmafVersion;
   private readonly locmafContexts = new Map<'video' | 'audio', LocmafTrackContext>();
   /** LOCMAF chaining state of the open video group. */
   private videoLocmafState = new LocmafGroupState();
@@ -409,6 +411,7 @@ export class MediaPublisher {
     this.audioQueueMax = options.audioQueueMax ?? 50;
     this.pauseProbeMs = options.pauseProbeMs ?? PAUSE_PROBE_MS;
     this.locmaf = options.packaging === 'locmaf';
+    this.locmafVersion = options.locmafVersion ?? LOCMAF_VERSION;
     this.cmaf = options.packaging === 'cmaf' || this.locmaf;
     this.cmafInit = options.cmafInit;
     this.locTimescale = options.locTimescale === true
@@ -1047,16 +1050,15 @@ export class MediaPublisher {
   }
 
   /** Draft 18 and later give LOC-01's 0x02/0x04 Track scope, so they carry LOC-04's ids;
-   *  self-describing objects use LOC-04's ids on every draft. */
-  private locOptions(): { wireProfile: ReturnType<typeof locWireProfileForDraft>; locVersion: 1 | 4 } {
-    const locVersion = isRequestStreamDraft(this.draft) || this.selfDescribing || this.locTimescale ? 4 : 1;
+   *  self-describing objects carry the LOC-05 Codec String on every draft. */
+  private locOptions(): { wireProfile: ReturnType<typeof locWireProfileForDraft>; locVersion: 1 | 4 | 5 } {
+    const locVersion = this.selfDescribing ? 5 : isRequestStreamDraft(this.draft) || this.locTimescale ? 4 : 1;
     return { wireProfile: locWireProfileForDraft(this.draft), locVersion };
   }
 
   /** Capture time (with Timescale if asked), plus the codec string on a self-describing object. */
   private timing(captureUs: bigint, codec: string | undefined): LocHeaders {
-    const codecString = this.selfDescribing && codec !== undefined
-      ? { unknown: new Map([[LOC_PROP_CODECSTRING, new TextEncoder().encode(codec)]]) } : {};
+    const codecString = this.selfDescribing && codec !== undefined ? { codecString: codec } : {};
     return this.locTimescale
       ? { timestamp: captureUs, timescale: MICROS_PER_SECOND, ...codecString }
       : { captureTimestamp: captureUs, ...codecString };
@@ -1235,7 +1237,7 @@ export class MediaPublisher {
       const init = this.cmafInit?.();
       const initBytes = track === 'video' ? init?.videoInit : init?.audioInit;
       if (!initBytes) throw new Error(`LOCMAF ${track}: no CMAF init segment to encode against`);
-      context = parseLocmafTrackContext(initBytes);
+      context = parseLocmafTrackContext(initBytes, this.locmafVersion);
       this.locmafContexts.set(track, context);
     }
     const object = this.locmafEncoder.encode(chunk, state, context, false, objectId);

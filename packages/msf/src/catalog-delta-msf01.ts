@@ -200,7 +200,10 @@ function applyCloneOp(t: Partial<CatalogTrack>, tracks: readonly CatalogTrack[],
         throw new Error(`Cannot clone track "${t.name ?? ''}": parent track "${parentName}"${ns} not found in the current catalog (§5.3)`);
     }
     const { parentName: _pn, parentNamespace: _pns, ...overrides } = t;
-    const cloned = { ...parent, ...overrides, name: t.name! } as CatalogTrack;
+    const reset = overrides.depends !== undefined || overrides.dependsRenderGroups !== undefined
+        ? { dependsDeclared: undefined, dependsRenderGroups: overrides.dependsRenderGroups }
+        : {};
+    const cloned = { ...parent, ...overrides, ...reset, name: t.name! } as CatalogTrack;
     if (cloned.namespace === undefined && catalogNamespace !== undefined) {
         return { ...cloned, namespace: catalogNamespace };
     }

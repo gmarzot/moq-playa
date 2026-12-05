@@ -12,7 +12,7 @@ const TRACK_ORDER: readonly string[] = [
   // identity
   'namespace', 'name', 'parentNamespace', 'parentName',
   // packaging and delivery
-  'packaging', 'locmafVersion', 'initRef', 'maxGrpSapStartingType', 'maxObjSapStartingType',
+  'packaging', 'packagingMetadata', 'locmafVersion', 'initRef', 'maxGrpSapStartingType', 'maxObjSapStartingType',
   'eventType', 'isLive', 'trackDuration', 'targetLatency', 'buffers',
   // selection
   'role', 'label', 'lang', 'accessibility',

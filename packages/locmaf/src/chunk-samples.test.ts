@@ -13,6 +13,8 @@ import { NON_SYNC_FLAGS, SYNC_FLAGS, buildChunk, stypBox, videoInit } from '../t
 import { concat, fullBox, i32, isoBox, u32, u64 } from '../test-support/bytes.js';
 
 const video = parseLocmafTrackContext(videoInit());
+/** Version 0.3 still rides a chunk with trailing boxes verbatim. */
+const video03 = parseLocmafTrackContext(videoInit(), '0.3');
 const two = [
     { duration: 3000, size: 3, flags: SYNC_FLAGS },
     { duration: 3000, size: 2, flags: NON_SYNC_FLAGS },
@@ -48,7 +50,7 @@ describe('readCmafChunkSamples', () => {
         ['an empty second trun', buildChunk({ bmdt: 90000, samples: two, mdat: payload, extraTrun: true })],
         ['a trailing box', buildChunk({ bmdt: 90000, samples: two, mdat: payload, trailing: [isoBox('free')] })],
     ])('reads samples from a chunk outside the field model: %s', (_name, chunk) => {
-        expect(parseCmafChunk(chunk, video).fits).toBe(false);
+        expect(parseCmafChunk(chunk, video03).fits).toBe(false);
         expectTwoSamples(chunk);
     });
 
@@ -138,7 +140,7 @@ describe('readCmafChunkSamples', () => {
             isoBox('moof', fullBox('mfhd', 0, 0, u32(1)), isoBox('traf', tfhd, tfdt, trunA(offset), trunB));
         const moof = moofOf(moofOf(0).length + 8);
         const chunk = concat(moof, isoBox('mdat', payload));
-        expect(parseCmafChunk(chunk, video).fits).toBe(false);
+        expect(parseCmafChunk(chunk, video03).fits).toBe(false);
         expectTwoSamples(chunk);
     });
 
