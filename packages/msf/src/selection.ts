@@ -11,23 +11,25 @@
 
 import type { CatalogTrack, CatalogState, RenderGroup, AltGroup, TrackConstraints } from './types.js';
 import { SUPPORTED_LOCMAF_VERSIONS } from './types.js';
+import { locmafVersionOf } from './catalog-msf00.js';
 
 /**
  * Whether a receiver may subscribe to this track given its packaging version.
  *
- * Returns false for a `locmaf` track whose `locmafVersion` is not in
- * {@link SUPPORTED_LOCMAF_VERSIONS}: such a track MUST NOT be subscribed, but the
+ * Returns false for a `locmaf` track whose LOCMAF version ({@link locmafVersionOf})
+ * is missing or not in {@link SUPPORTED_LOCMAF_VERSIONS}: such a track MUST NOT be subscribed, but the
  * catalog remains valid and an alternative packaging of the same source MAY be
  * selected instead. Also false for a `catalog` track, which names another catalog
  * rather than media. Every other packaging is reported supported here (codec
  * capability is a separate, runtime concern).
- * @see draft-einarsson-moq-locmaf-01 §5
+ * @see draft-einarsson-moq-locmaf-02 §5
  * @see draft-ietf-moq-msf-02 §5.2.4
  */
 export function isTrackPackagingSupported(track: CatalogTrack): boolean {
     if (track.packaging === 'catalog') return false;
     if (track.packaging !== 'locmaf') return true;
-    return track.locmafVersion !== undefined && SUPPORTED_LOCMAF_VERSIONS.includes(track.locmafVersion);
+    const version = locmafVersionOf(track);
+    return version !== undefined && SUPPORTED_LOCMAF_VERSIONS.includes(version);
 }
 
 /**
