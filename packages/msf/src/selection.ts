@@ -20,13 +20,14 @@ import { locmafVersionOf } from './catalog-msf00.js';
  * is missing or not in {@link SUPPORTED_LOCMAF_VERSIONS}: such a track MUST NOT be subscribed, but the
  * catalog remains valid and an alternative packaging of the same source MAY be
  * selected instead. Also false for a `catalog` track, which names another catalog
- * rather than media. Every other packaging is reported supported here (codec
+ * rather than media, and for a `moqanalytics` track, which a subscriber
+ * publishes. Every other packaging is reported supported here (codec
  * capability is a separate, runtime concern).
  * @see draft-einarsson-moq-locmaf-02 §5
  * @see draft-ietf-moq-msf-02 §5.2.4
  */
 export function isTrackPackagingSupported(track: CatalogTrack): boolean {
-    if (track.packaging === 'catalog') return false;
+    if (track.packaging === 'catalog' || track.packaging === 'moqanalytics') return false;
     if (track.packaging !== 'locmaf') return true;
     const version = locmafVersionOf(track);
     return version !== undefined && SUPPORTED_LOCMAF_VERSIONS.includes(version);

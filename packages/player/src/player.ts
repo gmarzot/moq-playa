@@ -104,8 +104,15 @@ import {
   type TimelineState,
 } from './timeline-manager.js';
 import { isDraft22, isRequestStreamDraft } from '@openmoq/transport';
+import {
+  AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, bitrateSince, sessionSet, transportSet,
+} from './analytics/index.js';
+import type { MetricSet } from './analytics/index.js';
 
 // ─── Constants ──────────────────────────────────────────────────────
+
+/** Track alias of the analytics track; the player publishes no other track. */
+const ANALYTICS_TRACK_ALIAS = 1n;
 
 /** Max objects to stage during make-before-break switch before force-completing. */
 const SWITCH_STAGING_MAX_OBJECTS = 100;
@@ -741,6 +748,16 @@ export class MoqtPlayer {
 
   /** QUIC handshake RTT — used for startup buffer network classification. */
   private _handshakeRttMs: number | undefined;
+
+  /** The transport binding of the current session, when the player created it. */
+  private transportBinding: 'webtransport' | 'quic' | undefined;
+  /** Metric Reports the catalog requested, and the session they go out on. */
+  private analytics: AnalyticsSession | null = null;
+  private analyticsConn: MoqtConnection | null = null;
+  /** Per-track receive counters for the analytics `inbound-track` sets. */
+  private readonly inboundTracks = new InboundTrackCounters();
+  /** Bytes received per track at the previous report, for the received bitrate. */
+  private readonly inboundRateMarks = new Map<string, { bytes: number; atMs: number }>();
 
   /**
    * Request ID returned by the catalog SUBSCRIBE.
@@ -2246,6 +2263,7 @@ export class MoqtPlayer {
     if (obj.kind === 'data') {
       const bytes = obj.payload ? obj.payload.byteLength : 0;
       this._stats.recordMediaObject(bytes);
+      this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
       this.recordDeliverySpans(obj);
       if (mediaType === 'video' || mediaType === 'audio') {
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
@@ -2470,6 +2488,8 @@ export class MoqtPlayer {
     this._catalogState = state;
     if (this.qualityController?.updateCatalog(state)) this.syncBufferAbrController();
     this.emitter.emit('catalog_updated', { type: 'catalog_updated', catalog: state });
+    // A later catalog, or the first one on a migrated session, can ask for analytics.
+    this.maybeStartAnalytics(state);
     const sw = this.pendingVideoSwitch;
     if (sw && !this.switchInProgress && !state.tracks.some(t => t.role === 'video' && t.name === sw.newTrackName)) {
       this.abortPendingVideoSwitch(sw, new Error(`the catalog removed "${sw.newTrackName}"`));
@@ -3814,6 +3834,7 @@ export class MoqtPlayer {
       if (obj.kind === 'data') {
         const bytes = obj.payload ? obj.payload.byteLength : 0;
         this._stats.recordMediaObject(bytes);
+        this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
         this.recordDeliverySpans(obj);
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
         if (mediaType === 'video' && bytes > 0) {
@@ -3897,6 +3918,7 @@ export class MoqtPlayer {
       if (obj.kind === 'data') {
         const bytes = obj.payload ? obj.payload.byteLength : 0;
         this._stats.recordMediaObject(bytes);
+        this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
         this.recordDeliverySpans(obj);
         if (mediaType === 'video' || mediaType === 'audio') {
           this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
@@ -4170,6 +4192,7 @@ export class MoqtPlayer {
         throw new Error('Player destroyed or connection superseded during transport creation');
       }
       this._handshakeRttMs = transport.handshakeRttMs;
+      this.transportBinding = transport.kind ?? 'webtransport';
       if (this._handshakeRttMs !== undefined) {
         const classification = this._handshakeRttMs < 1 ? 'LAN (2 frames)'
           : this._handshakeRttMs < 5 ? 'near-LAN (3 frames)'
@@ -5988,6 +6011,108 @@ export class MoqtPlayer {
     return { location, kind: 'payload', payload: obj.payload };
   }
 
+  /**
+   * Publish Metric Reports on the current session when the catalog asks for them and
+   * `config.analytics` allows it.
+   * @see draft-marzot-moq-analytics, Catalog-Directed Delivery
+   */
+  private maybeStartAnalytics(catalog: CatalogState): void {
+    const conn = this.connection;
+    if (this.config.analytics === false || !conn) return;
+    if (this.analytics && this.analyticsConn === conn) return;
+    const namespace = typeof this.config.namespace === 'string' ? this.config.namespace : this.config.namespace.join('/');
+    const request = findAnalyticsRequest(catalog.publishTracks, namespace);
+    if (!request) return;
+    this.stopAnalytics();
+    const session = new AnalyticsSession(conn, request, {
+      role: 'subscriber',
+      trackAlias: ANALYTICS_TRACK_ALIAS,
+      log: this.log,
+      collect: (now) => this.collectMetricSets(now, conn),
+    });
+    this.analytics = session;
+    this.analyticsConn = conn;
+    // A relay that holds the track at Forward State 0 resumes it with a REQUEST_UPDATE, whose answer carries this.
+    conn.setLargestLocationProvider?.((requestId) => this.analytics?.largestLocation(requestId) ?? null);
+    this.log.info('Analytics: reporting %s every %d ms as %s',
+      (request.metricSets ?? ['all sets']).join(', '), request.intervalMs, session.reporterId);
+    void session.start();
+  }
+
+  private stopAnalytics(): void {
+    const session = this.analytics;
+    this.analytics = null;
+    this.analyticsConn = null;
+    void session?.stop();
+  }
+
+  /** The player's metric sets: session, transport, inbound tracks and media, playback. */
+  private async collectMetricSets(now: number, conn: MoqtConnection): Promise<MetricSet[]> {
+    const stats = this.stats;
+    const sets: MetricSet[] = [
+      sessionSet('S1', now, {
+        transportId: 'T1',
+        draftVersion: conn.draftVersion,
+        ...(this.transportBinding !== undefined ? { binding: this.transportBinding } : {}),
+        state: 'established',
+        setupTimeMs: stats.ttffBreakdown?.setupCompleteMs ?? null,
+      }),
+    ];
+    const transport = await conn.getTransportStats();
+    if (transport) sets.push(transportSet('T1', 'S1', now, transport));
+
+    const playing: Array<{ name: string; kind: 'video' | 'audio' }> = [];
+    if (this.currentVideoTrack !== undefined) playing.push({ name: this.currentVideoTrack, kind: 'video' });
+    if (this.currentAudioTrack !== undefined) playing.push({ name: this.currentAudioTrack, kind: 'audio' });
+    const catalogTrack = (name: string): CatalogTrack | undefined => this._catalogState?.tracks.find((t) => t.name === name);
+    for (const name of this.inboundTracks.trackNames()) {
+      const snap = this.inboundTracks.snapshot(name)!;
+      const trackNamespace = catalogTrack(name)?.namespace;
+      sets.push(metricSet('inbound-track', `IT:${name}`, now, {
+        ...(trackNamespace !== undefined ? { namespace: trackNamespace.split('/') } : {}),
+        trackName: name,
+        sessionId: 'S1',
+        ...snap,
+      }));
+      const bitrate = bitrateSince(this.inboundRateMarks.get(name), snap.bytesReceived, now);
+      this.inboundRateMarks.set(name, { bytes: snap.bytesReceived, atMs: now });
+      const kind = playing.find((p) => p.name === name)?.kind;
+      if (kind === undefined) continue;
+      const video = kind === 'video';
+      // MSE decodes inside the media element, so its frame counts come from there.
+      const quality = video && this.usesMse(catalogTrack(name)?.packaging) ? this.mediaSource?.getPlaybackQuality?.() ?? null : undefined;
+      sets.push(metricSet('inbound-media', `IM:${name}`, now, {
+        trackId: `IT:${name}`,
+        kind,
+        codec: catalogTrack(name)?.codec ?? (video ? stats.currentVideoCodec : stats.currentAudioCodec),
+        bitrate,
+        framesDecoded: !video ? undefined : quality !== undefined ? quality?.totalFrames : stats.framesDecoded,
+        framesDropped: !video ? undefined : quality !== undefined ? quality?.droppedFrames : stats.framesDropped,
+        width: video ? stats.currentResolution?.width : undefined,
+        height: video ? stats.currentResolution?.height : undefined,
+      }));
+    }
+
+    const ms = this.mediaSource;
+    const videoAheadMs = ms && 'getBufferAheadMsByKind' in ms
+      ? (ms as { getBufferAheadMsByKind: () => { video: number | null } }).getBufferAheadMsByKind().video : null;
+    const videoTrack = this.currentVideoTrack !== undefined ? catalogTrack(this.currentVideoTrack) : undefined;
+    sets.push(metricSet('playback', 'P1', now, {
+      trackIds: playing.filter((p) => this.inboundTracks.snapshot(p.name)).map((p) => `IT:${p.name}`),
+      renderGroup: videoTrack?.renderGroup,
+      state: this.state === 'loading' ? 'startup'
+        : this.state === 'playing' ? (stats.ongoingStallMs > 0 ? 'stalled' : 'playing')
+        : this.state === 'paused' || this.state === 'ended' ? this.state : undefined,
+      startupTime: stats.timeToFirstFrameMs !== null ? stats.timeToFirstFrameMs / 1000 : undefined,
+      bufferLevel: videoAheadMs !== null ? videoAheadMs / 1000 : undefined,
+      targetLatency: stats.targetLatencyMs > 0 ? stats.targetLatencyMs / 1000 : undefined,
+      stallCount: stats.stallCount,
+      totalStallTime: stats.totalStallDurationMs / 1000,
+      switches: stats.qualitySwitchCount,
+    }));
+    return sets;
+  }
+
   /** Readiness: today's first-catalog block, run once with the converged state. */
   /** Announce the catalog. A throwing listener is logged: it must not skip the media subscribe that follows. */
   private emitCatalogReceived(catalog: CatalogState): void {
@@ -6010,6 +6135,7 @@ export class MoqtPlayer {
     this.emitCatalogReceived(catalogState);
     if (this._destroyed || this.isTerminalState() || this.connection !== conn || this.bootstrapGeneration !== gen) return;
     this.log.info('Catalog received (bootstrap): %d tracks', catalogState.tracks.length);
+    this.maybeStartAnalytics(catalogState);
     if (this.pipelinesCreated) {
       // Pipelines already exist: media was subscribed from knownTracks, or
       // is re-subscribed here after a migration.
@@ -7459,6 +7585,7 @@ export class MoqtPlayer {
     // in-flight transaction sees _destroyed at its next validation and rolls back;
     // detaching + closing the candidate here stops its callbacks and unblocks it.
     this.pendingGoaway = null; // never act on a queued GOAWAY after destruction
+    this.stopAnalytics();
     if (this.reconnect?.timer) clearTimeout(this.reconnect.timer);
     this.reconnect = null;
     this.follower.destroy();
@@ -8770,6 +8897,7 @@ export class MoqtPlayer {
       this.log.info('Ignoring control message from a superseded session: %s', msg.type);
       return;
     }
+    if (this.analytics?.onControlMessage(msg)) return;
     if (this.follower.onResponse(msg)) return;
     if ((msg.type === 'SUBSCRIBE_OK' || msg.type === 'REQUEST_ERROR') && 'requestId' in msg) {
       const answeredReqId = BigInt((msg as { requestId: bigint | number }).requestId);
@@ -9323,6 +9451,7 @@ export class MoqtPlayer {
         }
         this.emitCatalogReceived(catalogState);
         if (!live()) return;
+        this.maybeStartAnalytics(catalogState);
 
         if (this.pipelinesCreated) {
           // Pipelines already exist: media was subscribed from knownTracks, or

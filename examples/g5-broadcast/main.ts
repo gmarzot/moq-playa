@@ -21,6 +21,10 @@ import type { BroadcastSessionConnection, CarriedCatalog, TrackStatus } from './
 import { BroadcastAttempt } from './broadcast-attempt.js';
 import type { AttemptResources } from './broadcast-attempt.js';
 import { buildCatalogPayload } from './catalog-publisher.js';
+import { AnalyticsSession } from '@openmoq/player';
+import {
+  ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, analyticsLog, analyticsNamespaceFor, broadcasterRequest,
+} from './analytics.js';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
 import type { MediaPublisher, MediaPublisherOptions } from './media-publisher.js';
 import { CMAF_AUDIO_TRACK_ID, CMAF_VIDEO_TRACK_ID } from './media-publisher.js';
@@ -171,6 +175,9 @@ let videoDynamicGroups = false;
 const NEW_GROUP_REQUEST_PARAM = 0x32n;
 /** `?msf=draft-01`: the catalog follows MSF-01, for players that do not read MSF-02. URL only. */
 const msfVersion: 'draft-01' | 'draft-02' = params.get('msf') === 'draft-01' ? 'draft-01' : 'draft-02';
+/** `?analytics=1`: the catalog asks viewers for Metric Reports and the broadcaster reports its
+ *  own (draft-marzot-moq-analytics). URL only. */
+const analyticsOn = params.get('analytics') === '1';
 /** `?locmafVersion=0.3`: LOCMAF 0.3 (draft-einarsson-moq-locmaf-01) instead of 0.4. URL only. */
 const locmafVersion: '0.3' | '0.4' = params.get('locmafVersion') === '0.3' ? '0.3' : '0.4';
 /** `?packaging=cmaf|locmaf`: objects as CMAF chunks (CMSF-01) or LOCMAF Objects instead of LOC. */
@@ -471,7 +478,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     const saved = storageSet(() => sessionStorage, SETTINGS_KEY, qs);
     const next = new URLSearchParams(saved ? '' : qs);
     const current = new URLSearchParams(window.location.search);
-    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'locmafVersion']) {
+    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'locmafVersion', 'analytics']) {
       const value = current.get(key);
       if (value) next.set(key, value);
     }
@@ -773,6 +780,8 @@ let fpsEnc = 0, vKbps = 0, aKbps = 0;
 /** When frames went into the encoder, by capture stamp. */
 const encodeStartMs = new Map<number, number>();
 let encodeMsTotal = 0, encodeMsCount = 0, statusStatsAtMs = 0;
+/** Encode time since the page loaded, ms, for the analytics media-source set. */
+let encodeMsCumulative = 0;
 
 function noteEncodeStart(stampUs: number): void {
   // Frames the encoder drops never come back.
@@ -784,7 +793,9 @@ function noteEncodeEnd(stampUs: number): void {
   const startMs = encodeStartMs.get(stampUs);
   if (startMs === undefined) return;
   encodeStartMs.delete(stampUs);
-  encodeMsTotal += performance.now() - startMs;
+  const spentMs = performance.now() - startMs;
+  encodeMsTotal += spentMs;
+  encodeMsCumulative += spentMs;
   encodeMsCount++;
 }
 
@@ -1408,6 +1419,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         targetLatencyMs,
         packaging,
         msfVersion,
+        ...(analyticsOn ? { analytics: { namespace } } : {}),
         ...(packaging === 'locmaf' ? { locmafVersion } : {}),
         // Opus is decoded at 48 kHz whatever the capture rate (RFC 7845 §5.1); the encoder resamples.
         ...(audio ? { audio: { ...audio, ...(activeAudioCodec === 'opus' ? { sampleRate: 48_000 } : {}),
@@ -1503,8 +1515,10 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         const value = msg.parameters.get(NEW_GROUP_REQUEST_PARAM)?.[0];
         if (typeof value === 'bigint') session.handleNewGroupRequest(BigInt(msg.existingRequestId), value);
       };
+      let analytics: AnalyticsSession | null = null;
       // A draft-18 resume must carry the Largest Location (§5.1).
-      conn.setLargestLocationProvider((requestId) => session.largestLocation(requestId));
+      conn.setLargestLocationProvider((requestId) =>
+        session.largestLocation(requestId) ?? analytics?.largestLocation(requestId) ?? null);
       // The relay asks which namespaces we publish under a prefix (§10.18):
       // accept, and report ours when it falls under that prefix.
       conn.onSubscribeNamespace = (requestId, msg) => {
@@ -1516,6 +1530,39 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           .then(() => (under ? conn.sendNamespace(requestId, ours.slice(prefix.length)) : undefined))
           .catch((err: unknown) => log(`SUBSCRIBE_NAMESPACE reqId=${requestId}: ${(err as Error)?.message ?? err}`));
       };
+      if (analyticsOn) {
+        const metrics = new BroadcastMetrics();
+        const reporter = ctx.adopt(new AnalyticsSession(conn, broadcasterRequest(namespace), {
+          role: 'publisher',
+          trackAlias: ANALYTICS_TRACK_ALIAS,
+          log: analyticsLog(log),
+          collect: async (now) => {
+            const p = session.publisher;
+            return metrics.sets({
+              now,
+              draftVersion: conn.draftVersion,
+              namespace,
+              transport: await conn.getTransportStats(),
+              counters: {
+                videoFrames: p.frameCount, keyframes: p.keyframeCount, videoBytes: p.videoByteCount,
+                audioChunks: p.audioChunkCount, audioBytes: p.audioByteCount,
+              },
+              video: { codec: catalog.videoCodec, width: catalog.width, height: catalog.height },
+              ...(catalog.audio ? { audio: { codec: catalog.audio.codec ?? 'opus' } } : {}),
+              encodeMsTotal: encodeMsCumulative,
+            });
+          },
+        }), (a) => a.stop());
+        analytics = reporter;
+        const routeControl = conn.onMessage;
+        conn.onMessage = (msg) => {
+          reporter.onControlMessage(msg);
+          routeControl?.(msg);
+        };
+        log(`Analytics: viewers report to ${analyticsNamespaceFor(namespace)}/${ANALYTICS_TRACK_NAME}; `
+          + `this broadcaster reports as ${reporter.reporterId}`);
+        void reporter.start();
+      }
       return session;
     },
 
@@ -1577,7 +1624,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       currentSession = session;
       const ve = videoEncoder!;
       ve.onChunk = (data, isKeyframe, timestamp, duration, description) => {
-        if (showStatus) noteEncodeEnd(timestamp);
+        if (showStatus || analyticsOn) noteEncodeEnd(timestamp);
         const videoConfig = description ?? ve.description;
         if (videoConfig) noteVideoDescription(videoConfig);
         mediaPublisher.publishVideo(data, {
@@ -1603,7 +1650,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // 6. Wire capture → encoder
       capture!.onVideoFrame = (frame) => {
         noteCapture('video', frame.timestamp, ve.queueDepth);
-        if (showStatus) noteEncodeStart(frame.timestamp);
+        if (showStatus || analyticsOn) noteEncodeStart(frame.timestamp);
         ve.encode(frame);
         frame.close();
       };

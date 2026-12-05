@@ -75,6 +75,24 @@ export interface CatalogBuilderInitDataEntry {
   readonly data: string;
 }
 
+/** A publish track: one the subscriber publishes back. @see draft-ietf-moq-msf-02 §5.1.5 */
+export interface CatalogBuilderPublishTrack {
+  readonly name: string;
+  readonly namespace?: string;
+  readonly packaging: string;
+  readonly isLive: boolean;
+  readonly role?: string;
+  readonly mimeType?: string;
+  /** @see draft-ietf-moq-msf-02 §5.2.37 */
+  readonly connectionURI?: string;
+  /** @see draft-ietf-moq-msf-02 §5.2.42 */
+  readonly authInfo?: Readonly<Record<string, unknown>>;
+  /** draft-marzot-moq-analytics: metric set types requested. */
+  readonly metricSets?: readonly string[];
+  /** draft-marzot-moq-analytics: requested ms between reports. */
+  readonly reportInterval?: number;
+}
+
 /** Options for buildCatalog. */
 export interface BuildCatalogOptions {
   readonly tracks: readonly CatalogBuilderTrack[];
@@ -93,6 +111,8 @@ export interface BuildCatalogOptions {
    * @see draft-ietf-moq-msf-01 §5.1.7
    */
   readonly initDataList?: readonly CatalogBuilderInitDataEntry[];
+  /** Root publishTracks array. @see draft-ietf-moq-msf-02 §5.1.5 */
+  readonly publishTracks?: readonly CatalogBuilderPublishTrack[];
 }
 
 /**
@@ -136,6 +156,23 @@ export function buildCatalog(options: BuildCatalogOptions): Uint8Array {
   }
 
   catalog.tracks = tracks;
+
+  if (options.publishTracks !== undefined) {
+    catalog.publishTracks = options.publishTracks.map((t) => {
+      const out: Record<string, unknown> = {};
+      if (t.namespace !== undefined) out.namespace = t.namespace;
+      out.name = t.name;
+      out.packaging = t.packaging;
+      out.isLive = t.isLive;
+      if (t.role !== undefined) out.role = t.role;
+      if (t.mimeType !== undefined) out.mimeType = t.mimeType;
+      if (t.connectionURI !== undefined) out.connectionURI = t.connectionURI;
+      if (t.authInfo !== undefined) out.authInfo = t.authInfo;
+      if (t.metricSets !== undefined) out.metricSets = [...t.metricSets];
+      if (t.reportInterval !== undefined) out.reportInterval = t.reportInterval;
+      return out;
+    });
+  }
 
   // MSF-01/CMSF-01 root Initialization Data List (§5.1.7), emitted after tracks
   // so verbose init blobs sit toward the end of the document.
