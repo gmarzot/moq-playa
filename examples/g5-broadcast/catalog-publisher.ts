@@ -126,6 +126,8 @@ export interface BroadcastCatalogParams {
   /** The clock capture times are on, published at the catalog root as `g5Clock`
    *  (a producer may add fields, MSF-01 §5). */
   clock?: CatalogClock;
+  /** MSF draft release the catalog follows. Default `draft-02`. */
+  msfVersion?: 'draft-01' | 'draft-02';
 }
 
 /** The broadcaster's clock reference, so a viewer can tell whether its E2E compares like with like. */
@@ -274,8 +276,8 @@ export function buildCatalogPayload(params: BroadcastCatalogParams): Uint8Array 
   const audioInit = !params.audio ? undefined
     : cmaf ? cmaf.audioInit : packaging === 'loc' ? params.locAudioConfig : undefined;
   const bytes = buildCatalog({
-    // MSF-01 §5.1.1: the draft release this catalog follows.
-    version: 'draft-01',
+    // MSF §5.1.1: the draft release this catalog follows.
+    version: params.msfVersion ?? 'draft-02',
     // Initialization data goes in the root initDataList, referenced by initRef:
     // CMAF init segments (CMSF-01 §3.1), or LOC's decoder configuration.
     ...(videoInit || audioInit ? {

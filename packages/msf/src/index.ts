@@ -44,7 +44,7 @@ export { MSF_VERSION, CATALOG_TRACK_NAME, CMSF_SAP_EVENT_TYPE, LOCMAF_VERSION, S
 
 // ─── Catalog parsing ─────────────────────────────────────────────────
 
-export { parseMsfCatalog, isDelta } from './catalog-msf00.js';
+export { parseMsfCatalog, isDelta, parsePackagingMetadata, packagingMetadataValue } from './catalog-msf00.js';
 // Backward compat alias
 export { parseMsfCatalog as parseCatalog } from './catalog-msf00.js';
 // catalogformat-01

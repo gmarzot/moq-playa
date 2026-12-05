@@ -13,8 +13,9 @@
  * @see draft-ietf-moq-msf-00 §5.1.12 Table 3
  * @see draft-ietf-moq-cmsf-00 §3.5.1 (adds 'cmaf')
  * @see draft-einarsson-moq-locmaf-01 §5 (adds 'locmaf'; CMSF catalogs only)
+ * @see draft-ietf-moq-msf-02 §5.2.4 (adds 'catalog')
  */
-export type Packaging = 'loc' | 'mediatimeline' | 'eventtimeline' | 'cmaf' | 'locmaf';
+export type Packaging = 'loc' | 'mediatimeline' | 'eventtimeline' | 'cmaf' | 'locmaf' | 'catalog';
 
 /**
  * MSF-01 media-timeline template (§5.2.15 / §7.4): the inline fixed-duration
@@ -96,6 +97,9 @@ export type TrackRole =
     | 'caption'
     | 'subtitle'
     | 'signlanguage'
+    | 'log'
+    | 'metrics'
+    | 'data'
     | (string & {});
 
 /**
@@ -149,6 +153,14 @@ export interface CatalogTrack {
     readonly initTrack?: string;
     /** @see draft-ietf-moq-msf-00 §5.1.21 — array of track names this track depends on */
     readonly depends?: string[];
+    /**
+     * MSF-02 §5.2.15: renderGroup numbers named in `depends`. {@link depends} then holds the
+     * effective track names, with each group expanded into the other tracks that carry it.
+     * @see draft-ietf-moq-msf-02 §5.2.15, §7.2
+     */
+    readonly dependsRenderGroups?: number[];
+    /** The track names written in `depends` before renderGroup expansion; present with {@link dependsRenderGroups}. */
+    readonly dependsDeclared?: string[];
     /** @see draft-ietf-moq-msf-00 §5.1.22 — temporal layer (0 = base) */
     readonly temporalId?: number;
     /** @see draft-ietf-moq-msf-00 §5.1.23 — spatial layer (0 = base) */
@@ -189,6 +201,27 @@ export interface CatalogTrack {
     readonly template?: MsfMediaTemplate;
     /** @see draft-ietf-moq-cmsf-01 §4.1.2 — content-protection refIDs applying to this track */
     readonly contentProtectionRefIDs?: readonly string[];
+
+    // ─── MSF-02 track fields ─────────────────────────────────────
+
+    /** @see draft-ietf-moq-msf-02 §5.2.5 — `key=value;…` parameters for the packaging; see {@link parsePackagingMetadata} */
+    readonly packagingMetadata?: string;
+    /** @see draft-ietf-moq-msf-02 §5.2.45 — ms behind the live edge that content stays available */
+    readonly accessibleWindowTime?: number;
+    /** @see draft-ietf-moq-msf-02 §5.2.46 — objects per keyframe interval */
+    readonly keyframeSpacing?: number;
+    /** @see draft-ietf-moq-msf-02 §5.2.37 — endpoint for a publish track; absent = the catalog's session (MSF-01 `connectionUri` is read too) */
+    readonly connectionURI?: string;
+    /** @see draft-ietf-moq-msf-02 §5.2.42 — authorization scheme id → scheme-specific configuration */
+    readonly authInfo?: Readonly<Record<string, unknown>>;
+    /** @see draft-ietf-moq-msf-02 §5.2.38 */
+    readonly encryptionScheme?: string;
+    /** @see draft-ietf-moq-msf-02 §5.2.39 */
+    readonly cipherSuite?: string;
+    /** @see draft-ietf-moq-msf-02 §5.2.40 */
+    readonly keyId?: string;
+    /** @see draft-ietf-moq-msf-02 §5.2.41 — base64 */
+    readonly trackBaseKey?: string;
 }
 
 /**
@@ -202,7 +235,7 @@ export interface IgnoredTrack {
 }
 
 export interface Catalog {
-    /** @see draft-ietf-moq-msf-00 §5.1.1 — Required; normalized to 1 (accepts "1"/"draft-01") */
+    /** @see draft-ietf-moq-msf-00 §5.1.1 — Required; normalized to 1 (accepts "1", "draft-01", "draft-02") */
     readonly version: number;
     /** @see draft-ietf-moq-msf-00 §5.1.8 — Required */
     readonly tracks: readonly CatalogTrack[];
@@ -262,7 +295,7 @@ export interface CatalogDelta {
  * parse-layer projection — no base-catalog application is performed.
  * @see draft-ietf-moq-msf-01 §5.3
  */
-export type Msf01DeltaOpKind = 'add' | 'remove' | 'clone';
+export type Msf01DeltaOpKind = 'add' | 'remove' | 'clone' | 'update';
 export interface Msf01DeltaOp {
     readonly op: Msf01DeltaOpKind;
     readonly tracks: readonly Partial<CatalogTrack>[];

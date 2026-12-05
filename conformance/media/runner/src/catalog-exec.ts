@@ -52,6 +52,8 @@ function projectTrack(t: CatalogTrack): Record<string, unknown> {
   if (t.initData !== undefined) o['initData'] = t.initData;
   if (t.initTrack !== undefined) o['initTrack'] = t.initTrack;
   if (t.depends !== undefined) o['depends'] = [...t.depends];
+  if (t.dependsRenderGroups !== undefined) o['dependsRenderGroups'] = numStrDeep(t.dependsRenderGroups);
+  if (t.dependsDeclared !== undefined) o['dependsDeclared'] = [...t.dependsDeclared];
   if (t.temporalId !== undefined) o['temporalId'] = numStr(t.temporalId);
   if (t.spatialId !== undefined) o['spatialId'] = numStr(t.spatialId);
   if (t.eventType !== undefined) o['eventType'] = t.eventType;
@@ -67,6 +69,16 @@ function projectTrack(t: CatalogTrack): Record<string, unknown> {
   if (t.locmafVersion !== undefined) o['locmafVersion'] = t.locmafVersion;
   if (t.template !== undefined) o['template'] = numStrDeep(t.template);
   if (t.contentProtectionRefIDs !== undefined) o['contentProtectionRefIDs'] = [...t.contentProtectionRefIDs];
+  // MSF-02.
+  if (t.packagingMetadata !== undefined) o['packagingMetadata'] = t.packagingMetadata;
+  if (t.accessibleWindowTime !== undefined) o['accessibleWindowTime'] = numStr(t.accessibleWindowTime);
+  if (t.keyframeSpacing !== undefined) o['keyframeSpacing'] = numStr(t.keyframeSpacing);
+  if (t.connectionURI !== undefined) o['connectionURI'] = t.connectionURI;
+  if (t.authInfo !== undefined) o['authInfo'] = { ...t.authInfo };
+  if (t.encryptionScheme !== undefined) o['encryptionScheme'] = t.encryptionScheme;
+  if (t.cipherSuite !== undefined) o['cipherSuite'] = t.cipherSuite;
+  if (t.keyId !== undefined) o['keyId'] = t.keyId;
+  if (t.trackBaseKey !== undefined) o['trackBaseKey'] = t.trackBaseKey;
   return o;
 }
 
