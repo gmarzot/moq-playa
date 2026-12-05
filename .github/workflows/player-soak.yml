@@ -91,7 +91,9 @@ jobs:
                 const j = JSON.parse(process.env.JOBS);
                 const q = JSON.parse(process.env.QUIET);
                 if (typeof q.quiet !== "boolean") throw new Error("no quiet flag");
-                const active = (Array.isArray(j) ? j : j.jobs ?? []).filter((x) => x.owner_name !== "longrun-hifi").length;
+                const jobs = Array.isArray(j) ? j : j?.jobs;
+                if (!Array.isArray(jobs)) throw new Error("no jobs list");
+                const active = jobs.filter((x) => x.owner_name !== "longrun-hifi").length;
                 if (q.quiet) {
                   const w = q.windows?.[0] ?? {};
                   console.log(`moq-test quiet window ${w.start ?? "?"} to ${w.end ?? "open"}${w.reason ? ` (${w.reason})` : ""}`);
