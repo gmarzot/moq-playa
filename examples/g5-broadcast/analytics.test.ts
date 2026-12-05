@@ -20,6 +20,11 @@ describe('broadcaster analytics catalog entry', () => {
     expect(catalog.tracks.map((t) => t.name)).toEqual(['video', 'audio']);
   });
 
+  it('names the collector when one is given', () => {
+    const catalog = parseCatalog(buildCatalogPayload({ ...PARAMS, analytics: { namespace: 'g5/abc', collector: 'https://c.example/moq' } }));
+    expect(findAnalyticsRequest(catalog.publishTracks)?.connectionURI).toBe('https://c.example/moq');
+  });
+
   it('carries no publish tracks when analytics is off', () => {
     expect(parseCatalog(buildCatalogPayload(PARAMS)).publishTracks).toBeUndefined();
   });
