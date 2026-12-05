@@ -55,6 +55,9 @@ URL only: `msf=draft-01` publishes an MSF-01 catalog, for players that do not re
 (the default). `analytics=1` asks viewers for analytics (draft-marzot-moq-analytics): each G5
 player publishes a JSON Metric Report every 2 s on `<ns>/analytics/<reporter id>`, track
 `qoe`, over its own session, and the broadcaster reports its own sets on the same layout.
+With `analyticsCollector=URL` as well, the catalog names that collector (`connectionURI`):
+players and the broadcaster report to it on a session of their own. A player dials only a
+collector on its relay's host.
 
 Readouts: SETUP / PUB_NS / per-track FWD badges (green = a relay
 subscription forwarding); BITRATE A/V, FPS ENC, TARGET, OBJECTS A/V,

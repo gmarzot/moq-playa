@@ -106,8 +106,9 @@ import {
 import { isDraft22, isRequestStreamDraft } from '@openmoq/transport';
 import {
   AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, bitrateSince, sessionSet, transportSet,
+  collectorTokens, sameHostCollector,
 } from './analytics/index.js';
-import type { MetricSet } from './analytics/index.js';
+import type { AnalyticsRequest, MetricSet } from './analytics/index.js';
 
 // ─── Constants ──────────────────────────────────────────────────────
 
@@ -751,9 +752,12 @@ export class MoqtPlayer {
 
   /** The transport binding of the current session, when the player created it. */
   private transportBinding: 'webtransport' | 'quic' | undefined;
-  /** Metric Reports the catalog requested, and the session they go out on. */
+  /** Metric Reports the catalog requested. */
   private analytics: AnalyticsSession | null = null;
+  /** The media session analytics was started for; set once per session, refused or not. */
   private analyticsConn: MoqtConnection | null = null;
+  /** The session to the catalog's collector, when it names one. */
+  private analyticsCollector: MoqtConnection | null = null;
   /** Per-track receive counters for the analytics `inbound-track` sets. */
   private readonly inboundTracks = new InboundTrackCounters();
   /** Bytes received per track at the previous report, for the received bitrate. */
@@ -6019,31 +6023,95 @@ export class MoqtPlayer {
   private maybeStartAnalytics(catalog: CatalogState): void {
     const conn = this.connection;
     if (this.config.analytics === false || !conn) return;
-    if (this.analytics && this.analyticsConn === conn) return;
+    if (this.analyticsConn === conn) return;
     const namespace = typeof this.config.namespace === 'string' ? this.config.namespace : this.config.namespace.join('/');
     const request = findAnalyticsRequest(catalog.publishTracks, namespace);
     if (!request) return;
     this.stopAnalytics();
-    const session = new AnalyticsSession(conn, request, {
+    this.analyticsConn = conn;
+    if (request.connectionURI !== undefined) {
+      void this.startCollectorAnalytics(request, conn);
+      return;
+    }
+    this.startAnalyticsOn(conn, request, conn);
+  }
+
+  /** Report the media session's metric sets on `publishConn`. */
+  private startAnalyticsOn(publishConn: MoqtConnection, request: AnalyticsRequest, mediaConn: MoqtConnection): void {
+    const session = new AnalyticsSession(publishConn, request, {
       role: 'subscriber',
       trackAlias: ANALYTICS_TRACK_ALIAS,
       log: this.log,
-      collect: (now) => this.collectMetricSets(now, conn),
+      collect: (now) => this.collectMetricSets(now, mediaConn),
     });
     this.analytics = session;
-    this.analyticsConn = conn;
     // A relay that holds the track at Forward State 0 resumes it with a REQUEST_UPDATE, whose answer carries this.
-    conn.setLargestLocationProvider?.((requestId) => this.analytics?.largestLocation(requestId) ?? null);
-    this.log.info('Analytics: reporting %s every %d ms as %s',
-      (request.metricSets ?? ['all sets']).join(', '), request.intervalMs, session.reporterId);
+    publishConn.setLargestLocationProvider?.((requestId) => this.analytics?.largestLocation(requestId) ?? null);
+    this.log.info('Analytics: reporting %s every %d ms as %s%s',
+      (request.metricSets ?? ['all sets']).join(', '), request.intervalMs, session.reporterId,
+      request.connectionURI !== undefined ? ` to ${request.connectionURI}` : '');
     void session.start();
+  }
+
+  /**
+   * Dial the catalog's collector, when local policy allows it, and report there.
+   * @see draft-ietf-moq-msf-02 §5.2.37, §13.6
+   */
+  private async startCollectorAnalytics(request: AnalyticsRequest, mediaConn: MoqtConnection): Promise<void> {
+    const uri = request.connectionURI!;
+    const allowed = this.config.analyticsCollectorAllowed ?? ((u: string) => sameHostCollector(u, this.config.url));
+    if (!allowed(uri)) {
+      this.log.warn('Analytics: not reporting to collector %s: not allowed by analyticsCollectorAllowed', uri);
+      return;
+    }
+    const createTransport = this.config.createTransport;
+    if (!createTransport) {
+      this.log.warn('Analytics: cannot reach collector %s without createTransport', uri);
+      return;
+    }
+    const stale = (): boolean => this._destroyed || this.analyticsConn !== mediaConn;
+    const tokens = collectorTokens(request.authInfo);
+    let collector: MoqtConnection;
+    try {
+      collector = this.config.createConnection ? this.config.createConnection() : this.createDefaultConnection();
+      const transport = await createTransport(uri);
+      if (stale()) {
+        transport.close();
+        return;
+      }
+      await collector.connect(transport, {
+        maxRequestId: varint(16),
+        ...(tokens.length > 0 ? { authorization: { relayUrl: uri, getTokens: () => tokens } } : {}),
+      });
+    } catch (err) {
+      this.log.warn('Analytics: collector %s unreachable: %s', uri, err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (stale()) {
+      void collector.close();
+      return;
+    }
+    collector.onMessage = (msg) => { this.analytics?.onControlMessage(msg); };
+    collector.onError = (err) => { this.log.warn('Analytics: collector %s: %s', uri, err.message); };
+    collector.onClose = () => {
+      if (this.analyticsCollector !== collector) return;
+      this.log.info('Analytics: collector session to %s closed', uri);
+      const session = this.analytics;
+      this.analytics = null;
+      this.analyticsCollector = null;
+      void session?.stop();
+    };
+    this.analyticsCollector = collector;
+    this.startAnalyticsOn(collector, request, mediaConn);
   }
 
   private stopAnalytics(): void {
     const session = this.analytics;
+    const collector = this.analyticsCollector;
     this.analytics = null;
     this.analyticsConn = null;
-    void session?.stop();
+    this.analyticsCollector = null;
+    void session?.stop().finally(() => { void collector?.close(); });
   }
 
   /** The player's metric sets: session, transport, inbound tracks and media, playback. */

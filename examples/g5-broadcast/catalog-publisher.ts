@@ -129,8 +129,9 @@ export interface BroadcastCatalogParams {
   clock?: CatalogClock;
   /** MSF draft release the catalog follows. Default `draft-02`. */
   msfVersion?: 'draft-01' | 'draft-02';
-  /** Ask viewers to publish Metric Reports under this broadcast namespace (draft-marzot-moq-analytics). */
-  analytics?: { namespace: string };
+  /** Ask viewers to publish Metric Reports under this broadcast namespace (draft-marzot-moq-analytics),
+   *  to `collector` when given (MSF-02 connectionURI). */
+  analytics?: { namespace: string; collector?: string };
   /** LOCMAF version of locmaf tracks: 0.4 (default) in packagingMetadata,
    *  0.3 as locmafVersion. */
   locmafVersion?: LocmafVersion;
@@ -323,7 +324,7 @@ export function buildCatalogPayload(params: BroadcastCatalogParams): Uint8Array 
         renderGroup: 1,
       }] : []),
     ],
-    ...(params.analytics ? { publishTracks: [analyticsPublishTrack(params.analytics.namespace)] } : {}),
+    ...(params.analytics ? { publishTracks: [analyticsPublishTrack(params.analytics.namespace, params.analytics.collector)] } : {}),
   });
   if (!params.clock) return bytes;
   const doc = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;

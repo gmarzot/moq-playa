@@ -4,6 +4,7 @@ import type { ControlMessage, DraftVersion } from '@openmoq/transport';
 import {
   AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, analyticsNamespace, findAnalyticsRequest,
   metricSet, bitrateSince, sessionSet, transportSet, ANALYTICS_PUBLISHER_PRIORITY,
+  collectorTokens, sameHostCollector, tokenBytes,
 } from './index.js';
 import type { AnalyticsPublishConnection, MetricReport } from './index.js';
 
@@ -54,8 +55,12 @@ describe('findAnalyticsRequest', () => {
     expect(findAnalyticsRequest([{ ...entry, packaging: 'moqmetrics' as CatalogTrack['packaging'] }])).toBeNull();
     expect(findAnalyticsRequest([{ ...entry, role: 'log' }])).toBeNull();
     expect(findAnalyticsRequest([{ ...entry, mimeType: 'application/moq-analytics+cbor' }])).toBeNull();
-    expect(findAnalyticsRequest([{ ...entry, connectionURI: 'moqt://collector' }])).toBeNull();
     expect(findAnalyticsRequest(undefined)).toBeNull();
+  });
+
+  it('carries a collector and its authorization', () => {
+    expect(findAnalyticsRequest([{ ...entry, connectionURI: 'https://c.example/moq', authInfo: { cat: 't' } }]))
+      .toMatchObject({ connectionURI: 'https://c.example/moq', authInfo: { cat: 't' } });
   });
 
   it('defaults and bounds the interval, and inherits the catalog namespace', () => {
@@ -222,5 +227,29 @@ describe('transport and session sets', () => {
     });
     expect(sessionSet('S1', 9, { draftVersion: 18, binding: 'webtransport', state: 'established', setupTimeMs: 250 }))
       .toEqual({ type: 'session', id: 'S1', timestamp: 9, version: 'draft-18', binding: 'webtransport', state: 'established', setupTime: 0.25 });
+  });
+});
+
+describe('collector helpers', () => {
+  it('allows only the relay host by default', () => {
+    expect(sameHostCollector('https://relay.example:4444/collect', 'https://relay.example/moq')).toBe(true);
+    expect(sameHostCollector('https://other.example/moq', 'https://relay.example/moq')).toBe(false);
+    expect(sameHostCollector('not a url', 'https://relay.example/moq')).toBe(false);
+  });
+
+  it('decodes token text: base64: and hex: prefixes, else UTF-8', () => {
+    expect([...tokenBytes('hex:00ff10')]).toEqual([0, 255, 16]);
+    expect([...tokenBytes('base64:AP8Q')]).toEqual([0, 255, 16]);
+    expect(new TextDecoder().decode(tokenBytes('eyJ.a.b'))).toBe('eyJ.a.b');
+    expect(() => tokenBytes('hex:0g')).toThrow(/bad hex/);
+  });
+
+  it('makes CAT tokens from authInfo.cat', () => {
+    expect(collectorTokens(undefined)).toEqual([]);
+    expect(collectorTokens({ 'privacy-pass': {} })).toEqual([]);
+    const [t] = collectorTokens({ cat: 'hex:01' });
+    expect(t!.tokenType).toBe(1n);
+    expect([...t!.value]).toEqual([1]);
+    expect(collectorTokens({ cat: ['a', 'b', 3] })).toHaveLength(2);
   });
 });

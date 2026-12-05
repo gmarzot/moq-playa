@@ -20,8 +20,8 @@ export function analyticsNamespaceFor(broadcastNamespace: string): string {
   return `${broadcastNamespace}/analytics/${REPORTER_ID_PLACEHOLDER}`;
 }
 
-/** The catalog publishTracks entry asking each viewer to report on its own session. */
-export function analyticsPublishTrack(broadcastNamespace: string) {
+/** The catalog publishTracks entry asking each viewer to report, on its own session or to `collector`. */
+export function analyticsPublishTrack(broadcastNamespace: string, collector?: string) {
   return {
     namespace: analyticsNamespaceFor(broadcastNamespace),
     name: ANALYTICS_TRACK_NAME,
@@ -31,6 +31,7 @@ export function analyticsPublishTrack(broadcastNamespace: string) {
     mimeType: ANALYTICS_JSON_MIME_TYPE,
     metricSets: VIEWER_METRIC_SETS,
     reportInterval: ANALYTICS_INTERVAL_MS,
+    ...(collector !== undefined ? { connectionURI: collector } : {}),
   };
 }
 
