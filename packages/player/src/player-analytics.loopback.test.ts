@@ -4,6 +4,8 @@
  */
 import { describe, it, expect } from 'vitest';
 import { connectedPair } from '../../webtransport/src/testkit/pair.js';
+import { createLoopback } from '../../webtransport/src/testkit/loopback.js';
+import { MoqtConnection as Connection } from '../../webtransport/src/adapter.js';
 import { MoqtPlayer } from './player.js';
 import type { MoqtConnection, IncomingPublish } from '@openmoq/webtransport';
 import { ForwardState } from '@openmoq/transport';
@@ -137,5 +139,62 @@ describe('player analytics over the d18 loopback', () => {
         await sleep(700);
         expect(received.publishes).toEqual([]);
         await player.destroy();
+    });
+
+    describe('to a collector the catalog names', () => {
+        /** A collector endpoint the player dials through createTransport. */
+        function collectorEndpoint() {
+            const { a, b } = createLoopback({}, {});
+            const server = new Connection(18, { role: 'server' });
+            const publishes: IncomingPublish[] = [];
+            const objects: MoqtObject[] = [];
+            server.onPublish = (publish) => {
+                publishes.push(publish);
+                publish.onObject = (obj) => { objects.push(obj); };
+                void server.acceptSubscribe(publish.requestId, publish.trackAlias);
+            };
+            const serving = server.connect(b, {});
+            return { a, server, serving, publishes, objects };
+        }
+
+        async function startWithCollector(uri: string) {
+            const collector = collectorEndpoint();
+            const dialed: string[] = [];
+            const { client, server } = await connectedPair(18);
+            const media = wireServer(server as unknown as MoqtConnection,
+                catalog([{ ...ANALYTICS_ENTRY, connectionURI: uri, authInfo: { cat: 'hex:0102' } }]));
+            const player = new MoqtPlayer({
+                url: 'https://relay.example/moq',
+                namespace: 'live/broadcast',
+                connection: client as unknown as MoqtConnection,
+                createTransport: async (u: string) => { dialed.push(u); return collector.a as never; },
+                createConnection: () => new Connection(18) as unknown as MoqtConnection,
+                draftVersion: 18,
+            });
+            await player.load();
+            await settle();
+            return { player, media, collector, dialed };
+        }
+
+        it('reports on its own session to a collector on the relay host, not on the media session', async () => {
+            const { player, media, collector, dialed } = await startWithCollector('https://relay.example:4444/collect');
+            await waitFor(() => collector.objects.some((o) => o.kind === 'data'), 3000);
+            expect(dialed).toEqual(['https://relay.example:4444/collect']);
+            expect(collector.publishes).toHaveLength(1);
+            expect(td.decode(collector.publishes[0]!.trackName)).toBe('qoe');
+            const report = JSON.parse(td.decode((collector.objects.find((o) => o.kind === 'data') as { payload: Uint8Array }).payload)) as MetricReport;
+            expect(report.reporter.role).toBe('subscriber');
+            expect(media.publishes).toEqual([]);
+            await player.destroy();
+        });
+
+        it('does not dial a collector on another host by default', async () => {
+            const { player, media, collector, dialed } = await startWithCollector('https://elsewhere.example/collect');
+            await sleep(700);
+            expect(dialed).toEqual([]);
+            expect(collector.publishes).toEqual([]);
+            expect(media.publishes).toEqual([]);
+            await player.destroy();
+        });
     });
 });

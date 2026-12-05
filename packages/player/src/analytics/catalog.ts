@@ -23,12 +23,15 @@ export interface AnalyticsRequest {
   /** Requested metric set types; undefined means no restriction. */
   readonly metricSets?: readonly string[];
   readonly intervalMs: number;
+  /** A collector to publish to on its own session; absent, reports go on the catalog's session. */
+  readonly connectionURI?: string;
+  /** Authorization for publishing to the collector, by scheme. */
+  readonly authInfo?: Readonly<Record<string, unknown>>;
 }
 
 /**
- * The first JSON analytics track in `publishTracks` that this build can publish: packaging
- * `moqanalytics`, role `metrics`, the JSON media type, and no `connectionURI` (reports go back
- * on the catalog's session). Null when the catalog asks for none.
+ * The first JSON analytics track in `publishTracks`: packaging `moqanalytics`, role `metrics`,
+ * the JSON media type. Null when the catalog asks for none.
  */
 export function findAnalyticsRequest(
   publishTracks: readonly CatalogTrack[] | undefined,
@@ -36,7 +39,7 @@ export function findAnalyticsRequest(
 ): AnalyticsRequest | null {
   for (const t of publishTracks ?? []) {
     if (t.packaging !== ANALYTICS_PACKAGING || t.role !== ANALYTICS_ROLE) continue;
-    if (t.mimeType !== ANALYTICS_JSON_MIME_TYPE || t.connectionURI !== undefined) continue;
+    if (t.mimeType !== ANALYTICS_JSON_MIME_TYPE) continue;
     const namespace = t.namespace ?? catalogNamespace;
     if (namespace === undefined) continue;
     const interval = t.reportInterval;
@@ -46,6 +49,8 @@ export function findAnalyticsRequest(
       ...(t.metricSets !== undefined ? { metricSets: t.metricSets } : {}),
       intervalMs: interval !== undefined && Number.isFinite(interval)
         ? Math.max(MIN_REPORT_INTERVAL_MS, Math.round(interval)) : DEFAULT_REPORT_INTERVAL_MS,
+      ...(t.connectionURI !== undefined ? { connectionURI: t.connectionURI } : {}),
+      ...(t.authInfo !== undefined ? { authInfo: t.authInfo } : {}),
     };
   }
   return null;

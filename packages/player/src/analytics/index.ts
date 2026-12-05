@@ -20,4 +20,5 @@ export type { AnalyticsSessionOptions } from './reporter.js';
 export { InboundTrackCounters, bitrateSince } from './inbound-counters.js';
 export type { InboundTrackSnapshot } from './inbound-counters.js';
 export { transportSet, sessionSet } from './transport-sets.js';
+export { sameHostCollector, tokenBytes, collectorTokens } from './collector.js';
 export type { FlatTransportStats, SessionSetInput } from './transport-sets.js';

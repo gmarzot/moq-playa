@@ -178,6 +178,9 @@ const msfVersion: 'draft-01' | 'draft-02' = params.get('msf') === 'draft-01' ? '
 /** `?analytics=1`: the catalog asks viewers for Metric Reports and the broadcaster reports its
  *  own (draft-marzot-moq-analytics). URL only. */
 const analyticsOn = params.get('analytics') === '1';
+/** `?analyticsCollector=URI` (with `analytics=1`): reports go to this collector on their own session,
+ *  the broadcaster's included. URL only. */
+const analyticsCollector = analyticsOn ? params.get('analyticsCollector') || undefined : undefined;
 /** `?packaging=cmaf|locmaf`: objects as CMAF chunks (CMSF-01) or LOCMAF Objects instead of LOC. */
 const packagingParam = params.get('packaging');
 const packaging: 'loc' | 'cmaf' | 'locmaf' =
@@ -476,7 +479,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     const saved = storageSet(() => sessionStorage, SETTINGS_KEY, qs);
     const next = new URLSearchParams(saved ? '' : qs);
     const current = new URLSearchParams(window.location.search);
-    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'analytics']) {
+    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'analytics', 'analyticsCollector']) {
       const value = current.get(key);
       if (value) next.set(key, value);
     }
@@ -1417,7 +1420,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         targetLatencyMs,
         packaging,
         msfVersion,
-        ...(analyticsOn ? { analytics: { namespace } } : {}),
+        ...(analyticsOn ? { analytics: { namespace, ...(analyticsCollector ? { collector: analyticsCollector } : {}) } } : {}),
         // Opus is decoded at 48 kHz whatever the capture rate (RFC 7845 §5.1); the encoder resamples.
         ...(audio ? { audio: { ...audio, ...(activeAudioCodec === 'opus' ? { sampleRate: 48_000 } : {}),
           codec: activeAudioCodec, bitrate: audioBitrate } } : {}),
@@ -1528,36 +1531,62 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       };
       if (analyticsOn) {
         const metrics = new BroadcastMetrics();
-        const reporter = ctx.adopt(new AnalyticsSession(conn, broadcasterRequest(namespace), {
-          role: 'publisher',
-          trackAlias: ANALYTICS_TRACK_ALIAS,
-          log: analyticsLog(log),
-          collect: async (now) => {
-            const p = session.publisher;
-            return metrics.sets({
-              now,
-              draftVersion: conn.draftVersion,
-              namespace,
-              transport: await conn.getTransportStats(),
-              counters: {
-                videoFrames: p.frameCount, keyframes: p.keyframeCount, videoBytes: p.videoByteCount,
-                audioChunks: p.audioChunkCount, audioBytes: p.audioByteCount,
-              },
-              video: { codec: catalog.videoCodec, width: catalog.width, height: catalog.height },
-              ...(catalog.audio ? { audio: { codec: catalog.audio.codec ?? 'opus' } } : {}),
-              encodeMsTotal: encodeMsCumulative,
-            });
-          },
-        }), (a) => a.stop());
-        analytics = reporter;
-        const routeControl = conn.onMessage;
-        conn.onMessage = (msg) => {
-          reporter.onControlMessage(msg);
-          routeControl?.(msg);
+        const report = (publishConn: MoqtConnection): AnalyticsSession => {
+          const reporter = ctx.adopt(new AnalyticsSession(publishConn, broadcasterRequest(namespace), {
+            role: 'publisher',
+            trackAlias: ANALYTICS_TRACK_ALIAS,
+            log: analyticsLog(log),
+            collect: async (now) => {
+              const p = session.publisher;
+              return metrics.sets({
+                now,
+                draftVersion: conn.draftVersion,
+                namespace,
+                transport: await conn.getTransportStats(),
+                counters: {
+                  videoFrames: p.frameCount, keyframes: p.keyframeCount, videoBytes: p.videoByteCount,
+                  audioChunks: p.audioChunkCount, audioBytes: p.audioByteCount,
+                },
+                video: { codec: catalog.videoCodec, width: catalog.width, height: catalog.height },
+                ...(catalog.audio ? { audio: { codec: catalog.audio.codec ?? 'opus' } } : {}),
+                encodeMsTotal: encodeMsCumulative,
+              });
+            },
+          }), (a) => a.stop());
+          analytics = reporter;
+          return reporter;
         };
-        log(`Analytics: viewers report to ${analyticsNamespaceFor(namespace)}/${ANALYTICS_TRACK_NAME}; `
-          + `this broadcaster reports as ${reporter.reporterId}`);
-        void reporter.start();
+        const target = analyticsCollector ?? `${analyticsNamespaceFor(namespace)}/${ANALYTICS_TRACK_NAME}`;
+        if (analyticsCollector) {
+          // The collector gets its own session; a failure there leaves the broadcast alone.
+          void (async () => {
+            try {
+              const collectorTransport = ctx.adopt(await transportFactory(analyticsCollector), (t) => {
+                try { (t as unknown as { close(): void }).close(); } catch { /* already closed */ }
+              });
+              const collector = ctx.adopt(new MoqtConnection(broadcastDraft), (c) => c.close());
+              await collector.connect(collectorTransport, { maxRequestId: varint(16) });
+              if (ctx.cancelled) return;
+              const reporter = report(collector);
+              collector.onMessage = (msg) => { reporter.onControlMessage(msg); };
+              collector.onError = (err) => log(`Analytics: collector: ${err.message}`);
+              collector.setLargestLocationProvider((requestId) => reporter.largestLocation(requestId));
+              log(`Analytics: viewers and this broadcaster (${reporter.reporterId}) report to ${target}`);
+              void reporter.start();
+            } catch (err) {
+              if (!ctx.cancelled) log(`Analytics: collector ${analyticsCollector} unreachable: ${(err as Error)?.message ?? err}`);
+            }
+          })();
+        } else {
+          const reporter = report(conn);
+          const routeControl = conn.onMessage;
+          conn.onMessage = (msg) => {
+            reporter.onControlMessage(msg);
+            routeControl?.(msg);
+          };
+          log(`Analytics: viewers report to ${target}; this broadcaster reports as ${reporter.reporterId}`);
+          void reporter.start();
+        }
       }
       return session;
     },

@@ -765,6 +765,12 @@ export interface DebugConfig {
    * Default true; false never publishes.
    */
   readonly analytics?: boolean;
+
+  /**
+   * Whether to dial an analytics collector the catalog names in `connectionURI`
+   * (MSF-02 §13.6: only endpoints local policy permits). Default: the relay's host only.
+   */
+  readonly analyticsCollectorAllowed?: (uri: string) => boolean;
 }
 
 // ─── MoqtPlayerConfig ─────────────────────────────────────────────────────
