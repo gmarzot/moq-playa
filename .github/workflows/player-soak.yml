@@ -68,26 +68,42 @@ jobs:
       ladder: ${{ steps.cases.outputs.ladder }}
     steps:
       - uses: actions/checkout@v4
-      # A scheduled run is skipped when it starts outside 01:00-11:00 UTC or when
-      # moq-test runs jobs besides the standing streams: shared hosts host trials.
+      # A scheduled run is skipped when it starts outside 01:00-11:00 UTC, when moq-test
+      # runs jobs besides the standing streams or has a quiet window within the hour,
+      # or when the moq-test API can't be read.
       - id: guard
         if: github.event_name == 'schedule'
         env:
           MTT_API_KEY: ${{ secrets.MTT_API_KEY }}
         run: |
+          skip() { echo "::notice::scheduled soak skipped: $1"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
           hour=$((10#$(date -u +%H)))
           if [ "$hour" -lt 1 ] || [ "$hour" -ge 11 ]; then
-            echo "::notice::scheduled soak skipped: started $(date -u +%H:%M) UTC, outside 01:00-11:00"
-            echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+            skip "started $(date -u +%H:%M) UTC, outside 01:00-11:00"
           fi
           if [ -n "$MTT_API_KEY" ]; then
-            active=$(curl -sf -H "Authorization: Bearer $MTT_API_KEY" \
-              "https://moq-test.ci.openmoq.org/api/v1/jobs?active=true" \
-              | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s||"[]");console.log((Array.isArray(j)?j:j.jobs??[]).filter(x=>x.owner_name!=="longrun-hifi").length)})' || echo 0)
-            if [ "$active" -gt 0 ]; then
-              echo "::notice::scheduled soak skipped: moq-test has ${active} active job(s)"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-            fi
+            api=https://moq-test.ci.openmoq.org/api/v1
+            get() { curl -sf --max-time 20 -H "Authorization: Bearer $MTT_API_KEY" "$api/$1"; }
+            jobs=$(get 'jobs?active=true') || skip "moq-test jobs API unreachable"
+            quiet=$(get 'quiet?horizon_min=60') || skip "moq-test quiet API unreachable"
+            reason=$(JOBS="$jobs" QUIET="$quiet" node -e '
+              try {
+                const j = JSON.parse(process.env.JOBS);
+                const q = JSON.parse(process.env.QUIET);
+                if (typeof q.quiet !== "boolean") throw new Error("no quiet flag");
+                const jobs = Array.isArray(j) ? j : j?.jobs;
+                if (!Array.isArray(jobs)) throw new Error("no jobs list");
+                const active = jobs.filter((x) => x.owner_name !== "longrun-hifi").length;
+                if (q.quiet) {
+                  const w = q.windows?.[0] ?? {};
+                  console.log(`moq-test quiet window ${w.start ?? "?"} to ${w.end ?? "open"}${w.reason ? ` (${w.reason})` : ""}`);
+                } else if (active > 0) {
+                  console.log(`moq-test has ${active} active job(s)`);
+                }
+              } catch (e) {
+                console.log(`moq-test API response unreadable: ${e.message}`);
+              }')
+            if [ -n "$reason" ]; then skip "$reason"; fi
           fi
       - id: cases
         env:
