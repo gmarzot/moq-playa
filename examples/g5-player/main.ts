@@ -8,6 +8,7 @@
  */
 
 import { Player, pickCaptureTime } from '@openmoq/playa';
+import { findAnalyticsRequest } from '@openmoq/player';
 import type { CaptureTimeSource } from '@openmoq/playa';
 import { initBuildInfo } from '../shared/build-info.js';
 import { namespace, certHash, draftVersion, catalogBootstrap } from '../shared/cert.js';
@@ -42,6 +43,8 @@ const compatParam = parseCompat(new URLSearchParams(location.search).get('compat
 
 /** `?locmaf=frame`: LOCMAF tracks through WebCodecs instead of MSE (the default). */
 const locmafFrame = new URLSearchParams(location.search).get('locmaf') === 'frame';
+/** `?analytics=0`: never publish the Metric Reports a catalog asks for (draft-marzot-moq-analytics). */
+const analyticsOff = new URLSearchParams(location.search).get('analytics') === '0';
 /** G5 starts from the current group unless `?warmStart=0`. */
 const warmStart = new URLSearchParams(location.search).get('warmStart') !== '0';
 /** Media recovers in a background tab unless `?autoResume=0`. */
@@ -478,6 +481,7 @@ async function main(): Promise<void> {
     ...(debug ? { logLevel: 'debug' as const } : {}),
     ...(compatParam.compat.length ? { compat: compatParam.compat } : {}),
     ...(locmafFrame ? { locmafDecoding: 'frame' as const } : {}),
+    ...(analyticsOff ? { analytics: false } : {}),
     // SUB_NS: report the namespace and re-establish when it is published again.
     followNamespace: true,
   };
@@ -2441,6 +2445,11 @@ async function main(): Promise<void> {
     catalogArrived = true;
     lastCatalogKey = catalogKey(catalog);
     log(`Catalog received: ${catalog?.tracks?.length ?? 0} track(s)`);
+    const analytics = findAnalyticsRequest(catalog?.publishTracks);
+    if (analytics) {
+      log(analyticsOff ? 'Analytics: the broadcast asks for reports; off (?analytics=0)'
+        : `Analytics: reporting to ${analytics.namespace}/${analytics.trackName} every ${analytics.intervalMs / 1000} s`);
+    }
     renderCatalog(catalog);
   });
   player.on('catalog_updated', ({ catalog }) => {
