@@ -20,8 +20,8 @@
 import { varint, SubgroupIdMode, PublishDoneCode } from '@openmoq/transport';
 import type { DraftVersion } from '@openmoq/transport';
 import { isRequestStreamDraft } from '@openmoq/transport';
-import { buildCatalog } from '@openmoq/msf';
-import { LOCMAF_VERSION } from '@openmoq/locmaf';
+import { buildCatalog, locmafVersionFields } from '@openmoq/msf';
+import { LOCMAF_VERSION, type LocmafVersion } from '@openmoq/locmaf';
 import { analyticsPublishTrack } from './analytics.js';
 
 /** Bound on EACH step of an error-response transaction (the best-effort stream
@@ -132,6 +132,9 @@ export interface BroadcastCatalogParams {
   /** Ask viewers to publish Metric Reports under this broadcast namespace (draft-marzot-moq-analytics),
    *  to `collector` when given (MSF-02 connectionURI). */
   analytics?: { namespace: string; collector?: string };
+  /** LOCMAF version of locmaf tracks: 0.4 (default) in packagingMetadata,
+   *  0.3 as locmafVersion. */
+  locmafVersion?: LocmafVersion;
 }
 
 /** The broadcaster's clock reference, so a viewer can tell whether its E2E compares like with like. */
@@ -272,7 +275,7 @@ export function buildCatalogPayload(params: BroadcastCatalogParams): Uint8Array 
   const usesInit = packaging === 'cmaf' || packaging === 'locmaf';
   const cmaf = usesInit ? params.cmaf : undefined;
   if (usesInit && !cmaf) throw new Error('CMAF init segments are not ready yet');
-  const locmaf = packaging === 'locmaf' ? { locmafVersion: LOCMAF_VERSION } : {};
+  const locmaf = packaging === 'locmaf' ? locmafVersionFields(params.locmafVersion ?? LOCMAF_VERSION) : {};
   const videoInit = cmaf ? cmaf.videoInit : packaging === 'loc' ? params.locVideoConfig : undefined;
   if (cmaf && params.audio && !cmaf.audioInit) {
     throw new Error('CMAF catalog has an audio track without an init segment');

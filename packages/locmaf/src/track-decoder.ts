@@ -10,13 +10,14 @@
  * that group's reference until its next full header (section 3). Free of browser
  * APIs.
  *
- * @see draft-einarsson-moq-locmaf-01 sections 3, 6, 15, 16
+ * @see draft-einarsson-moq-locmaf-02 sections 3, 5, 6, 15, 16
  * @module
  */
 
 import { deserializeLocmafObject } from './deserializer.js';
 import { isSyncSampleFlags, type LocmafEffectiveSamples } from './effective.js';
 import { LocmafFormatError } from './errors.js';
+import { LOCMAF_VERSION, type LocmafVersion } from './fields.js';
 import { LocmafGroupState } from './group-state.js';
 import type { GenBox } from './model.js';
 import { LocmafReconstructor } from './reconstruct.js';
@@ -63,10 +64,11 @@ export class LocmafTrackDecoder {
 
     /**
      * @param init the track's CMAF Header (ftyp + moov with exactly one trak).
+     * @param version the track's LOCMAF packaging version from the catalog.
      * @throws {LocmafFormatError} when the CMAF Header cannot seed reconstruction.
      */
-    constructor(init: Uint8Array) {
-        this.context = parseLocmafTrackContext(init);
+    constructor(init: Uint8Array, version: LocmafVersion = LOCMAF_VERSION) {
+        this.context = parseLocmafTrackContext(init, version);
     }
 
     /** Decode one MOQT Object payload. Objects of a group must arrive in Object ID order. */
@@ -81,7 +83,7 @@ export class LocmafTrackDecoder {
             }
         }
         try {
-            const object = deserializeLocmafObject(payload);
+            const object = deserializeLocmafObject(payload, this.context.version);
             const out = this.reconstructor.reconstruct(object, state, this.context, objectId);
             if (out.kind === 'raw' || object.kind !== 'moof') return { kind: 'raw', bytes: out.bytes };
             const effective = out.effective;

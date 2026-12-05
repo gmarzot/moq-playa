@@ -62,3 +62,28 @@ describe('update delta operation', () => {
         expect(() => delta({ deltaUpdate: [{ op: 'frobnicate', tracks: [] }] })).toThrow(/unknown delta operation/);
     });
 });
+
+describe('clone delta operation with renderGroup depends', () => {
+    const grouped = () => parseMsfCatalog(JSON.stringify({
+        version: 'draft-02',
+        tracks: [
+            { name: 'v', packaging: 'loc', isLive: true, renderGroup: 1, codec: 'avc1.64001f' },
+            { name: 'a', packaging: 'loc', isLive: true, renderGroup: 1, codec: 'opus', depends: [1] },
+            { name: 'b', packaging: 'loc', isLive: true, codec: 'opus' },
+        ],
+    }));
+    const clone = (track: Record<string, unknown>) =>
+        applyMsf01Delta(grouped(), delta({ deltaUpdate: [{ op: 'clone', tracks: [{ parentName: 'a', ...track }] }] }));
+
+    it('replaces the parent dependencies when the clone declares depends', () => {
+        const c = clone({ name: 'c', depends: ['b'] }).tracks.find((t) => t.name === 'c')!;
+        expect(c.depends).toEqual(['b']);
+        expect(c.dependsRenderGroups).toBeUndefined();
+    });
+
+    it('inherits the parent renderGroup dependencies when the clone omits depends', () => {
+        const c = clone({ name: 'c' }).tracks.find((t) => t.name === 'c')!;
+        expect(c.depends).toEqual(['v', 'a']);
+        expect(c.dependsRenderGroups).toEqual([1]);
+    });
+});

@@ -181,6 +181,8 @@ const analyticsOn = params.get('analytics') === '1';
 /** `?analyticsCollector=URI` (with `analytics=1`): reports go to this collector on their own session,
  *  the broadcaster's included. URL only. */
 const analyticsCollector = analyticsOn ? params.get('analyticsCollector') || undefined : undefined;
+/** `?locmafVersion=0.3`: LOCMAF 0.3 (draft-einarsson-moq-locmaf-01) instead of 0.4. URL only. */
+const locmafVersion: '0.3' | '0.4' = params.get('locmafVersion') === '0.3' ? '0.3' : '0.4';
 /** `?packaging=cmaf|locmaf`: objects as CMAF chunks (CMSF-01) or LOCMAF Objects instead of LOC. */
 const packagingParam = params.get('packaging');
 const packaging: 'loc' | 'cmaf' | 'locmaf' =
@@ -479,7 +481,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     const saved = storageSet(() => sessionStorage, SETTINGS_KEY, qs);
     const next = new URLSearchParams(saved ? '' : qs);
     const current = new URLSearchParams(window.location.search);
-    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'analytics', 'analyticsCollector']) {
+    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'locmafVersion', 'analytics', 'analyticsCollector']) {
       const value = current.get(key);
       if (value) next.set(key, value);
     }
@@ -1421,6 +1423,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         packaging,
         msfVersion,
         ...(analyticsOn ? { analytics: { namespace, ...(analyticsCollector ? { collector: analyticsCollector } : {}) } } : {}),
+        ...(packaging === 'locmaf' ? { locmafVersion } : {}),
         // Opus is decoded at 48 kHz whatever the capture rate (RFC 7845 §5.1); the encoder resamples.
         ...(audio ? { audio: { ...audio, ...(activeAudioCodec === 'opus' ? { sampleRate: 48_000 } : {}),
           codec: activeAudioCodec, bitrate: audioBitrate } } : {}),
@@ -1446,6 +1449,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           draft: negotiatedDraft,
           audioDatagrams,
           packaging,
+          ...(packaging === 'locmaf' ? { locmafVersion } : {}),
           ...(packaging === 'loc' && locTimescale ? { locTimescale: true } : {}),
           ...((packaging === 'loc' || packaging === 'cmaf') && selfDescribing ? {
             selfDescribing: {
