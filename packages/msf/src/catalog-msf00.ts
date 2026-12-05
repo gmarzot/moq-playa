@@ -15,15 +15,15 @@ import { assertFiniteCatalogNumbers } from './catalog-validate.js';
 /**
  * Normalize an MSF catalog version to the numeric version this build supports,
  * or `null` if the version is not understood (§5.1.1). Accepts the MSF-00 numeric
- * form `1`, the MSF-01 string form `"1"`, and the recognized draft alias
- * `"draft-01"`. Every OTHER spelling — a numeric != 1, any other string, any
+ * form `1`, the MSF-01 string form `"1"`, and the draft aliases `"draft-01"` and
+ * `"draft-02"`. Every OTHER spelling — a numeric != 1, any other string, any
  * other "draft-XX" (the suffix is a draft REVISION, never decoded to a version
  * number) — is unsupported. This is an implementation-profile policy: a
  * subscriber MUST NOT parse a version it does not understand.
  */
 function normalizeMsfVersion(v: unknown): number | null {
     if (typeof v === 'number') return v === MSF_VERSION ? MSF_VERSION : null;
-    if (typeof v === 'string') return v === '1' || v === 'draft-01' ? MSF_VERSION : null;
+    if (typeof v === 'string') return v === '1' || v === 'draft-01' || v === 'draft-02' ? MSF_VERSION : null;
     return null;
 }
 
@@ -40,8 +40,9 @@ export function isDelta(obj: CatalogObject): obj is CatalogDelta {
  * @see draft-ietf-moq-msf-00 §5.1.12 Table 3
  * @see draft-ietf-moq-cmsf-00 §3.5.1 (adds 'cmaf')
  * @see draft-einarsson-moq-locmaf-01 §5 (adds 'locmaf')
+ * @see draft-ietf-moq-msf-02 §5.2.4 (adds 'catalog')
  */
-const VALID_PACKAGING = new Set<string>(['loc', 'mediatimeline', 'eventtimeline', 'cmaf', 'locmaf']);
+const VALID_PACKAGING = new Set<string>(['loc', 'mediatimeline', 'eventtimeline', 'cmaf', 'locmaf', 'catalog']);
 
 /**
  * Parse an independent (non-delta) MSF catalog from JSON.
@@ -84,7 +85,7 @@ export function parseMsfCatalog(
     const version = normalizeMsfVersion(obj['version']);
     if (version === null) {
         throw new Error(
-            `Unsupported catalog version ${JSON.stringify(obj['version'])}; expected 1, "1", or "draft-01" (§5.1.1)`,
+            `Unsupported catalog version ${JSON.stringify(obj['version'])}; expected 1, "1", "draft-01" or "draft-02" (§5.1.1)`,
         );
     }
 
@@ -99,13 +100,16 @@ export function parseMsfCatalog(
     // parseTrack), where a mediatimeline may carry only the non-canonical mime
     // spelling the corpus oracle accepts.
     const legacyMsf00 = typeof obj['version'] === 'number';
+    const msf02 = obj['version'] === 'draft-02';
 
     const ignoredTracks: IgnoredTrack[] = [];
-    const tracks = (obj['tracks'] as unknown[]).flatMap((raw, i) => {
+    const parsedTracks = (obj['tracks'] as unknown[]).flatMap((raw, i) => {
         const ignored = unknownPackaging(raw);
         if (ignored) { ignoredTracks.push(ignored); return []; }
-        return [parseTrack(raw, i, catalogNamespace, legacyMsf00)];
+        return [parseTrack(raw, i, catalogNamespace, legacyMsf00, msf02)];
     });
+    // MSF-02 §5.2.15: expand renderGroup entries of depends into track names.
+    const tracks = resolveDependsRenderGroups(parsedTracks);
 
     // §5.1.11: Track names must be unique per namespace
     validateTrackUniqueness(tracks);
@@ -123,7 +127,7 @@ export function parseMsfCatalog(
         ? (obj['publishTracks'] as unknown[]).flatMap((raw, i) => {
             const ignored = unknownPackaging(raw);
             if (ignored) { ignoredTracks.push(ignored); return []; }
-            return [parseTrack(raw, i, catalogNamespace, legacyMsf00)];
+            return [parseTrack(raw, i, catalogNamespace, legacyMsf00, msf02)];
         })
         : undefined;
 
@@ -308,6 +312,7 @@ function parseTrack(
     index: number,
     catalogNamespace: string | undefined,
     legacyMsf00: boolean,
+    msf02 = false,
 ): CatalogTrack {
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
         throw new Error(`Track at index ${index} must be a JSON object`);
@@ -369,8 +374,9 @@ function parseTrack(
     // selection time (isTrackPackagingSupported).
     validateLocmafVersion({ name, packaging, locmafVersion: obj['locmafVersion'] });
 
-    // §7.2 / §8.2: mediatimeline/eventtimeline tracks MUST carry a depends array
-    // (both profiles). The canonical mimeType "application/json" MUST is enforced
+    // §7.2 / §8.2: mediatimeline/eventtimeline tracks MUST carry a depends array;
+    // MSF-02 §8.3 requires it on an eventtimeline only when its index refers to a
+    // media timeline, which the catalog alone cannot tell. The canonical mimeType "application/json" MUST is enforced
     // for the legacy MSF-00 (numeric-version) profile — unchanged. For MSF-01
     // (string version) it is relaxed: the mimeType is projected when present but
     // NOT required, because the corpus oracle accepts a mediatimeline whose only
@@ -378,7 +384,8 @@ function parseTrack(
     // leaving no canonical mimeType); enforcing it would contradict that oracle.
     if (packaging === 'mediatimeline' || packaging === 'eventtimeline') {
         const section = packaging === 'mediatimeline' ? '§7.2' : '§8.2';
-        if (!Array.isArray(obj['depends']) || (obj['depends'] as unknown[]).length === 0) {
+        const dependsOptional = msf02 && packaging === 'eventtimeline';
+        if (!dependsOptional && (!Array.isArray(obj['depends']) || (obj['depends'] as unknown[]).length === 0)) {
             throw new Error(
                 `Track "${name}": depends is required for packaging "${packaging}" (${section})`,
             );
@@ -444,6 +451,59 @@ function parseTrack(
  * parser and the MSF-01 delta op-track parser so both recognize the same field
  * set with identical drop / template-validation semantics.
  */
+/**
+ * Parse a `depends` array. Entries are track names (strings) and, from MSF-02, renderGroup numbers
+ * (non-negative integers). Names stay in `depends`; numbers move to `dependsRenderGroups` and are
+ * expanded to track names by {@link resolveDependsRenderGroups} once the whole track list is known.
+ * @see draft-ietf-moq-msf-02 §5.2.15
+ */
+function parseDepends(raw: unknown, trackName: string): Partial<CatalogTrack> {
+    if (!Array.isArray(raw)) return {};
+    const names: string[] = [];
+    const groups: number[] = [];
+    for (const entry of raw as unknown[]) {
+        if (typeof entry === 'string') {
+            names.push(entry);
+        } else if (typeof entry === 'number' && Number.isSafeInteger(entry) && entry >= 0) {
+            if (!groups.includes(entry)) groups.push(entry);
+        } else {
+            throw new Error(`Track "${trackName}": depends entries must be track names or renderGroup numbers (§5.2.15)`);
+        }
+    }
+    return {
+        depends: names,
+        ...(groups.length > 0 ? { dependsRenderGroups: groups } : {}),
+    };
+}
+
+/**
+ * Expand every track's renderGroup `depends` entries into the names of the other tracks that
+ * carry that renderGroup, so consumers that test `depends.includes(trackName)` keep working.
+ * Idempotent: it always expands from the names the track declared, so re-running it after a
+ * delta recomputes membership.
+ *
+ * @throws {Error} when a renderGroup resolves to no other track (the catalog is invalid, §5.2.15)
+ * @see draft-ietf-moq-msf-02 §5.2.15, §7.2
+ */
+export function resolveDependsRenderGroups(tracks: readonly CatalogTrack[]): CatalogTrack[] {
+    return tracks.map((track) => {
+        const groups = track.dependsRenderGroups;
+        if (groups === undefined || groups.length === 0) return track;
+        const declared = track.dependsDeclared ?? track.depends ?? [];
+        const names = [...declared];
+        for (const group of groups) {
+            const members = tracks.filter((other) => other !== track && other.renderGroup === group);
+            if (members.length === 0) {
+                throw new Error(`Track "${track.name}": depends renderGroup ${group} resolves to no other track (§5.2.15)`);
+            }
+            for (const member of members) {
+                if (!names.includes(member.name)) names.push(member.name);
+            }
+        }
+        return { ...track, depends: names, dependsDeclared: [...declared] };
+    });
+}
+
 export function extractRecognizedOptionalFields(
     obj: Record<string, unknown>,
     trackName: string,
@@ -467,7 +527,7 @@ export function extractRecognizedOptionalFields(
         ...(typeof obj['label'] === 'string' ? { label: obj['label'] } : {}),
         ...(typeof obj['initData'] === 'string' ? { initData: obj['initData'] } : {}),
         ...(typeof obj['initTrack'] === 'string' ? { initTrack: obj['initTrack'] } : {}),
-        ...(Array.isArray(obj['depends']) ? { depends: obj['depends'] as string[] } : {}),
+        ...parseDepends(obj['depends'], trackName),
         ...(typeof obj['temporalId'] === 'number' ? { temporalId: obj['temporalId'] } : {}),
         ...(typeof obj['spatialId'] === 'number' ? { spatialId: obj['spatialId'] } : {}),
         ...(typeof obj['targetLatency'] === 'number' ? { targetLatency: obj['targetLatency'] } : {}),
@@ -484,7 +544,48 @@ export function extractRecognizedOptionalFields(
         ...(Array.isArray(obj['contentProtectionRefIDs'])                                          // CMSF §4.1.2
             ? { contentProtectionRefIDs: parseStringArray(trackName, 'contentProtectionRefIDs', obj['contentProtectionRefIDs']) }
             : {}),
+        // MSF-02
+        ...(typeof obj['packagingMetadata'] === 'string' ? { packagingMetadata: obj['packagingMetadata'] } : {}),   // §5.2.5
+        ...(typeof obj['accessibleWindowTime'] === 'number' ? { accessibleWindowTime: obj['accessibleWindowTime'] } : {}), // §5.2.45
+        ...(typeof obj['keyframeSpacing'] === 'number' ? { keyframeSpacing: obj['keyframeSpacing'] } : {}),         // §5.2.46
+        ...connectionUriField(obj),                                                                 // §5.2.37
+        ...(isPlainObject(obj['authInfo']) ? { authInfo: obj['authInfo'] } : {}),                   // §5.2.42
+        ...(typeof obj['encryptionScheme'] === 'string' ? { encryptionScheme: obj['encryptionScheme'] } : {}), // §5.2.38
+        ...(typeof obj['cipherSuite'] === 'string' ? { cipherSuite: obj['cipherSuite'] } : {}),     // §5.2.39
+        ...(typeof obj['keyId'] === 'string' ? { keyId: obj['keyId'] } : {}),                       // §5.2.40
+        ...(typeof obj['trackBaseKey'] === 'string' ? { trackBaseKey: obj['trackBaseKey'] } : {}),  // §5.2.41
     };
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+    return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** MSF-02 `connectionURI`, or MSF-01's `connectionUri` when only that is present. */
+function connectionUriField(obj: Record<string, unknown>): { connectionURI?: string } {
+    const v = typeof obj['connectionURI'] === 'string' ? obj['connectionURI'] : obj['connectionUri'];
+    return typeof v === 'string' ? { connectionURI: v } : {};
+}
+
+/**
+ * Parse an MSF-02 `packagingMetadata` string (`key1=v1;key2=v2`). The first occurrence of a key
+ * wins; an entry without `=` or with an empty key is skipped.
+ * @see draft-ietf-moq-msf-02 §5.2.5
+ */
+export function parsePackagingMetadata(value: string): ReadonlyMap<string, string> {
+    const out = new Map<string, string>();
+    for (const entry of value.split(';')) {
+        const eq = entry.indexOf('=');
+        if (eq <= 0) continue;
+        const key = entry.slice(0, eq);
+        if (!out.has(key)) out.set(key, entry.slice(eq + 1));
+    }
+    return out;
+}
+
+/** One key of a track's `packagingMetadata`, or undefined. @see draft-ietf-moq-msf-02 §5.2.5 */
+export function packagingMetadataValue(track: { readonly packagingMetadata?: string }, key: string): string | undefined {
+    return track.packagingMetadata === undefined ? undefined : parsePackagingMetadata(track.packagingMetadata).get(key);
 }
 
 /** Parse the §5.2.15 template 6-tuple; a malformed template is a PROTO error (not silently dropped). */

@@ -20,6 +20,8 @@ export interface CatalogBuilderTrack {
   readonly packaging: 'loc' | 'cmaf' | 'locmaf' | 'mediatimeline' | 'eventtimeline';
   /** LOCMAF packaging version; present iff packaging is "locmaf". @see draft-einarsson-moq-locmaf-01 §5 */
   readonly locmafVersion?: string;
+  /** `key=value;…` parameters for the packaging. @see draft-ietf-moq-msf-02 §5.2.5 */
+  readonly packagingMetadata?: string;
   /** Whether this is a live track. @see §5.1.15 */
   readonly isLive: boolean;
   /** Track role. @see §5.1.14 */
@@ -70,10 +72,10 @@ export interface BuildCatalogOptions {
    * Catalog version to emit. `1` (default) writes the numeric MSF-00 form; the
    * string `"1"` writes the MSF-01/CMSF-01 form, which a compliant parser reads
    * identically but which pairs with the init-by-reference fields below.
-   * `"draft-01"` is MSF-01's spelling for use against that draft release.
-   * @see draft-ietf-moq-msf-00 §5.1.1 / draft-ietf-moq-msf-01 §5.1.1
+   * `"draft-01"` and `"draft-02"` name those MSF draft releases.
+   * @see draft-ietf-moq-msf-00 §5.1.1 / draft-ietf-moq-msf-02 §5.1.1
    */
-  readonly version?: 1 | '1' | 'draft-01';
+  readonly version?: 1 | '1' | 'draft-01' | 'draft-02';
   /**
    * Root Initialization Data List (MSF-01/CMSF-01). When present it is emitted at
    * the catalog root and tracks reference entries by `initRef` instead of
@@ -104,6 +106,7 @@ export function buildCatalog(options: BuildCatalogOptions): Uint8Array {
       isLive: t.isLive,
     };
     if (t.locmafVersion !== undefined) track.locmafVersion = t.locmafVersion;
+    if (t.packagingMetadata !== undefined) track.packagingMetadata = t.packagingMetadata;
     if (t.role !== undefined) track.role = t.role;
     if (t.codec !== undefined) track.codec = t.codec;
     if (t.width !== undefined) track.width = t.width;

@@ -51,6 +51,9 @@ parameter overrides a saved value
 | Catalog refresh interval, delivery | re-send period (draft 18 viewers FETCH it); subscribe + FETCH (default), FETCH only, subscribe only |
 | Advanced | dynamic groups, self-describing objects, LOC timescale, voice processing, H.264 Annex B, certificate hash, status overlay, verbose logging |
 
+URL only: `msf=draft-01` publishes an MSF-01 catalog, for players that do not read MSF-02
+(the default).
+
 Readouts: SETUP / PUB_NS / per-track FWD badges (green = a relay
 subscription forwarding); BITRATE A/V, FPS ENC, TARGET, OBJECTS A/V,
 KEYFRAMES, QUEUE A/V, UPTIME. The log has each relay SUBSCRIBE, FETCH and

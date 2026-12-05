@@ -143,12 +143,17 @@ describe('Catalog crash fuzz — parseCatalogAuto', () => {
       framerate: 30, timescale: 90000, bitrate: 1_000_000, width: 1920, height: 1080,
       samplerate: 48000, channelConfig: '2', displayWidth: 1920, displayHeight: 1080,
       lang: 'en', label: 'Main', initData: 'AAAA', initTrack: 'init',
-      depends: ['x'], temporalId: 1, spatialId: 0, targetLatency: 200, trackDuration: 5000,
+      depends: ['x'], dependsRenderGroups: [1], dependsDeclared: ['x'],
+      temporalId: 1, spatialId: 0, targetLatency: 200, trackDuration: 5000,
       eventType: 'sap', parentName: 'base', parentNamespace: 'base-ns', maxGrpSapStartingType: 1, maxObjSapStartingType: 2,
       // MSF-01 / CMSF-01: template carried in its canonical 6-tuple wire shape.
       initRef: 'i1', template: [0, 2002, [0, 0], [1, 0], 1759924158381, 2002], contentProtectionRefIDs: ['1'],
       // draft-einarsson-moq-locmaf-01 §5.
       locmafVersion: '0.3',
+      // MSF-02.
+      packagingMetadata: 'streamMapping=group', accessibleWindowTime: 30000, keyframeSpacing: 60,
+      connectionURI: 'moqt://c.example', authInfo: { cat: 't' }, encryptionScheme: 'moq-secure-objects',
+      cipherSuite: 'aes-128-gcm-sha256', keyId: 'k1', trackBaseKey: 'AAAA',
     } satisfies Required<CatalogTrack>;
     const cat: Catalog = { version: 1, generatedAt: 1700000000, isComplete: true, tracks: [track] };
 
