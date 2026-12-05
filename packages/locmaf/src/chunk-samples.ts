@@ -74,6 +74,9 @@ export function readCmafChunkSamples(chunk: Uint8Array, context: LocmafTrackCont
         genBoxes.push({ type: box.type, payload: chunk.subarray(box.start + headerBytes, box.end) });
     }
 
+    const mfhd = childBoxes(chunk, moof.contentStart, moof.end, S).find((b) => b.type === 'mfhd');
+    const sequenceNumber = mfhd !== undefined && mfhd.end - mfhd.contentStart >= 8 ? view.getUint32(mfhd.contentStart + 4) : 0;
+
     const traf = selectTraf(chunk, moof, context);
     const children = childBoxes(chunk, traf.contentStart, traf.end, S);
     const tfhds = children.filter((b) => b.type === 'tfhd');
@@ -188,7 +191,7 @@ export function readCmafChunkSamples(chunk: Uint8Array, context: LocmafTrackCont
 
     return {
         genBoxes,
-        effective: { baseMediaDecodeTime, sampleDescriptionIndex, durations, sizes, flags, compositionTimeOffsets, cenc: null },
+        effective: { baseMediaDecodeTime, sequenceNumber, sampleDescriptionIndex, durations, sizes, flags, compositionTimeOffsets, cenc: null },
         mdat: gather(chunk, ranges),
     };
 }
