@@ -363,7 +363,7 @@ A language the viewer picks is preferred again on later program switches.
 - **draft-ietf-moq-loc-01** — Low Overhead Container (CaptureTimestamp, VideoFrameMarking); auto-detected on parse, default on encode
 - **draft-ietf-moq-cmsf-00** — CMAF Streaming Format (moof+mdat, MSE path)
 - **draft-ietf-moq-cmsf-01** - CMAF catalogs with MSF-01 initialization references and SAP event timelines
-- **draft-einarsson-moq-locmaf-01** - LOCMAF object reconstruction, MSE and coded-frame interfaces, including event-only tracks
+- **draft-einarsson-moq-locmaf-02** - LOCMAF 0.4 (version in `packagingMetadata`, mfhd sequence numbers, track-level trun version); object reconstruction, MSE and coded-frame interfaces, including event-only tracks. LOCMAF 0.3 (draft-einarsson-moq-locmaf-01, `locmafVersion`) is still decoded and can be encoded
 
 CAT4MOQ bearer-token carriage is opt-in, not required for anonymous playback or
 broadcast. The application obtains credentials; the relay enforces permissions.

@@ -182,7 +182,7 @@ export class QualityController {
     catalog: CatalogState,
     constraints?: SelectionConstraints,
   ): SelectedTracks {
-    // LOCMAF §5: a receiver MUST NOT subscribe to a locmafVersion it does not
+    // LOCMAF §5: a receiver MUST NOT subscribe to a LOCMAF version it does not
     // support — exclude those tracks so an alternative packaging is chosen.
     const usable = catalog.tracks.filter(isTrackPackagingSupported);
 
