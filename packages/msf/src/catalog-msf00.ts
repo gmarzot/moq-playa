@@ -41,8 +41,9 @@ export function isDelta(obj: CatalogObject): obj is CatalogDelta {
  * @see draft-ietf-moq-cmsf-00 §3.5.1 (adds 'cmaf')
  * @see draft-einarsson-moq-locmaf-01 §5 (adds 'locmaf')
  * @see draft-ietf-moq-msf-02 §5.2.4 (adds 'catalog')
+ * @see draft-marzot-moq-analytics (adds 'moqanalytics')
  */
-const VALID_PACKAGING = new Set<string>(['loc', 'mediatimeline', 'eventtimeline', 'cmaf', 'locmaf', 'catalog']);
+const VALID_PACKAGING = new Set<string>(['loc', 'mediatimeline', 'eventtimeline', 'cmaf', 'locmaf', 'catalog', 'moqanalytics']);
 
 /**
  * Parse an independent (non-delta) MSF catalog from JSON.
@@ -123,9 +124,10 @@ export function parseMsfCatalog(
     }
 
     // MSF-01 §5.1.5: publishTracks — an array of track objects (reverse direction).
+    // An entry without isLive is left out rather than failing the media tracks.
     const publishTracks = Array.isArray(obj['publishTracks'])
         ? (obj['publishTracks'] as unknown[]).flatMap((raw, i) => {
-            const ignored = unknownPackaging(raw);
+            const ignored = unknownPackaging(raw) ?? missingIsLive(raw);
             if (ignored) { ignoredTracks.push(ignored); return []; }
             return [parseTrack(raw, i, catalogNamespace, legacyMsf00, msf02)];
         })
@@ -304,6 +306,14 @@ function unknownPackaging(raw: unknown): IgnoredTrack | null {
     if (typeof raw !== 'object' || raw === null) return null;
     const { name, packaging } = raw as Record<string, unknown>;
     return typeof name === 'string' && typeof packaging === 'string' && !VALID_PACKAGING.has(packaging)
+        ? { name, packaging } : null;
+}
+
+/** A publish track whose isLive is not a boolean. */
+function missingIsLive(raw: unknown): IgnoredTrack | null {
+    if (typeof raw !== 'object' || raw === null) return null;
+    const { name, packaging, isLive } = raw as Record<string, unknown>;
+    return typeof name === 'string' && typeof packaging === 'string' && typeof isLive !== 'boolean'
         ? { name, packaging } : null;
 }
 
@@ -554,6 +564,10 @@ export function extractRecognizedOptionalFields(
         ...(typeof obj['cipherSuite'] === 'string' ? { cipherSuite: obj['cipherSuite'] } : {}),     // §5.2.39
         ...(typeof obj['keyId'] === 'string' ? { keyId: obj['keyId'] } : {}),                       // §5.2.40
         ...(typeof obj['trackBaseKey'] === 'string' ? { trackBaseKey: obj['trackBaseKey'] } : {}),  // §5.2.41
+        // draft-marzot-moq-analytics publish track fields
+        ...(Array.isArray(obj['metricSets'])
+            ? { metricSets: parseStringArray(trackName, 'metricSets', obj['metricSets']) } : {}),
+        ...(typeof obj['reportInterval'] === 'number' ? { reportInterval: obj['reportInterval'] } : {}),
     };
 }
 

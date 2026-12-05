@@ -79,6 +79,9 @@ function projectTrack(t: CatalogTrack): Record<string, unknown> {
   if (t.cipherSuite !== undefined) o['cipherSuite'] = t.cipherSuite;
   if (t.keyId !== undefined) o['keyId'] = t.keyId;
   if (t.trackBaseKey !== undefined) o['trackBaseKey'] = t.trackBaseKey;
+  // draft-marzot-moq-analytics.
+  if (t.metricSets !== undefined) o['metricSets'] = [...t.metricSets];
+  if (t.reportInterval !== undefined) o['reportInterval'] = numStr(t.reportInterval);
   return o;
 }
 
