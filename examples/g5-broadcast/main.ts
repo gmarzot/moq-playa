@@ -171,6 +171,8 @@ let videoDynamicGroups = false;
 const NEW_GROUP_REQUEST_PARAM = 0x32n;
 /** `?msf=draft-01`: the catalog follows MSF-01, for players that do not read MSF-02. URL only. */
 const msfVersion: 'draft-01' | 'draft-02' = params.get('msf') === 'draft-01' ? 'draft-01' : 'draft-02';
+/** `?locmafVersion=0.3`: LOCMAF 0.3 (draft-einarsson-moq-locmaf-01) instead of 0.4. URL only. */
+const locmafVersion: '0.3' | '0.4' = params.get('locmafVersion') === '0.3' ? '0.3' : '0.4';
 /** `?packaging=cmaf|locmaf`: objects as CMAF chunks (CMSF-01) or LOCMAF Objects instead of LOC. */
 const packagingParam = params.get('packaging');
 const packaging: 'loc' | 'cmaf' | 'locmaf' =
@@ -469,7 +471,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     const saved = storageSet(() => sessionStorage, SETTINGS_KEY, qs);
     const next = new URLSearchParams(saved ? '' : qs);
     const current = new URLSearchParams(window.location.search);
-    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf']) {
+    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'locmafVersion']) {
       const value = current.get(key);
       if (value) next.set(key, value);
     }
@@ -1406,6 +1408,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         targetLatencyMs,
         packaging,
         msfVersion,
+        ...(packaging === 'locmaf' ? { locmafVersion } : {}),
         // Opus is decoded at 48 kHz whatever the capture rate (RFC 7845 §5.1); the encoder resamples.
         ...(audio ? { audio: { ...audio, ...(activeAudioCodec === 'opus' ? { sampleRate: 48_000 } : {}),
           codec: activeAudioCodec, bitrate: audioBitrate } } : {}),
@@ -1431,6 +1434,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           draft: negotiatedDraft,
           audioDatagrams,
           packaging,
+          ...(packaging === 'locmaf' ? { locmafVersion } : {}),
           ...(packaging === 'loc' && locTimescale ? { locTimescale: true } : {}),
           ...((packaging === 'loc' || packaging === 'cmaf') && selfDescribing ? {
             selfDescribing: {
