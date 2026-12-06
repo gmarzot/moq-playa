@@ -141,7 +141,7 @@ describe('GroupBurstConnection', () => {
 describe('MediaPublisher with groupBurst', () => {
   it("sends a group's video and the audio published meanwhile when the next group starts", async () => {
     const inner = fakeConnection();
-    const pub = new MediaPublisher(inner, { wrapInt: (n) => n, draft: 16, groupBurst: {} });
+    const pub = new MediaPublisher(inner, { wrapInt: (n) => n, draft: 16, groupBurst: {}, audioFramesPerGroup: 1 });
     pub.addVideoAlias(2n);
     pub.addAudioAlias(3n);
     pub.publishVideo(new Uint8Array([1]), { isKeyframe: true, timestampUs: 0 });

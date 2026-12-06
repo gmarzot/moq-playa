@@ -94,6 +94,17 @@ const DECODE_CLAMP_MAX_US = 1_000_000n;
 /** Longest LOCMAF audio group when no video group starts meanwhile. */
 const LOCMAF_AUDIO_GROUP_MAX_US = 2_000_000n;
 
+/** LOC and CMAF audio frames per group on subgroup streams. */
+export const DEFAULT_AUDIO_FRAMES_PER_GROUP = 10;
+export const MAX_AUDIO_FRAMES_PER_GROUP = 100;
+
+/** `audioFramesPerGroup` from a URL value: a whole number 1-100, else null. */
+export function parseAudioFramesPerGroup(raw: string): number | null {
+  if (!/^\d+$/.test(raw.trim())) return null;
+  const n = Number(raw);
+  return n >= 1 && n <= MAX_AUDIO_FRAMES_PER_GROUP ? n : null;
+}
+
 /** The capture-clock anchor in use, measured against the best offset observed. */
 export interface AnchorReport {
   readonly track: 'video' | 'audio';
@@ -165,13 +176,20 @@ export interface MediaPublisherOptions {
   videoQueueMax?: number;
   audioQueueMax?: number;
   /**
-   * Maximum audio publications in flight at once (default 8). Audio chunks
-   * are independent groups on independent streams, so they are published
-   * CONCURRENTLY: serializing an open+send+close round trip per 20ms chunk
-   * caps throughput far below the encoder's output rate. This bounds the
-   * fan-out so concurrency is still backpressure, not unlimited streams.
+   * Maximum audio publications in flight at once (default 8). With one frame
+   * per group, or on datagrams, audio chunks are independent groups, so they
+   * are published CONCURRENTLY: serializing an open+send+close round trip per
+   * 20ms chunk caps throughput far below the encoder's output rate. This bounds
+   * the fan-out so concurrency is still backpressure, not unlimited streams.
    */
   audioMaxInFlight?: number;
+  /**
+   * LOC and CMAF audio frames per group on subgroup streams, one Object each,
+   * 1-100 (default {@link DEFAULT_AUDIO_FRAMES_PER_GROUP}): fewer streams per
+   * subscriber at the relay. Datagram audio stays one frame per group; LOCMAF
+   * groups follow video.
+   */
+  audioFramesPerGroup?: number;
   /** How long a Forward State 0 pause suppresses production before one chunk
    *  is re-attempted (default 1000ms). Injectable for tests. */
   pauseProbeMs?: number;
@@ -235,7 +253,7 @@ function assertPositiveInteger(value: number, name: string): void {
 interface QueuedVideo { data: Uint8Array; meta: VideoChunkMeta }
 /** One accepted subscription a track is served on. */
 interface Outlet {
-  /** Open subgroup (the video group, or the LOCMAF audio group); null until the next group starts. */
+  /** Open subgroup (the video group, or a grouped audio group); null until the next group starts. */
   streamId: bigint | null;
   /** Forward State (§5.1), from the relay's REQUEST_UPDATE. */
   forward: boolean;
@@ -286,6 +304,7 @@ export class MediaPublisher {
   private readonly videoQueueMax: number;
   private readonly audioQueueMax: number;
   private readonly audioMaxInFlight: number;
+  private readonly audioFramesPerGroup: number;
   private readonly pauseProbeMs: number;
   private readonly audioDatagrams: boolean;
   private readonly cmaf: boolean;
@@ -331,7 +350,7 @@ export class MediaPublisher {
   private videoGroupId: bigint;
   private videoObjectId = 0n;
   private audioGroupId: bigint;
-  /** LOCMAF: whether an audio group is open, its next object, and the video group it started under. */
+  /** Grouped audio: whether a group is open, its next object; LOCMAF: the video group it started under. */
   private audioGroupOpen = false;
   private audioObjectId = 0n;
   private audioStreamVideoGroup: bigint | null = null;
@@ -354,7 +373,7 @@ export class MediaPublisher {
   private videoPumping = false;
   /** In-flight audio publications (bounded by {@link audioMaxInFlight}). */
   private readonly audioInFlight = new Set<Promise<void>>();
-  /** LOCMAF audio is serial: a group's objects go in order on one subgroup. */
+  /** Grouped audio is serial: a group's objects go in order on one subgroup. */
   private audioPump: Promise<void> = Promise.resolve();
   private audioPumping = false;
 
@@ -381,6 +400,12 @@ export class MediaPublisher {
     if (options.videoQueueMax !== undefined) assertPositiveInteger(options.videoQueueMax, 'videoQueueMax');
     if (options.audioQueueMax !== undefined) assertPositiveInteger(options.audioQueueMax, 'audioQueueMax');
     if (options.audioMaxInFlight !== undefined) assertPositiveInteger(options.audioMaxInFlight, 'audioMaxInFlight');
+    if (options.audioFramesPerGroup !== undefined) {
+      assertPositiveInteger(options.audioFramesPerGroup, 'audioFramesPerGroup');
+      if (options.audioFramesPerGroup > MAX_AUDIO_FRAMES_PER_GROUP) {
+        throw new Error(`audioFramesPerGroup must be at most ${MAX_AUDIO_FRAMES_PER_GROUP}, got ${options.audioFramesPerGroup}`);
+      }
+    }
     if (options.minGroupMs !== undefined
         && !(Number.isFinite(options.minGroupMs) && options.minGroupMs >= 0)) {
       throw new Error(`minGroupMs must be a non-negative number, got ${options.minGroupMs}`);
@@ -424,6 +449,7 @@ export class MediaPublisher {
     // LOCMAF is carried on subgroups only.
     this.audioDatagrams = options.audioDatagrams === true && isRequestStreamDraft(options.draft) && !this.locmaf;
     this.audioMaxInFlight = options.audioMaxInFlight ?? 8;
+    this.audioFramesPerGroup = options.audioFramesPerGroup ?? DEFAULT_AUDIO_FRAMES_PER_GROUP;
     this.onKeyframeNeeded = options.onKeyframeNeeded ?? null;
     this.minGroupMs = options.minGroupMs ?? 1_000;
     this.onStatus = options.onStatus ?? null;
@@ -835,7 +861,7 @@ export class MediaPublisher {
    * monotonic group IDs.
    */
   private pumpAudio(): void {
-    if (this.locmaf) {
+    if (this.audioGrouped) {
       this.pumpAudioGrouped();
       return;
     }
@@ -858,7 +884,12 @@ export class MediaPublisher {
     }
   }
 
-  /** LOCMAF audio, one chunk at a time (same failure handling as {@link pumpAudio}). */
+  /** LOCMAF, or several frames per group: objects of a group share one subgroup. */
+  private get audioGrouped(): boolean {
+    return this.locmaf || (!this.audioDatagrams && this.audioFramesPerGroup > 1);
+  }
+
+  /** Grouped audio, one chunk at a time (same failure handling as {@link pumpAudio}). */
   private pumpAudioGrouped(): void {
     if (this.audioPumping) return;
     this.audioPumping = true;
@@ -904,20 +935,26 @@ export class MediaPublisher {
     return decodeUs > limit ? limit : decodeUs;
   }
 
+  /** LOCMAF: the next video group started (joint tune-in), or {@link LOCMAF_AUDIO_GROUP_MAX_US}
+   *  passed without one. LOC and CMAF: the group holds audioFramesPerGroup frames. */
+  private audioGroupDone(captureUs: bigint): boolean {
+    if (!this.locmaf) return this.audioObjectId >= BigInt(this.audioFramesPerGroup);
+    return this.audioStreamVideoGroup !== this.videoGroupId
+      || captureUs - this.audioGroupStartUs >= LOCMAF_AUDIO_GROUP_MAX_US;
+  }
+
   /**
-   * One LOCMAF audio chunk on the open audio group. A group starts with the
-   * next video group (joint tune-in), a new subscription, a failure, or after
-   * {@link LOCMAF_AUDIO_GROUP_MAX_US} without video.
+   * One audio chunk on the open audio group. A group also starts on a new
+   * subscription or after a failure.
    */
   private async sendAudioGrouped(chunk: Uint8Array, meta: AudioChunkMeta): Promise<void> {
     const captureUs = this.toWallClockUs('audio', meta.timestampUs);
-    const extensions = encodeLocHeaders({ captureTimestamp: captureUs }, this.locOptions());
+    const extensions = this.audioExtensions(captureUs);
     const live = this.deliverableOutlets('audio');
     if (live.length === 0) return;
     // A subscription without the open group (new, resumed, or failed) starts the next one.
     if (!this.audioGroupOpen || live.some(([, outlet]) => outlet.streamId === null)
-        || this.audioStreamVideoGroup !== this.videoGroupId
-        || captureUs - this.audioGroupStartUs >= LOCMAF_AUDIO_GROUP_MAX_US) {
+        || this.audioGroupDone(captureUs)) {
       for (const outlet of this.outlets.audio.values()) this.closeOutletStream(outlet);
       this.audioGroupId++;
       this.audioObjectId = 0n;
@@ -932,18 +969,10 @@ export class MediaPublisher {
       this.audioGroupOpen = false;
       return;
     }
-    const duration = meta.durationUs && meta.durationUs > 0 ? meta.durationUs : DEFAULT_AUDIO_FRAME_US;
-    const cmafChunk = buildChunk({
-      trackId: CMAF_AUDIO_TRACK_ID,
-      sequence: ++this.cmafAudioSequence,
-      baseDecodeTime: this.onDecodeTimeline('audio', captureUs, duration),
-      duration,
-      keyframe: true,
-      data: chunk,
-    });
-    const payload = this.toLocmaf('audio', cmafChunk, this.audioLocmafState, this.audioObjectId);
+    const payload = this.locmaf ? this.locmafAudioPayload(chunk, meta, captureUs)
+      : this.audioPayload(chunk, meta, captureUs, this.audioObjectId === 0n);
     if (!await this.sendToOutlets('audio', ready, this.audioObjectId, payload, extensions)) {
-      // The group's delta chain is broken: the next chunk opens a new group.
+      // No subscription took it (and a LOCMAF delta chain is broken): the next chunk opens a new group.
       this.audioGroupOpen = false;
       return;
     }
@@ -1133,25 +1162,47 @@ export class MediaPublisher {
     this.onCounts?.(this.videoFrames, this.audioChunks);
   }
 
-  private async sendAudioChunk(chunk: Uint8Array, meta: AudioChunkMeta, groupId: bigint): Promise<void> {
-    const captureUs = this.toWallClockUs('audio', meta.timestampUs);
+  /** LOC timing (plus codec and config when self-describing); CMAF and LOCMAF carry the capture time only. */
+  private audioExtensions(captureUs: bigint): Uint8Array | undefined {
     const audioConfig = this.cmaf ? undefined : this.selfDescribing?.audioConfig;
-    const extensions = encodeLocHeaders({
+    return encodeLocHeaders({
       ...(this.cmaf ? { captureTimestamp: captureUs } : this.timing(captureUs, this.selfDescribing?.audioCodec)),
       ...(audioConfig ? { audioConfig } : {}),
     }, this.locOptions());
-    const data = this.cmaf
-      ? this.withCmafHeader('audio', buildChunk({
-        trackId: CMAF_AUDIO_TRACK_ID,
-        sequence: ++this.cmafAudioSequence,
-        baseDecodeTime: captureUs,
-        duration: meta.durationUs && meta.durationUs > 0 ? meta.durationUs : DEFAULT_AUDIO_FRAME_US,
-        keyframe: true,
-        data: chunk,
-      }), captureUs)
-      : chunk;
-    const payload = this.locmaf ? this.toLocmaf('audio', data, new LocmafGroupState(), 0n)
-      : data;
+  }
+
+  /** A LOC or CMAF audio object; a group's first CMAF object may carry the in-band header. */
+  private audioPayload(chunk: Uint8Array, meta: AudioChunkMeta, captureUs: bigint, groupStart: boolean): Uint8Array {
+    if (!this.cmaf) return chunk;
+    const cmafChunk = buildChunk({
+      trackId: CMAF_AUDIO_TRACK_ID,
+      sequence: ++this.cmafAudioSequence,
+      baseDecodeTime: captureUs,
+      duration: meta.durationUs && meta.durationUs > 0 ? meta.durationUs : DEFAULT_AUDIO_FRAME_US,
+      keyframe: true,
+      data: chunk,
+    });
+    return groupStart ? this.withCmafHeader('audio', cmafChunk, captureUs) : cmafChunk;
+  }
+
+  /** A LOCMAF audio object, chained on the track's decode timeline within its group. */
+  private locmafAudioPayload(chunk: Uint8Array, meta: AudioChunkMeta, captureUs: bigint): Uint8Array {
+    const duration = meta.durationUs && meta.durationUs > 0 ? meta.durationUs : DEFAULT_AUDIO_FRAME_US;
+    const cmafChunk = buildChunk({
+      trackId: CMAF_AUDIO_TRACK_ID,
+      sequence: ++this.cmafAudioSequence,
+      baseDecodeTime: this.onDecodeTimeline('audio', captureUs, duration),
+      duration,
+      keyframe: true,
+      data: chunk,
+    });
+    return this.toLocmaf('audio', cmafChunk, this.audioLocmafState, this.audioObjectId);
+  }
+
+  private async sendAudioChunk(chunk: Uint8Array, meta: AudioChunkMeta, groupId: bigint): Promise<void> {
+    const captureUs = this.toWallClockUs('audio', meta.timestampUs);
+    const extensions = this.audioExtensions(captureUs);
+    const payload = this.audioPayload(chunk, meta, captureUs, true);
     // Audio: one object per group (independently decodable, LOC §4.1);
     // audio gets higher priority (lower value) than video.
     const sendDatagram = this.audioDatagrams ? this.connection.sendDatagram?.bind(this.connection) : undefined;
