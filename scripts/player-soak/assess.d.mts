@@ -99,7 +99,7 @@ export function assessSoak(input: {
   abrLog?: { t: number; text: string }[] | null;
   /** A pauseWhenHidden case; adds `hiddenPause`. */
   hiddenPause?: boolean;
-  /** Player console `[MSE] stall nudge` lines, for `hiddenPause`. */
+  /** Player console `[MSE] playhead nudge` lines, for `hiddenPause`. */
   nudgeLog?: { t: number; text: string }[] | null;
   /** Downlink capacity timeline; adds utilisation to `abr.score`. */
   capacity?: CapacityStep[] | null;
@@ -128,7 +128,6 @@ export function assessSoak(input: {
     resolutionMatches: boolean | null;
   };
   latency: Record<string, LatencyKeyReport>;
-  abr?: AbrReport;
   hiddenPause?: HiddenPause[];
   catchUp: CatchUpReport | null;
   abr?: AbrReport & { score: AbrScore | null; capacity?: CapacityStep[] };
