@@ -227,6 +227,11 @@ function smoothBounds(config: MoqtPlayerConfig, cushionMaxUs: number): { floorUs
   };
 }
 
+/** A hidden page: the browser throttles its timers and decoding. */
+function pageHidden(): boolean {
+  return (globalThis as { document?: { visibilityState?: string } }).document?.visibilityState === 'hidden';
+}
+
 /**
  * The LOC playout delay: the smoothed render cushion within its live bounds,
  * and in smooth mode the latency policy's hold above them. Unless low-latency
@@ -241,6 +246,8 @@ class LocPlayout {
   policy: LatencyPolicy | null = null;
   /** Live without low latency: holds raises between the live floor and cap. */
   private liveHold: LatencyPolicy | null = null;
+  /** The page was hidden at an arrival since the hold last saw one. */
+  private sawHidden = false;
   readonly cushion: RenderCushionSmoother;
 
   constructor(
@@ -278,10 +285,20 @@ class LocPlayout {
   /**
    * An arrival `slackUs` past its slot raises the cushion at once, and audio
    * realigns to it. The raise holds until a clean window lets it step down.
+   * Arrivals on a hidden page are not counted, and the hold re-arms its grace
+   * when the page returns.
    */
   noteSlack(slackUs: number): number {
     const hold = this.policy ?? this.liveHold;
     if (!hold) return this.cushionUs();
+    if (pageHidden()) {
+      this.sawHidden = true;
+      return this.cushion.currentUs;
+    }
+    if (this.sawHidden) {
+      this.sawHidden = false;
+      hold.rearm();
+    }
     // While the cushion slews down to a lowered hold, measure slack against the hold.
     const aboveHoldUs = Math.max(0, this.cushion.currentUs - hold.heldUs);
     const raised = hold.noteArrival(slackUs - aboveHoldUs, this.cushion.currentUs - aboveHoldUs);
