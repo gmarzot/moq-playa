@@ -5,7 +5,8 @@
  * Report-only, except the verdict: no-playback when nothing played, no-audio
  * when the catalog lists an audio track that is never heard, and, under an
  * adverse profile, unrecovered when no fresh frame follows a disruption or the
- * picture is still frozen at the end. A ladder case adds its ABR switches.
+ * picture is still frozen at the end. A ladder case adds its ABR switches, and a
+ * pauseWhenHidden case how each return from a hidden tab played.
  */
 
 const STALL_MS = 500;
@@ -186,6 +187,43 @@ export function abrReport(ticks, log = [], startEpochMs = ticks[0]?.wallEpochMs 
   };
 }
 
+/**
+ * Per hidden-tab disruption: whether pauseWhenHidden paused delivery, the first fresh
+ * frame after the return, and the stalls, frozen pictures, MSE playhead nudges (null
+ * without their log) and player stall events from the return until the next hide or the end.
+ * Intervals are clipped to that window; a first fresh frame past it reads null.
+ */
+export function hiddenPauseReport(samples, ticks, recovery, { stalls, frozen, nudges = null }) {
+  const offset = samples.length ? samples[0].wallEpochMs - samples[0].wallMs : 0;
+  const hides = recovery.filter((r) => r.kind === 'hidden');
+  const paused = ticks.flatMap((t) => (t.events ?? []).filter((e) => e.type === 'lifecycle' && e.data?.paused)
+    .map((e) => ({ at: t.wallEpochMs, reason: e.data.paused })));
+  return hides.map((h, i) => {
+    const visibleAt = h.startEpochMs + h.durationMs;
+    const until = hides[i + 1]?.startEpochMs ?? Infinity;
+    const inWindow = (epochMs) => epochMs >= visibleAt && epochMs < until;
+    const after = (list) => intervalSummary(list.flatMap((x) => {
+      const from = Math.max(x.startMs + offset, visibleAt);
+      const to = Math.min(x.startMs + offset + x.durationMs, until);
+      return to > from ? [{ ...x, startMs: from - offset, durationMs: to - from }] : [];
+    }));
+    const fresh = h.freshFrameAfterMs;
+    return {
+      startEpochMs: h.startEpochMs,
+      hiddenMs: h.durationMs,
+      // Drained with the next tick, up to a second after the event.
+      paused: paused.find((p) => p.at > h.startEpochMs && p.at <= visibleAt + 2000)?.reason ?? null,
+      freshFrameAfterMs: fresh != null && visibleAt + fresh < until ? fresh : null,
+      stalls: after(stalls),
+      frozen: after(frozen),
+      playheadNudges: nudges === null ? null : nudges.filter((l) => inWindow(l.t)).length,
+      // By when each stall happened on the page clock, not when its tick drained it.
+      playerStalls: ticks.flatMap((t) => t.events ?? [])
+        .filter((e) => e.type === 'stall' && inWindow(e.timeMs + offset)).length,
+    };
+  });
+}
+
 /** The rate of a netem spec in kbit/s, or null when it sets none. */
 export function netemRateKbit(spec) {
   const m = /\brate\s+(\d+(?:\.\d+)?)(bit|kbit|mbit|gbit)\b/.exec(spec ?? '');
@@ -294,7 +332,7 @@ export function catchUpReport(samples) {
 const COUNTERS = ['stallCount', 'stallDurationMs', 'framesDropped', 'audioUnderruns', 'gapCount', 'framesRendered'];
 
 export function assessSoak({ samples, ticks, expected = {}, startup = {}, disruptions = [], adverse = false, abrLog = null,
-  capacity = null }) {
+  hiddenPause = false, nudgeLog = null, capacity = null }) {
   const first = samples[0];
   const last = samples.at(-1);
   const durationMs = first && last ? last.wallMs - first.wallMs : 0;
@@ -384,6 +422,7 @@ export function assessSoak({ samples, ticks, expected = {}, startup = {}, disrup
       score: abrScore(ticks, stalls.map((x) => ({ startEpochMs: x.startMs + epochOffsetMs,
         endEpochMs: x.startMs + x.durationMs + epochOffsetMs })), capacity),
       ...(capacity ? { capacity } : {}) } } : {}),
+    ...(hiddenPause ? { hiddenPause: hiddenPauseReport(samples, ticks, recovery, { stalls, frozen, nudges: nudgeLog }) } : {}),
     player,
     events,
     intervals: { stalls, frozen, audioGaps },

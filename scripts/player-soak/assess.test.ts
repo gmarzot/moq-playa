@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { PlaybackSample } from '../player-acceptance/assessment.mjs';
-import { abrReport, abrScore, abrSwitch, assessSoak, catchUpReport, latencyReport, netemRateKbit, quietIntervals, recoveryReport } from './assess.mjs';
+import { abrReport, abrScore, abrSwitch, assessSoak, catchUpReport, hiddenPauseReport, latencyReport, netemRateKbit, quietIntervals, recoveryReport } from './assess.mjs';
 import { MttClient } from './mtt.mjs';
 
 const T0 = 1_000_000;
@@ -133,6 +133,51 @@ describe('player soak recovery', () => {
     })(), 1500);
     expect(recoveryReport(s, [], [], frozen)).toEqual([expect.objectContaining({
       kind: 'freeze', freshFrameAfterMs: 1750, stableLatencyAfterMs: null })]);
+  });
+});
+
+describe('player soak hidden-tab pause', () => {
+  it('gives each return from a hidden tab: paused or not, first fresh frame, and what followed', () => {
+    // Picture and playhead held for 3 s soon after the first return.
+    const s = samples(200, (i) => (i > 64 && i < 77 ? { pictureDigest: '64', presentedFrames: 480, mediaTimeS: 16 } : {}));
+    const hides = [{ kind: 'hidden', method: 'emulated', startEpochMs: T0 + 5000, endEpochMs: T0 + 15_000 },
+      { kind: 'hidden', method: 'emulated', startEpochMs: T0 + 30_000, endEpochMs: T0 + 40_000 }];
+    const t = [
+      { wallEpochMs: T0 + 12_000, events: [{ timeMs: 0, type: 'lifecycle', data: { state: 'hidden', paused: 'silent' } }] },
+      { wallEpochMs: T0 + 17_000, events: [{ timeMs: 16_500, type: 'stall', data: {} }, { timeMs: 16_800, type: 'stall', data: {} }] },
+      { wallEpochMs: T0 + 33_000, events: [{ timeMs: 32_000, type: 'stall', data: {} }] },
+    ];
+    const nudgeLog = [16_000, 21_000, 35_000, 45_000].map((ms) => ({ t: T0 + ms, text: '[MSE] playhead nudge 1.00 → 1.10' }));
+    const r = assessSoak({ samples: s, ticks: t, disruptions: hides, adverse: true, hiddenPause: true, nudgeLog });
+    expect(r.verdict).toBe('played');
+    expect(r.hiddenPause).toEqual([
+      { startEpochMs: T0 + 5000, hiddenMs: 10_000, paused: 'silent', freshFrameAfterMs: 0,
+        stalls: { count: 1, totalMs: 3000, longestMs: 3000 }, frozen: { count: 1, totalMs: 3000, longestMs: 3000 },
+        playheadNudges: 2, playerStalls: 2 },
+      { startEpochMs: T0 + 30_000, hiddenMs: 10_000, paused: null, freshFrameAfterMs: 0,
+        stalls: { count: 0, totalMs: 0, longestMs: 0 }, frozen: { count: 0, totalMs: 0, longestMs: 0 },
+        playheadNudges: 1, playerStalls: 0 },
+    ]);
+    expect(assessSoak({ samples: s, ticks: t, disruptions: hides, adverse: true, hiddenPause: true })
+      .hiddenPause?.map((h) => h.playheadNudges)).toEqual([null, null]);
+    expect(assessSoak({ samples: s, ticks: t, disruptions: hides, adverse: true })).not.toHaveProperty('hiddenPause');
+  });
+});
+
+describe('player soak hidden-pause windows', () => {
+  it('clips intervals to each return window, drops a fresh frame past it, and places stalls by event time', () => {
+    const s = samples(1, () => ({}));
+    const recovery = [
+      { kind: 'hidden', startEpochMs: T0 + 5000, durationMs: 10_000, freshFrameAfterMs: 25_000 },
+      { kind: 'hidden', startEpochMs: T0 + 30_000, durationMs: 10_000, freshFrameAfterMs: 500 },
+    ] as never;
+    // Frozen 6–18 s across the first return at 15 s; 28–33 s across the second hide at 30 s.
+    const frozen = [{ startMs: 6000, durationMs: 12_000 }, { startMs: 28_000, durationMs: 5000 }];
+    // A stall at 29.9 s, drained with the tick after the second hide began.
+    const ticks = [{ wallEpochMs: T0 + 30_100, events: [{ timeMs: 29_900, type: 'stall', data: {} }] }];
+    const [first, second] = hiddenPauseReport(s, ticks as never, recovery, { stalls: [], frozen: frozen as never });
+    expect(first).toMatchObject({ freshFrameAfterMs: null, frozen: { count: 2, totalMs: 5000 }, playerStalls: 1 });
+    expect(second).toMatchObject({ freshFrameAfterMs: 500, frozen: { count: 0, totalMs: 0 }, playerStalls: 0 });
   });
 });
 

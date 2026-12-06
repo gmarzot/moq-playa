@@ -11,8 +11,8 @@
  *                    restarts every cases.restartEveryS, others add the profile's broadcastQuery
  *   --player-query Q   appended to every player page URL (default $PLAYER_QUERY)
  *   --adverse-minutes M   keep a broadcaster up for the adverse players too
- *   --ladder RELAY:ID[,…]   moq-test-tracks ABR ladders (cases.ladders) under their profile, with ABR
- *                    switches in the summary (MTT_API_KEY)
+ *   --ladder RELAY:ID[,…]   moq-test-tracks ABR ladders (cases.ladders) under their profile (or
+ *                    unshaped, with their own events), with ABR switches in the summary (MTT_API_KEY)
  *
  * A broadcaster the relay pauses (video Forward State 0) gets one 30 s viewer, `rejoin-…`,
  * which has to resume it.
@@ -143,9 +143,14 @@ async function startDisruption(e, { impair, context, page }) {
   }
   if (e.hiddenS) {
     const state = {};
+    // Muted, the page counts as silent for pauseWhenHidden.
+    if (e.muted) await page.evaluate(() => window.playerAcceptance.setMuted(true));
     await setHidden(context, page, true, state);
     return { kind: 'hidden', method: state.method, plannedMs: e.hiddenS * 1000, startEpochMs: Date.now(),
-      stop: () => setHidden(context, page, false, state) };
+      stop: async () => {
+        await setHidden(context, page, false, state);
+        if (e.muted) await page.evaluate(() => window.playerAcceptance.setMuted(false));
+      } };
   }
   throw new Error(`unknown profile event ${JSON.stringify(e)}`);
 }
@@ -160,10 +165,12 @@ async function playCase(browser, webUrl, c, impair = null) {
   const consoleFile = join(dir, 'console.jsonl');
   // A ladder case keeps the player's ABR switch lines for its summary.
   const abrLog = c.abr ? [] : null;
+  const nudgeLog = c.pauseWhenHidden ? [] : null;
   page.on('console', (m) => {
     const line = { t: Date.now(), type: m.type(), text: m.text() };
     void appendFile(consoleFile, `${json(line)}\n`);
     if (abrLog && /downshift|upshift/.test(line.text)) abrLog.push(line);
+    if (nudgeLog && line.text.startsWith('[MSE] playhead nudge')) nudgeLog.push(line);
   });
   page.on('pageerror', (e) => void appendFile(consoleFile, `${json({ t: Date.now(), type: 'pageerror', text: e.message })}\n`));
   // The player logs at info level into console.jsonl.
@@ -248,7 +255,7 @@ async function playCase(browser, webUrl, c, impair = null) {
       ...(args['player-query'] ? { playerQuery: args['player-query'] } : {}),
       ...(publisherEnded ? { publisherEnded } : {}),
       ...assessSoak({ samples, ticks, expected: c.expected, startup, disruptions, adverse: Boolean(c.profile), abrLog,
-        capacity: capacity.length ? capacity : null }) };
+        hiddenPause: Boolean(c.pauseWhenHidden), nudgeLog, capacity: capacity.length ? capacity : null }) };
     await writeFile(join(dir, 'summary.json'), `${json(summary)}\n`);
     return summary;
   } catch (error) {
@@ -305,13 +312,14 @@ async function runMtt(browser, webUrl, cases) {
 
 /**
  * moq-test-tracks ABR ladders under their profile, `specs` being RELAY:ID keys of
- * cases.ladders: one service job per stream, its plays one after another.
+ * cases.ladders: one service job per stream, its plays one after another. A ladder
+ * without a profile plays unshaped, with its own `events`.
  */
 async function runLadders(browser, webUrl, cases, specs) {
   const ladders = specs.map((spec) => {
     const l = cases.ladders.find((x) => `${x.relay}:${x.id}` === spec);
     if (!l) throw new Error(`unknown ladder ${spec}`);
-    if (!cases.profiles[l.profile]) throw new Error(`unknown profile ${l.profile}`);
+    if (l.profile && !cases.profiles[l.profile]) throw new Error(`unknown profile ${l.profile}`);
     return { ...l, relayInfo: cases.relays[l.relay] };
   });
   const client = new MttClient({ key: process.env.MTT_API_KEY, base: process.env.MTT_API_BASE });
@@ -321,7 +329,7 @@ async function runLadders(browser, webUrl, cases, specs) {
   for (const plays of Map.groupBy(ladders, (l) => `${l.relay} ${l.namespace}`).values()) {
     const { relay, relayInfo, namespace } = plays[0];
     const draft = relayInfo.playDrafts[0];
-    const names = plays.map((l) => `${l.profile}-${l.id}-${relay}-d${draft}`);
+    const names = plays.map((l) => `${l.profile ? `${l.profile}-` : ''}${l.id}-${relay}-d${draft}`);
     let job;
     try {
       const ttl = Math.ceil(plays.reduce((s, l) => s + (l.minutes ?? minutes) + 2, 0) * 60) + 300;
@@ -330,12 +338,13 @@ async function runLadders(browser, webUrl, cases, specs) {
       log(relay, `job ${job.id} ${job.joined ? 'joined' : 'started'}: ${job.namespace ?? namespace}`);
       await client.waitRunning(job.id);
       for (const [i, l] of plays.entries()) {
-        const profile = cases.profiles[l.profile];
+        const profile = { ...(l.profile ? cases.profiles[l.profile] : {}), ...(l.events ? { events: l.events } : {}) };
         await impair.apply(profile);
-        log(`profile ${l.profile}: shaping ${impair.addresses.join(', ')} on ${impair.dev}`);
+        log(l.profile ? `profile ${l.profile}: shaping ${impair.addresses.join(', ')} on ${impair.dev}` : `${l.id}: unshaped`);
         results.push(await playCase(browser, webUrl, { name: names[i], url: relayInfo.url,
           namespace: job.namespace ?? namespace, draft, packaging: l.packaging, expected: l.expected, profile,
-          profileName: l.profile, auto: l.auto, level: l.level, minutes: l.minutes, abr: true }, impair));
+          profileName: l.profile, auto: l.auto, level: l.level, minutes: l.minutes, pauseWhenHidden: l.pauseWhenHidden,
+          abr: true }, impair));
         await impair.apply({});
       }
     } catch (error) {
@@ -534,6 +543,15 @@ async function report(results) {
     md.push('#### ABR score', '', '| case | played / capacity Mbps | utilisation | over capacity s '
       + '| switches / Mbps switched | rebuffer s | QoE per min |', '|---|---|---|---|---|---|---|',
       ...ladders.map(abrScoreRow), '');
+  }
+  const paused = results.filter((r) => r.hiddenPause);
+  if (paused.length) {
+    md.push('#### Hidden-tab pause', '', '| case | hide | hidden s | paused | first fresh frame ms '
+      + '| after return: stalls n / ms | frozen n / ms | MSE playhead nudges | player stalls |',
+      '|---|---|---|---|---|---|---|---|---|',
+      ...paused.flatMap((r) => r.hiddenPause.map((h, i) => `| ${r.name} | ${i + 1} | ${Math.round(h.hiddenMs / 1000)} `
+      + `| ${h.paused ?? 'no'} | ${h.freshFrameAfterMs ?? '—'} | ${h.stalls.count} / ${h.stalls.totalMs} `
+      + `| ${h.frozen.count} / ${h.frozen.totalMs} | ${h.playheadNudges ?? '—'} | ${h.playerStalls} |`)), '');
   }
   const text = md.join('\n');
   await writeFile(join(out, 'summary.md'), text);

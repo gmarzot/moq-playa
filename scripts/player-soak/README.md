@@ -70,17 +70,20 @@ adds the profile's `broadcastQuery` to the g5-broadcast page URL.
 `--ladder RELAY:ID[,…]` plays a moq-test-tracks ABR ladder from `cases.ladders`
 (MTT_API_KEY) under its profile, first play draft only: `ladder-cmaf` and
 `ladder-loc` in Auto from the top rung, `ladder-loc-top` held on the top rung (LOC,
-where the playback pipeline's late-audio handling runs), and
+where the playback pipeline's late-audio handling runs),
 `ladder-trace-{step,cell}-{loc,cmaf}` in Auto under the rate traces for 5 min
-each. A profile's `trace` lists `{ atS, down }` steps, applied that many seconds
-after playback starts. Ladders on one stream share its job and play one after
-another. Their summary adds the time at each rendition, down- and upshifts, the
-first downshift and the reasons the player logged, and an ABR score: mean video
-bitrate played, switches and the Mbps they moved, rebuffer seconds and QoE per
-minute played (Σ bitrate·s − Σ|Δbitrate| − 4.3 × rebuffer s, in Mbps, as in
-MPC, Yin et al. 2015). With a rate in the profile it adds the mean capacity,
-utilisation (bitrate played over capacity) and the seconds on a rung above
-capacity. Report-only.
+each, and `ladder-cmaf-hidden-pause` unshaped in Auto with `pauseWhenHidden`, muted
+and hidden 90 s at 30 s and 150 s at 180 s (6.75 min). A profile's `trace` lists
+`{ atS, down }` steps, applied that many seconds after playback starts. Ladders on
+one stream share its job and play one after another. Their summary adds the time at
+each rendition, down- and upshifts, the first downshift and the reasons the player
+logged, and an ABR score: mean video bitrate played, switches and the Mbps they
+moved, rebuffer seconds and QoE per minute played (Σ bitrate·s − Σ|Δbitrate| − 4.3 ×
+rebuffer s, in Mbps, as in MPC, Yin et al. 2015). With a rate in the profile it adds
+the mean capacity, utilisation (bitrate played over capacity) and the seconds on a
+rung above capacity. The hidden-pause case adds `hiddenPause`: per return, whether
+delivery paused, the first fresh frame, and the stalls, frozen pictures, MSE playhead
+nudges and player stall events that followed. Report-only.
 
 ```bash
 MTT_API_KEY=… pnpm test:player:soak --ladder aiomoqt-relay:ladder-loc,aiomoqt-relay:ladder-loc-top --minutes 3
