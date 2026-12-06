@@ -7,7 +7,7 @@
  * canonical LOCMAF Objects. Pure TypeScript, no runtime dependencies, no
  * browser APIs.
  *
- * @see draft-einarsson-moq-locmaf-01
+ * @see draft-einarsson-moq-locmaf-02 (version 0.4) and draft-einarsson-moq-locmaf-01 (version 0.3)
  * @module
  */
 
@@ -21,8 +21,11 @@ export { MAX_VI64, encodeVi64, readVi64, vi64Length, vi64ToNumber, zigzagDecode,
 
 // ─── Element types, field IDs and the Object model ──────────────────
 
-export { LOCMAF_VERSION, LocmafElementType, LocmafFieldId, fieldKind, isCencField, isKnownField } from './fields.js';
-export type { LocmafFieldIdValue, LocmafFieldKind } from './fields.js';
+export {
+    LOCMAF_VERSION, SUPPORTED_LOCMAF_VERSIONS, LocmafElementType, LocmafFieldId, fieldKind, isCencField, isKnownField,
+    isSupportedLocmafVersion,
+} from './fields.js';
+export type { LocmafFieldIdValue, LocmafFieldKind, LocmafVersion } from './fields.js';
 export { LocmafHeader } from './model.js';
 export type { GenBox, LocmafObject, LocmafValue } from './model.js';
 
@@ -41,7 +44,7 @@ export type { LocmafTrackContext } from './track-context.js';
 export { LocmafGroupState } from './group-state.js';
 export { LocmafReconstructor, MAX_SAMPLE_COUNT, buildCanonicalChunk } from './reconstruct.js';
 export type { LocmafReconstruction } from './reconstruct.js';
-export { SAMPLE_IS_NON_SYNC, isSyncSampleFlags, totalDuration } from './effective.js';
+export { SAMPLE_IS_NON_SYNC, canonicalTrunVersion, isSyncSampleFlags, totalDuration } from './effective.js';
 export type { LocmafCencSamples, LocmafEffectiveSamples } from './effective.js';
 
 // ─── Encoding ───────────────────────────────────────────────────────
