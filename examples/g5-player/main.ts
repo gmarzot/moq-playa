@@ -11,6 +11,7 @@ import { Player, pickCaptureTime } from '@openmoq/playa';
 import { findAnalyticsRequest } from '@openmoq/player';
 import type { CaptureTimeSource } from '@openmoq/playa';
 import { initBuildInfo } from '../shared/build-info.js';
+import { analyticsReporterFromQuery } from '../shared/analytics-reporter.js';
 import { namespace, certHash, draftVersion, catalogBootstrap } from '../shared/cert.js';
 import { parseCompat } from '../shared/compat.js';
 import { orderCatalogForDisplay } from '../shared/msf-order.js';
@@ -45,6 +46,8 @@ const compatParam = parseCompat(new URLSearchParams(location.search).get('compat
 const locmafFrame = new URLSearchParams(location.search).get('locmaf') === 'frame';
 /** `?analytics=0`: never publish the Metric Reports a catalog asks for (draft-marzot-moq-analytics). */
 const analyticsOff = new URLSearchParams(location.search).get('analytics') === '0';
+/** `?analyticsUserId=`, `?analyticsCountry=`, `?analyticsRegion=`: reporter fields for Metric Reports. */
+const pageReporter = analyticsReporterFromQuery(new URLSearchParams(location.search), 'G5 Player');
 /** G5 starts from the current group unless `?warmStart=0`. */
 const warmStart = new URLSearchParams(location.search).get('warmStart') !== '0';
 /** Media recovers in a background tab unless `?autoResume=0`. */
@@ -482,10 +485,12 @@ async function main(): Promise<void> {
     ...(compatParam.compat.length ? { compat: compatParam.compat } : {}),
     ...(locmafFrame ? { locmafDecoding: 'frame' as const } : {}),
     ...(analyticsOff ? { analytics: false } : {}),
+    analyticsReporter: pageReporter.reporter,
     // SUB_NS: report the namespace and re-establish when it is published again.
     followNamespace: true,
   };
   if (compatParam.unknown.length) log(`Ignoring unknown compat: ${compatParam.unknown.join(', ')}`);
+  for (const problem of pageReporter.problems) log(`Analytics: ${problem}`);
   /** Compat activity, logged when it changes (the engine's own warnings go to the console). */
   let compatReported = '';
   const reportCompat = (): void => {

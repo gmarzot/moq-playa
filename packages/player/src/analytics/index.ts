@@ -5,9 +5,13 @@
  */
 export {
   ANALYTICS_PACKAGING, ANALYTICS_ROLE, ANALYTICS_JSON_MIME_TYPE, ANALYTICS_REPORT_VERSION,
-  metricSet, encodeReportJson, newReporterId,
+  metricSet, encodeReportJson, newReporterId, reporterInfo, reporterLocationProblem, DEVICE_TYPES,
 } from './report.js';
-export type { MetricSet, MetricReport, ReporterRole, ReportedLocation } from './report.js';
+export type {
+  MetricSet, MetricReport, ReporterRole, ReportedLocation, ReporterInfo, ReporterClient, ReporterLocation, DeviceType,
+} from './report.js';
+export { detectClient } from './client-info.js';
+export type { NavigatorLike } from './client-info.js';
 export {
   findAnalyticsRequest, analyticsNamespace, REPORTER_ID_PLACEHOLDER,
   DEFAULT_REPORT_INTERVAL_MS, MIN_REPORT_INTERVAL_MS,
@@ -17,7 +21,9 @@ export { AnalyticsTrackPublisher, ANALYTICS_PUBLISHER_PRIORITY } from './track-p
 export type { AnalyticsPublishConnection, AnalyticsLog, AnalyticsTrackState } from './track-publisher.js';
 export { AnalyticsSession } from './reporter.js';
 export type { AnalyticsSessionOptions } from './reporter.js';
-export { InboundTrackCounters, bitrateSince } from './inbound-counters.js';
+export { InboundTrackCounters, bitrateSince, framesPerSecondSince } from './inbound-counters.js';
+export { inboundMediaSet } from './media-sets.js';
+export type { InboundMediaInput } from './media-sets.js';
 export type { InboundTrackSnapshot } from './inbound-counters.js';
 export { transportSet, sessionSet } from './transport-sets.js';
 export { sameHostCollector, tokenBytes, collectorTokens } from './collector.js';

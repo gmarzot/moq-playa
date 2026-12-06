@@ -15,13 +15,14 @@
 
 import { MoqtConnection } from '@openmoq/webtransport';
 import { initBuildInfo } from '../shared/build-info.js';
+import { analyticsReporterFromQuery } from '../shared/analytics-reporter.js';
 import { varint } from '@openmoq/transport';
 import { BroadcastSession, refusalRetryDelayMs } from './broadcast-session.js';
 import type { BroadcastSessionConnection, CarriedCatalog, TrackStatus } from './broadcast-session.js';
 import { BroadcastAttempt } from './broadcast-attempt.js';
 import type { AttemptResources } from './broadcast-attempt.js';
 import { buildCatalogPayload } from './catalog-publisher.js';
-import { AnalyticsSession } from '@openmoq/player';
+import { AnalyticsSession, detectClient } from '@openmoq/player';
 import {
   ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
   broadcasterRequest,
@@ -187,6 +188,8 @@ const msfVersion: 'draft-01' | 'draft-02' = params.get('msf') === 'draft-01' ? '
 /** `?analytics=1`: the catalog asks viewers for Metric Reports and the broadcaster reports its
  *  own (draft-marzot-moq-analytics). URL only. */
 const analyticsOn = params.get('analytics') === '1';
+/** With `analytics=1`: `analyticsUserId`, `analyticsCountry` and `analyticsRegion` for the broadcaster's reports. */
+const pageReporter = analyticsReporterFromQuery(params, 'G5 Broadcast');
 /** With `analytics=1`: `analyticsNs` (namespace template, `{ns}` = this namespace, must hold
  *  `%reporterId%`), `analyticsTrack`, `analyticsInterval` (ms), `analyticsSets` (sets viewers are
  *  asked for) and `analyticsCollector` (reports go there on their own session, the broadcaster's
@@ -496,7 +499,8 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     const next = new URLSearchParams(saved ? '' : qs);
     const current = new URLSearchParams(window.location.search);
     for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'locmafVersion', 'analytics', 'analyticsCollector',
-      'analyticsNs', 'analyticsTrack', 'analyticsInterval', 'analyticsSets', 'audioFramesPerGroup']) {
+      'analyticsNs', 'analyticsTrack', 'analyticsInterval', 'analyticsSets', 'analyticsUserId', 'analyticsCountry',
+      'analyticsRegion', 'audioFramesPerGroup']) {
       const value = current.get(key);
       if (value) next.set(key, value);
     }
@@ -1555,12 +1559,16 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           .catch((err: unknown) => log(`SUBSCRIBE_NAMESPACE reqId=${requestId}: ${(err as Error)?.message ?? err}`));
       };
       if (analyticsOn) {
-        for (const problem of analyticsProblems) log(`Analytics: ${problem}`);
+        for (const problem of [...analyticsProblems, ...pageReporter.problems]) log(`Analytics: ${problem}`);
         const metrics = new BroadcastMetrics();
+        const reporterInfo = detectClient().catch(() => ({})).then((client) => ({
+          ...pageReporter.reporter, client: { ...client, ...pageReporter.reporter.client },
+        }));
         const report = (publishConn: MoqtConnection): AnalyticsSession => {
           const reporter = ctx.adopt(new AnalyticsSession(publishConn, broadcasterRequest(namespace, analyticsOptions), {
             role: 'publisher',
             trackAlias: ANALYTICS_TRACK_ALIAS,
+            reporter: reporterInfo,
             log: analyticsLog(log),
             collect: async (now) => {
               const p = session.publisher;

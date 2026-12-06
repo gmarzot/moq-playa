@@ -8,8 +8,8 @@
 
 import { analyticsNamespace } from './catalog.js';
 import type { AnalyticsRequest } from './catalog.js';
-import { ANALYTICS_REPORT_VERSION, newReporterId } from './report.js';
-import type { MetricReport, MetricSet, ReporterRole } from './report.js';
+import { ANALYTICS_REPORT_VERSION, newReporterId, reporterInfo } from './report.js';
+import type { MetricReport, MetricSet, ReporterInfo, ReporterRole } from './report.js';
 import { AnalyticsTrackPublisher } from './track-publisher.js';
 import type { AnalyticsLog, AnalyticsPublishConnection } from './track-publisher.js';
 import type { ControlMessage } from '@openmoq/transport';
@@ -21,6 +21,8 @@ export interface AnalyticsSessionOptions {
   /** Track alias for the PUBLISH; must not collide with the host's other published tracks. */
   readonly trackAlias: bigint;
   readonly reporterId?: string;
+  /** userId, client and location for every report; a promise is awaited before the first. */
+  readonly reporter?: ReporterInfo | Promise<ReporterInfo>;
   readonly log?: AnalyticsLog;
   /** Wall clock, ms since the epoch. */
   readonly now?: () => number;
@@ -32,6 +34,7 @@ export class AnalyticsSession {
   readonly namespace: readonly string[];
   private readonly publisher: AnalyticsTrackPublisher;
   private readonly now: () => number;
+  private readonly info: Promise<ReporterInfo>;
   private timer: ReturnType<typeof setInterval> | null = null;
   private sequence = 0;
   private stopped = false;
@@ -44,6 +47,10 @@ export class AnalyticsSession {
     this.reporterId = opts.reporterId ?? newReporterId();
     this.namespace = analyticsNamespace(request.namespace, this.reporterId);
     this.now = opts.now ?? Date.now;
+    this.info = Promise.resolve(opts.reporter).then(reporterInfo, (err: unknown) => {
+      opts.log?.warn('Analytics: reporter info unavailable: %s', (err as Error)?.message ?? String(err));
+      return {};
+    });
     this.publisher = new AnalyticsTrackPublisher(conn, this.namespace, request.trackName, opts.trackAlias, opts.log);
   }
 
@@ -81,9 +88,10 @@ export class AnalyticsSession {
       return false;
     }
     const wanted = this.request.metricSets;
+    const info = await this.info;
     const report: MetricReport = {
       version: ANALYTICS_REPORT_VERSION,
-      reporter: { id: this.reporterId, role: this.opts.role },
+      reporter: { id: this.reporterId, role: this.opts.role, ...info },
       generatedAt: now,
       sequence: this.sequence,
       sets: wanted ? sets.filter((s) => wanted.includes(s.type)) : sets,

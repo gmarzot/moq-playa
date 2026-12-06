@@ -4,7 +4,7 @@ import type { ControlMessage, DraftVersion } from '@openmoq/transport';
 import {
   AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, analyticsNamespace, findAnalyticsRequest,
   metricSet, bitrateSince, sessionSet, transportSet, ANALYTICS_PUBLISHER_PRIORITY,
-  collectorTokens, sameHostCollector, tokenBytes,
+  collectorTokens, sameHostCollector, tokenBytes, reporterInfo, framesPerSecondSince, inboundMediaSet,
 } from './index.js';
 import type { AnalyticsPublishConnection, MetricReport } from './index.js';
 
@@ -196,6 +196,98 @@ describe('AnalyticsSession', () => {
     await session.stop();
     await vi.advanceTimersByTimeAsync(5000);
     expect(conn.calls.filter((c) => c.op === 'sendObject')).toHaveLength(2);
+  });
+});
+
+describe('AnalyticsSession reporter info', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  async function firstReport(reporter?: Parameters<typeof reporterInfo>[0] | Promise<Parameters<typeof reporterInfo>[0]>) {
+    vi.useFakeTimers();
+    const conn = fakeConnection();
+    const session = new AnalyticsSession(conn, findAnalyticsRequest([entry])!, {
+      role: 'subscriber', trackAlias: 3n, reporterId: 'abc', collect: () => [],
+      ...(reporter !== undefined ? { reporter: reporter as never } : {}),
+    });
+    await session.start();
+    session.onControlMessage(ok(7n));
+    await vi.advanceTimersByTimeAsync(1000);
+    await session.stop();
+    return decode(conn.calls.find((c) => c.op === 'sendObject')!.args[2]);
+  }
+
+  it('carries userId, client and location when supplied, awaiting a promise', async () => {
+    const r = await firstReport(Promise.resolve({
+      userId: 'u-1', client: { appName: 'G5 Player', browserName: 'Google Chrome', deviceType: 'desktop' },
+      location: { country: 'US', region: 'US-AZ' },
+    }));
+    expect(r.reporter).toEqual({
+      id: 'abc', role: 'subscriber', userId: 'u-1',
+      client: { appName: 'G5 Player', browserName: 'Google Chrome', deviceType: 'desktop' },
+      location: { country: 'US', region: 'US-AZ' },
+    });
+  });
+
+  it('carries only id and role without them, or when the promise fails', async () => {
+    expect((await firstReport()).reporter).toEqual({ id: 'abc', role: 'subscriber' });
+    expect((await firstReport(Promise.reject(new Error('no hints')))).reporter).toEqual({ id: 'abc', role: 'subscriber' });
+  });
+});
+
+describe('reporterInfo', () => {
+  it('leaves out blank and placeholder strings, unknown device types and empty maps', () => {
+    expect(reporterInfo({
+      userId: ' ', client: { appName: 'unknown', browserName: 'Firefox', osName: '', deviceType: 'laptop' as never },
+    })).toEqual({ client: { browserName: 'Firefox' } });
+    expect(reporterInfo({ client: { osVersion: 'Unknown' } })).toEqual({});
+    expect(reporterInfo(undefined)).toEqual({});
+  });
+
+  it('keeps a valid country, upper-cases it, and drops a region that is malformed or foreign', () => {
+    expect(reporterInfo({ location: { country: 'us', region: 'us-az' } })).toEqual({ location: { country: 'US', region: 'US-AZ' } });
+    expect(reporterInfo({ location: { country: 'US', region: 'CA-ON' } })).toEqual({ location: { country: 'US' } });
+    expect(reporterInfo({ location: { country: 'US', region: 'Arizona' } })).toEqual({ location: { country: 'US' } });
+    expect(reporterInfo({ location: { country: 'USA', region: 'US-AZ' } })).toEqual({});
+  });
+});
+
+describe('inbound-media members', () => {
+  const base = { name: 'video', kind: 'video' as const, objectsReceived: 120, framesDecoded: 118, framesDropped: 2,
+    keyFramesDecoded: 2, framesPerSecond: 29.5, jitterMs: 4, width: 1280, height: 720, codec: 'avc1.42001f', bitrate: 900_000 };
+
+  it('LOC video reports every frame member', () => {
+    expect(inboundMediaSet({ ...base, mse: false }, 1)).toEqual({
+      type: 'inbound-media', id: 'IM:video', timestamp: 1, trackId: 'IT:video', kind: 'video', codec: 'avc1.42001f',
+      bitrate: 900_000, framesReceived: 120, framesDecoded: 118, keyFramesDecoded: 2, framesDropped: 2,
+      framesPerSecond: 29.5, jitter: 0.004, width: 1280, height: 720,
+    });
+  });
+
+  it('MSE video leaves out framesReceived, keyFramesDecoded and jitter', () => {
+    const set = inboundMediaSet({ ...base, mse: true }, 1);
+    for (const key of ['framesReceived', 'keyFramesDecoded', 'jitter']) expect(set).not.toHaveProperty(key);
+    expect(set).toMatchObject({ framesDecoded: 118, framesPerSecond: 29.5 });
+  });
+
+  it('audio reports frames received and jitter on LOC, and no video counters', () => {
+    const loc = inboundMediaSet({ ...base, name: 'audio', kind: 'audio', mse: false }, 1);
+    expect(loc).toMatchObject({ framesReceived: 120, jitter: 0.004 });
+    for (const key of ['framesDecoded', 'keyFramesDecoded', 'framesDropped', 'framesPerSecond', 'width', 'height']) {
+      expect(loc).not.toHaveProperty(key);
+    }
+  });
+
+  it('leaves out jitter and frames per second until measured', () => {
+    const set = inboundMediaSet({ ...base, mse: false, jitterMs: null, framesPerSecond: undefined }, 1);
+    expect(set).not.toHaveProperty('jitter');
+    expect(set).not.toHaveProperty('framesPerSecond');
+  });
+
+  it('derives frames per second between reports', () => {
+    expect(framesPerSecondSince(undefined, 30, 1000)).toBeUndefined();
+    expect(framesPerSecondSince({ frames: 30, atMs: 1000 }, 90, 3000)).toBe(30);
+    expect(framesPerSecondSince({ frames: 30, atMs: 1000 }, null, 3000)).toBeUndefined();
+    expect(framesPerSecondSince({ frames: 90, atMs: 1000 }, 30, 3000)).toBeUndefined();
   });
 });
 
