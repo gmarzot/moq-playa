@@ -3,7 +3,7 @@ import { parseCatalog } from '@openmoq/msf';
 import { findAnalyticsRequest } from '@openmoq/player';
 import { buildCatalogPayload } from './catalog-publisher.js';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
-import { BroadcastMetrics, VIEWER_METRIC_SETS, analyticsLog, broadcasterRequest } from './analytics.js';
+import { BroadcastMetrics, VIEWER_METRIC_SETS, analyticsLog, analyticsOptionsFromParams, broadcasterRequest } from './analytics.js';
 import type { BroadcastSample } from './analytics.js';
 
 const PARAMS: BroadcastCatalogParams = {
@@ -31,6 +31,47 @@ describe('broadcaster analytics catalog entry', () => {
 
   it('reports its own sets on the same track layout', () => {
     expect(broadcasterRequest('g5/abc')).toEqual({ namespace: 'g5/abc/analytics/%reporterId%', trackName: 'qoe', intervalMs: 2000 });
+  });
+});
+
+describe('broadcaster analytics options', () => {
+  const parse = (query: string) => {
+    const problems: string[] = [];
+    return { options: analyticsOptionsFromParams(new URLSearchParams(query), (p) => problems.push(p)), problems };
+  };
+
+  it('reads the namespace template, track, interval, sets and collector', () => {
+    expect(parse('analyticsNs=analytics/{ns}/%reporterId%&analyticsTrack=stats&analyticsInterval=1000'
+      + '&analyticsSets=session,playback&analyticsCollector=https://c.example/moq')).toEqual({
+      options: {
+        namespaceTemplate: 'analytics/{ns}/%reporterId%', trackName: 'stats', intervalMs: 1000,
+        metricSets: ['session', 'playback'], collector: 'https://c.example/moq',
+      },
+      problems: [],
+    });
+  });
+
+  it('keeps the default and reports why for each invalid value', () => {
+    const { options, problems } = parse('analyticsNs=analytics/{ns}&analyticsInterval=200&analyticsSets=playback,bogus');
+    expect(options).toEqual({});
+    expect(problems).toHaveLength(3);
+    expect(problems[0]).toMatch(/%reporterId%/);
+    expect(problems[1]).toMatch(/from 500/);
+    expect(problems[2]).toMatch(/bogus/);
+    expect(parse('analyticsNs=analytics//%reporterId%').problems[0]).toMatch(/empty namespace field/);
+    expect(parse('analyticsInterval=1500.5').problems[0]).toMatch(/whole number/);
+    expect(parse('analyticsInterval=2147483648').problems[0]).toMatch(/to 2147483647/);
+  });
+
+  it('lays out the catalog entry and the broadcaster\'s own reports', () => {
+    const options = { namespaceTemplate: 'analytics/{ns}/%reporterId%', trackName: 'stats', intervalMs: 1000, metricSets: ['playback'] };
+    const catalog = parseCatalog(buildCatalogPayload({ ...PARAMS, analytics: { namespace: 'g5/abc', ...options } }));
+    expect(findAnalyticsRequest(catalog.publishTracks)).toEqual({
+      namespace: 'analytics/g5/abc/%reporterId%', trackName: 'stats', metricSets: ['playback'], intervalMs: 1000,
+    });
+    expect(broadcasterRequest('g5/abc', options)).toEqual({
+      namespace: 'analytics/g5/abc/%reporterId%', trackName: 'stats', intervalMs: 1000,
+    });
   });
 });
 

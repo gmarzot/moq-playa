@@ -23,6 +23,7 @@ import { isRequestStreamDraft } from '@openmoq/transport';
 import { buildCatalog, locmafVersionFields } from '@openmoq/msf';
 import { LOCMAF_VERSION, type LocmafVersion } from '@openmoq/locmaf';
 import { analyticsPublishTrack } from './analytics.js';
+import type { AnalyticsOptions } from './analytics.js';
 
 /** Bound on EACH step of an error-response transaction (the best-effort stream
  *  close and the terminal/rejection write). A write that never settles must not
@@ -129,9 +130,9 @@ export interface BroadcastCatalogParams {
   clock?: CatalogClock;
   /** MSF draft release the catalog follows. Default `draft-02`. */
   msfVersion?: 'draft-01' | 'draft-02';
-  /** Ask viewers to publish Metric Reports under this broadcast namespace (draft-marzot-moq-analytics),
-   *  to `collector` when given (MSF-02 connectionURI). */
-  analytics?: { namespace: string; collector?: string };
+  /** Ask viewers to publish Metric Reports for this broadcast namespace (draft-marzot-moq-analytics),
+   *  laid out and timed by the options. */
+  analytics?: { namespace: string } & AnalyticsOptions;
   /** LOCMAF version of locmaf tracks: 0.4 (default) in packagingMetadata,
    *  0.3 as locmafVersion. */
   locmafVersion?: LocmafVersion;
@@ -324,7 +325,7 @@ export function buildCatalogPayload(params: BroadcastCatalogParams): Uint8Array 
         renderGroup: 1,
       }] : []),
     ],
-    ...(params.analytics ? { publishTracks: [analyticsPublishTrack(params.analytics.namespace, params.analytics.collector)] } : {}),
+    ...(params.analytics ? { publishTracks: [analyticsPublishTrack(params.analytics.namespace, params.analytics)] } : {}),
   });
   if (!params.clock) return bytes;
   const doc = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;

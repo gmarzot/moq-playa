@@ -15,29 +15,97 @@ export const VIEWER_METRIC_SETS: readonly string[] = ['session', 'transport', 'i
 /** Alias of the broadcaster's own analytics PUBLISH: above the subscription alias allocator's range. */
 export const ANALYTICS_TRACK_ALIAS = 1n << 32n;
 
-/** `<broadcast namespace>/analytics/%reporterId%`. */
-export function analyticsNamespaceFor(broadcastNamespace: string): string {
-  return `${broadcastNamespace}/analytics/${REPORTER_ID_PLACEHOLDER}`;
+/** The metric set types draft-marzot-moq-analytics defines. */
+export const KNOWN_METRIC_SETS: readonly string[] = [
+  'session', 'transport', 'inbound-track', 'inbound-media', 'playback', 'outbound-track', 'media-source',
+];
+/** `{ns}` stands for the broadcast namespace. */
+export const DEFAULT_ANALYTICS_NAMESPACE = `{ns}/analytics/${REPORTER_ID_PLACEHOLDER}`;
+export const MIN_ANALYTICS_INTERVAL_MS = 500;
+/** The longest delay a timer honours. */
+const MAX_ANALYTICS_INTERVAL_MS = 2_147_483_647;
+
+/** Where and how reports are asked for; each field falls back to its default. */
+export interface AnalyticsOptions {
+  /** Namespace template; must contain `%reporterId%`. */
+  readonly namespaceTemplate?: string;
+  readonly trackName?: string;
+  readonly intervalMs?: number;
+  /** The sets viewers are asked for. */
+  readonly metricSets?: readonly string[];
+  /** Reports go to this collector on their own session (MSF-02 connectionURI). */
+  readonly collector?: string;
 }
 
-/** The catalog publishTracks entry asking each viewer to report, on its own session or to `collector`. */
-export function analyticsPublishTrack(broadcastNamespace: string, collector?: string) {
+/**
+ * The broadcaster's analytics URL parameters: analyticsNs, analyticsTrack, analyticsInterval,
+ * analyticsSets and analyticsCollector. An invalid value is reported and its default kept.
+ */
+export function analyticsOptionsFromParams(params: URLSearchParams, report: (problem: string) => void): AnalyticsOptions {
+  const options: { -readonly [K in keyof AnalyticsOptions]: AnalyticsOptions[K] } = {};
+  const ns = params.get('analyticsNs');
+  if (ns) {
+    const problem = namespaceTemplateProblem(ns);
+    if (problem) report(`analyticsNs=${ns} ignored: ${problem}`);
+    else options.namespaceTemplate = ns;
+  }
+  const track = params.get('analyticsTrack');
+  if (track) options.trackName = track;
+  const interval = params.get('analyticsInterval');
+  if (interval) {
+    const ms = Number(interval);
+    if (!Number.isInteger(ms) || ms < MIN_ANALYTICS_INTERVAL_MS || ms > MAX_ANALYTICS_INTERVAL_MS) {
+      report(`analyticsInterval=${interval} ignored: a whole number of ms from ${MIN_ANALYTICS_INTERVAL_MS} to ${MAX_ANALYTICS_INTERVAL_MS}`);
+    } else {
+      options.intervalMs = ms;
+    }
+  }
+  const sets = params.get('analyticsSets');
+  if (sets) {
+    const list = sets.split(',').map((x) => x.trim()).filter(Boolean);
+    const unknown = list.filter((x) => !KNOWN_METRIC_SETS.includes(x));
+    if (list.length === 0 || unknown.length) report(`analyticsSets=${sets} ignored: unknown ${unknown.join(', ') || 'list'}; known: ${KNOWN_METRIC_SETS.join(', ')}`);
+    else options.metricSets = list;
+  }
+  const collector = params.get('analyticsCollector');
+  if (collector) options.collector = collector;
+  return options;
+}
+
+/** Why a namespace template is unusable, or null. Without `%reporterId%` every reporter would publish the same track. */
+export function namespaceTemplateProblem(template: string): string | null {
+  if (!template.includes(REPORTER_ID_PLACEHOLDER)) return `must contain ${REPORTER_ID_PLACEHOLDER}`;
+  if (template.split('/').some((field) => field === '')) return 'empty namespace field';
+  return null;
+}
+
+/** The analytics namespace for a broadcast, `%reporterId%` still in place. */
+export function analyticsNamespaceFor(broadcastNamespace: string, template: string = DEFAULT_ANALYTICS_NAMESPACE): string {
+  return template.split('{ns}').join(broadcastNamespace);
+}
+
+/** The catalog publishTracks entry asking each viewer to report, on its own session or to the collector. */
+export function analyticsPublishTrack(broadcastNamespace: string, options: AnalyticsOptions = {}) {
   return {
-    namespace: analyticsNamespaceFor(broadcastNamespace),
-    name: ANALYTICS_TRACK_NAME,
+    namespace: analyticsNamespaceFor(broadcastNamespace, options.namespaceTemplate),
+    name: options.trackName ?? ANALYTICS_TRACK_NAME,
     packaging: ANALYTICS_PACKAGING,
     isLive: true,
     role: ANALYTICS_ROLE,
     mimeType: ANALYTICS_JSON_MIME_TYPE,
-    metricSets: VIEWER_METRIC_SETS,
-    reportInterval: ANALYTICS_INTERVAL_MS,
-    ...(collector !== undefined ? { connectionURI: collector } : {}),
+    metricSets: options.metricSets ?? VIEWER_METRIC_SETS,
+    reportInterval: options.intervalMs ?? ANALYTICS_INTERVAL_MS,
+    ...(options.collector !== undefined ? { connectionURI: options.collector } : {}),
   };
 }
 
-/** The broadcaster reports every set it has on the same track layout. */
-export function broadcasterRequest(broadcastNamespace: string): AnalyticsRequest {
-  return { namespace: analyticsNamespaceFor(broadcastNamespace), trackName: ANALYTICS_TRACK_NAME, intervalMs: ANALYTICS_INTERVAL_MS };
+/** The broadcaster reports every set it has, on the layout and interval viewers are asked for. */
+export function broadcasterRequest(broadcastNamespace: string, options: AnalyticsOptions = {}): AnalyticsRequest {
+  return {
+    namespace: analyticsNamespaceFor(broadcastNamespace, options.namespaceTemplate),
+    trackName: options.trackName ?? ANALYTICS_TRACK_NAME,
+    intervalMs: options.intervalMs ?? ANALYTICS_INTERVAL_MS,
+  };
 }
 
 export interface BroadcastCounters {

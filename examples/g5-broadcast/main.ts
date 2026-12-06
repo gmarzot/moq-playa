@@ -23,8 +23,10 @@ import type { AttemptResources } from './broadcast-attempt.js';
 import { buildCatalogPayload } from './catalog-publisher.js';
 import { AnalyticsSession } from '@openmoq/player';
 import {
-  ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, analyticsLog, analyticsNamespaceFor, broadcasterRequest,
+  ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
+  broadcasterRequest,
 } from './analytics.js';
+import type { AnalyticsOptions } from './analytics.js';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
 import type { MediaPublisher, MediaPublisherOptions } from './media-publisher.js';
 import { CMAF_AUDIO_TRACK_ID, CMAF_VIDEO_TRACK_ID } from './media-publisher.js';
@@ -178,9 +180,14 @@ const msfVersion: 'draft-01' | 'draft-02' = params.get('msf') === 'draft-01' ? '
 /** `?analytics=1`: the catalog asks viewers for Metric Reports and the broadcaster reports its
  *  own (draft-marzot-moq-analytics). URL only. */
 const analyticsOn = params.get('analytics') === '1';
-/** `?analyticsCollector=URI` (with `analytics=1`): reports go to this collector on their own session,
- *  the broadcaster's included. URL only. */
-const analyticsCollector = analyticsOn ? params.get('analyticsCollector') || undefined : undefined;
+/** With `analytics=1`: `analyticsNs` (namespace template, `{ns}` = this namespace, must hold
+ *  `%reporterId%`), `analyticsTrack`, `analyticsInterval` (ms), `analyticsSets` (sets viewers are
+ *  asked for) and `analyticsCollector` (reports go there on their own session, the broadcaster's
+ *  included). They also lay out the broadcaster's own reports. URL only. */
+const analyticsProblems: string[] = [];
+const analyticsOptions: AnalyticsOptions = analyticsOn
+  ? analyticsOptionsFromParams(params, (problem) => analyticsProblems.push(problem)) : {};
+const analyticsCollector = analyticsOptions.collector;
 /** `?locmafVersion=0.3`: LOCMAF 0.3 (draft-einarsson-moq-locmaf-01) instead of 0.4. URL only. */
 const locmafVersion: '0.3' | '0.4' = params.get('locmafVersion') === '0.3' ? '0.3' : '0.4';
 /** `?packaging=cmaf|locmaf`: objects as CMAF chunks (CMSF-01) or LOCMAF Objects instead of LOC. */
@@ -481,7 +488,8 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     const saved = storageSet(() => sessionStorage, SETTINGS_KEY, qs);
     const next = new URLSearchParams(saved ? '' : qs);
     const current = new URLSearchParams(window.location.search);
-    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'locmafVersion', 'analytics', 'analyticsCollector']) {
+    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'locmafVersion', 'analytics', 'analyticsCollector',
+      'analyticsNs', 'analyticsTrack', 'analyticsInterval', 'analyticsSets']) {
       const value = current.get(key);
       if (value) next.set(key, value);
     }
@@ -1422,7 +1430,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         targetLatencyMs,
         packaging,
         msfVersion,
-        ...(analyticsOn ? { analytics: { namespace, ...(analyticsCollector ? { collector: analyticsCollector } : {}) } } : {}),
+        ...(analyticsOn ? { analytics: { namespace, ...analyticsOptions } } : {}),
         ...(packaging === 'locmaf' ? { locmafVersion } : {}),
         // Opus is decoded at 48 kHz whatever the capture rate (RFC 7845 §5.1); the encoder resamples.
         ...(audio ? { audio: { ...audio, ...(activeAudioCodec === 'opus' ? { sampleRate: 48_000 } : {}),
@@ -1534,9 +1542,10 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           .catch((err: unknown) => log(`SUBSCRIBE_NAMESPACE reqId=${requestId}: ${(err as Error)?.message ?? err}`));
       };
       if (analyticsOn) {
+        for (const problem of analyticsProblems) log(`Analytics: ${problem}`);
         const metrics = new BroadcastMetrics();
         const report = (publishConn: MoqtConnection): AnalyticsSession => {
-          const reporter = ctx.adopt(new AnalyticsSession(publishConn, broadcasterRequest(namespace), {
+          const reporter = ctx.adopt(new AnalyticsSession(publishConn, broadcasterRequest(namespace, analyticsOptions), {
             role: 'publisher',
             trackAlias: ANALYTICS_TRACK_ALIAS,
             log: analyticsLog(log),
@@ -1560,7 +1569,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           analytics = reporter;
           return reporter;
         };
-        const target = analyticsCollector ?? `${analyticsNamespaceFor(namespace)}/${ANALYTICS_TRACK_NAME}`;
+        const target = analyticsCollector
+          ?? `${analyticsNamespaceFor(namespace, analyticsOptions.namespaceTemplate)}/${analyticsOptions.trackName ?? ANALYTICS_TRACK_NAME}`;
         if (analyticsCollector) {
           // The collector gets its own session; a failure there leaves the broadcast alone.
           void (async () => {
