@@ -7,10 +7,11 @@ import { connectedPair } from '../../webtransport/src/testkit/pair.js';
 import { createLoopback } from '../../webtransport/src/testkit/loopback.js';
 import { MoqtConnection as Connection } from '../../webtransport/src/adapter.js';
 import { MoqtPlayer } from './player.js';
+import type { MoqtPlayerConfig } from './config.js';
 import type { MoqtConnection, IncomingPublish } from '@openmoq/webtransport';
 import { ForwardState } from '@openmoq/transport';
 import type { MoqtObject } from '@openmoq/transport';
-import type { MetricReport } from './analytics/index.js';
+import type { MetricReport, MetricSet } from './analytics/index.js';
 
 const enc = (o: unknown) => new TextEncoder().encode(JSON.stringify(o));
 const td = new TextDecoder();
@@ -65,7 +66,7 @@ function wireServer(server: MoqtConnection, doc: unknown, opts: { pausePublish?:
     return received;
 }
 
-async function startPlayer(doc: unknown, analytics?: boolean, pausePublish = false) {
+async function startPlayer(doc: unknown, analytics?: boolean, pausePublish = false, extra: Partial<MoqtPlayerConfig> = {}) {
     const { client, server, errors } = await connectedPair(18);
     const received = wireServer(server as unknown as MoqtConnection, doc, { pausePublish });
     const player = new MoqtPlayer({
@@ -75,6 +76,7 @@ async function startPlayer(doc: unknown, analytics?: boolean, pausePublish = fal
         createTransport: async () => ({}) as never,
         draftVersion: 18,
         ...(analytics !== undefined ? { analytics } : {}),
+        ...extra,
     });
     await player.load();
     await settle();
@@ -85,6 +87,27 @@ async function waitFor(cond: () => boolean, ms: number): Promise<void> {
     const end = Date.now() + ms;
     while (!cond() && Date.now() < end) await sleep(20);
 }
+
+const playbackSets = (objects: MoqtObject[]): MetricSet[] => objects
+    .filter((o) => o.kind === 'data')
+    .map((o) => JSON.parse(td.decode((o as { payload: Uint8Array }).payload)) as MetricReport)
+    .flatMap((r) => r.sets.filter((s) => s.type === 'playback'));
+
+/** WebCodecs-path factories; the renderer reports `queuedAheadMs` only when given one. */
+const locPath = (queuedAheadMs?: () => number | null): Partial<MoqtPlayerConfig> => ({
+    createVideoDecoder: () => ({
+        configure: () => {}, decode: () => {}, flush: async () => {}, reset: () => {},
+        queueDepth: 0, onFrame: null, onError: null, destroy: () => {},
+    }) as never,
+    createRenderer: () => {
+        const renderer = {
+            enqueue: () => {}, flush: () => {}, destroy: () => {},
+            onFirstFrame: null, onFrameRendered: null, onStall: null,
+        };
+        if (queuedAheadMs) Object.defineProperty(renderer, 'queuedAheadMs', { get: queuedAheadMs });
+        return renderer as never;
+    },
+});
 
 describe('player analytics over the d18 loopback', () => {
     it('publishes the requested metric sets on the catalog\'s analytics track', async () => {
@@ -123,6 +146,41 @@ describe('player analytics over the d18 loopback', () => {
         await server.requestUpdate(received.publishes[0]!.requestId, { forward: ForwardState.ACTIVE });
         await waitFor(() => received.objects.some((o) => o.kind === 'data'), 2000);
         expect(received.objects.filter((o) => o.kind === 'data').length).toBeGreaterThan(0);
+        expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
+    it('reports the LOC render queue as bufferLevel and the host\'s live latency', async () => {
+        let queuedMs: number | null = 250;
+        let latencyMs: number | null = 1234;
+        const { player, received, errors } = await startPlayer(catalog([ANALYTICS_ENTRY]), undefined, false, {
+            ...locPath(() => queuedMs),
+            analyticsLiveLatencyMs: () => latencyMs,
+        });
+        await waitFor(() => playbackSets(received.objects).length >= 1, 3000);
+        expect(playbackSets(received.objects)[0]).toMatchObject({ bufferLevel: 0.25, liveLatency: 1.234 });
+
+        queuedMs = null;
+        latencyMs = null;
+        const seen = playbackSets(received.objects).length;
+        await waitFor(() => playbackSets(received.objects).length > seen, 3000);
+        const later = playbackSets(received.objects).at(-1)!;
+        expect(later.bufferLevel).toBe(0);
+        expect(later).not.toHaveProperty('liveLatency');
+        expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
+    it('leaves bufferLevel and liveLatency out when nothing measures them', async () => {
+        const { player, received, errors } = await startPlayer(catalog([ANALYTICS_ENTRY]), undefined, false, {
+            ...locPath(),
+            analyticsLiveLatencyMs: () => { throw new Error('no clock'); },
+        });
+        await waitFor(() => playbackSets(received.objects).length >= 2, 3000);
+        for (const set of playbackSets(received.objects)) {
+            expect(set).not.toHaveProperty('bufferLevel');
+            expect(set).not.toHaveProperty('liveLatency');
+        }
         expect(errors).toEqual([]);
         await player.destroy();
     });

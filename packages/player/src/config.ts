@@ -774,6 +774,12 @@ export interface DebugConfig {
    * (MSF-02 §13.6: only endpoints local policy permits). Default: the relay's host only.
    */
   readonly analyticsCollectorAllowed?: (uri: string) => boolean;
+
+  /**
+   * The host's capture-to-screen latency in ms, measured against a clock synchronized with the
+   * publisher; null when not measured. Reported as `playback.liveLatency`.
+   */
+  readonly analyticsLiveLatencyMs?: () => number | null;
 }
 
 // ─── MoqtPlayerConfig ─────────────────────────────────────────────────────
