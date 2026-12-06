@@ -19,7 +19,7 @@ import {
 } from './counters.js';
 import {
   catalogIsLive, migrateLatencyQuery, nextLiveState, overlayLine, parseLatencySettings, playbackLatency,
-  postureLabel, targetText, type LiveState,
+  postureLabel, reportedLiveLatencyMs, targetText, type LiveState,
 } from './latency-settings.js';
 import {
   readMdhdTimescale, readSegmentTimeRanges, readTrexDefaults, type TrexDefaults,
@@ -512,6 +512,8 @@ async function main(): Promise<void> {
   /** The latency options in force; the catalog target fills an adaptive floor once known. */
   let latency = playbackLatency({ targetLatencyMs: targetLatencyOverrideMs, congestionControl });
   const startLatency = latency;
+  /** The e2e latency the status tick last measured, for Metric Reports; null when unmeasured. */
+  let liveLatencyForReportsMs: number | null = null;
   const player = new Player(playerContainer, {
     url: relayUrl,
     namespace,
@@ -525,7 +527,9 @@ async function main(): Promise<void> {
     ...(startLatency.latencyMode === 'smooth' ? { latencyMode: 'smooth' as const } : {}),
     ...(startLatency.smoothCeilingMs ? { smoothCeilingMs: startLatency.smoothCeilingMs } : {}),
     ...(startLatency.smoothFloorMs !== undefined ? { smoothFloorMs: startLatency.smoothFloorMs } : {}),
-    moqtPlayerConfig: { ...engineConfig, onQlogEvent: noteControlMessage },
+    moqtPlayerConfig: {
+      ...engineConfig, onQlogEvent: noteControlMessage, analyticsLiveLatencyMs: () => liveLatencyForReportsMs,
+    },
   });
   const optionSummary = Object.entries({
     ...engineConfig, ...startLatency,
@@ -1287,6 +1291,8 @@ async function main(): Promise<void> {
   };
   /** The publisher's stated clock error (catalog `g5Clock.uncertaintyMs`). */
   let publisherClockErrMs = 0;
+  /** The catalog names the same reference clock as this page's. */
+  let publisherClockShared = false;
   /** Smallest clock error assumed (ms). */
   const CLOCK_ERR_FLOOR_MS = 20;
   /** Clock error (ms): this page's against the reference plus the publisher's. */
@@ -2247,6 +2253,11 @@ async function main(): Promise<void> {
     latScreen.textContent = frozen ? STALLED : relativeDelay ? '—' : clockFault ? CLOCK
       : screenVals.length ? shown(percentile(screenVals, 0.5))
       : cmafPlayoutMs != null ? `≈${shown(cmafPlayoutMs)}` : '—';
+    // Reports carry only the measured figure, never the CMAF estimate.
+    liveLatencyForReportsMs = reportedLiveLatencyMs({
+      medianMs: screenVals.length ? percentile(screenVals, 0.5) : null,
+      clockCalibrated: clockOffset !== null, clockShared: publisherClockShared, clockFault, relativeDelay, frozen,
+    });
     latMax.textContent = frozen ? STALLED : clockFault ? CLOCK : peakMs?.toFixed(0) ?? '—';
     for (const el of [latVal, latP95, latMax, latScreen]) el.style.color = clockFault ? 'var(--warn)' : '';
     renderOverlayLine();
@@ -2483,7 +2494,8 @@ async function main(): Promise<void> {
     } else {
       log(`Clock: the publisher follows ${source}, this page ${here}; E2E includes the difference between them`);
     }
-    latScreen.dataset.clock = source !== null && source === here ? 'shared' : 'unshared';
+    publisherClockShared = source !== null && source === here;
+    latScreen.dataset.clock = publisherClockShared ? 'shared' : 'unshared';
   };
   player.on('catalog_raw', ({ bytes, text }) => {
     rawSeen++;
