@@ -160,6 +160,16 @@ export class LatencyPolicy {
     return this.heldUs;
   }
 
+  /**
+   * Ignore lateness for the startup grace again and restart the clean window:
+   * after a gap whose arrivals timed the host, not the network (a hidden page).
+   */
+  rearm(): void {
+    this.firstArrivalUs = null;
+    this.windowStartUs = null;
+    this.windowMinSlackUs = Infinity;
+  }
+
   get stats(): LatencyStats {
     return {
       mode: this.mode,

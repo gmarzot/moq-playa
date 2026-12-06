@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { PlaybackSample } from '../player-acceptance/assessment.mjs';
-import { abrReport, abrSwitch, assessSoak, latencyReport, quietIntervals, recoveryReport } from './assess.mjs';
+import { abrReport, abrScore, abrSwitch, assessSoak, catchUpReport, hiddenPauseReport, latencyReport, netemRateKbit, quietIntervals, recoveryReport } from './assess.mjs';
 import { MttClient } from './mtt.mjs';
 
 const T0 = 1_000_000;
@@ -144,23 +144,40 @@ describe('player soak hidden-tab pause', () => {
       { kind: 'hidden', method: 'emulated', startEpochMs: T0 + 30_000, endEpochMs: T0 + 40_000 }];
     const t = [
       { wallEpochMs: T0 + 12_000, events: [{ timeMs: 0, type: 'lifecycle', data: { state: 'hidden', paused: 'silent' } }] },
-      { wallEpochMs: T0 + 17_000, events: [{ timeMs: 0, type: 'stall', data: {} }, { timeMs: 0, type: 'stall', data: {} }] },
-      { wallEpochMs: T0 + 33_000, events: [{ timeMs: 0, type: 'stall', data: {} }] },
+      { wallEpochMs: T0 + 17_000, events: [{ timeMs: 16_500, type: 'stall', data: {} }, { timeMs: 16_800, type: 'stall', data: {} }] },
+      { wallEpochMs: T0 + 33_000, events: [{ timeMs: 32_000, type: 'stall', data: {} }] },
     ];
-    const nudgeLog = [16_000, 21_000, 35_000, 45_000].map((ms) => ({ t: T0 + ms, text: '[MSE] stall nudge 1.00 → 1.10' }));
+    const nudgeLog = [16_000, 21_000, 35_000, 45_000].map((ms) => ({ t: T0 + ms, text: '[MSE] playhead nudge 1.00 → 1.10' }));
     const r = assessSoak({ samples: s, ticks: t, disruptions: hides, adverse: true, hiddenPause: true, nudgeLog });
     expect(r.verdict).toBe('played');
     expect(r.hiddenPause).toEqual([
       { startEpochMs: T0 + 5000, hiddenMs: 10_000, paused: 'silent', freshFrameAfterMs: 0,
         stalls: { count: 1, totalMs: 3000, longestMs: 3000 }, frozen: { count: 1, totalMs: 3000, longestMs: 3000 },
-        stallNudges: 2, playerStalls: 2 },
+        playheadNudges: 2, playerStalls: 2 },
       { startEpochMs: T0 + 30_000, hiddenMs: 10_000, paused: null, freshFrameAfterMs: 0,
         stalls: { count: 0, totalMs: 0, longestMs: 0 }, frozen: { count: 0, totalMs: 0, longestMs: 0 },
-        stallNudges: 1, playerStalls: 0 },
+        playheadNudges: 1, playerStalls: 0 },
     ]);
     expect(assessSoak({ samples: s, ticks: t, disruptions: hides, adverse: true, hiddenPause: true })
-      .hiddenPause?.map((h) => h.stallNudges)).toEqual([null, null]);
+      .hiddenPause?.map((h) => h.playheadNudges)).toEqual([null, null]);
     expect(assessSoak({ samples: s, ticks: t, disruptions: hides, adverse: true })).not.toHaveProperty('hiddenPause');
+  });
+});
+
+describe('player soak hidden-pause windows', () => {
+  it('clips intervals to each return window, drops a fresh frame past it, and places stalls by event time', () => {
+    const s = samples(1, () => ({}));
+    const recovery = [
+      { kind: 'hidden', startEpochMs: T0 + 5000, durationMs: 10_000, freshFrameAfterMs: 25_000 },
+      { kind: 'hidden', startEpochMs: T0 + 30_000, durationMs: 10_000, freshFrameAfterMs: 500 },
+    ] as never;
+    // Frozen 6–18 s across the first return at 15 s; 28–33 s across the second hide at 30 s.
+    const frozen = [{ startMs: 6000, durationMs: 12_000 }, { startMs: 28_000, durationMs: 5000 }];
+    // A stall at 29.9 s, drained with the tick after the second hide began.
+    const ticks = [{ wallEpochMs: T0 + 30_100, events: [{ timeMs: 29_900, type: 'stall', data: {} }] }];
+    const [first, second] = hiddenPauseReport(s, ticks as never, recovery, { stalls: [], frozen: frozen as never });
+    expect(first).toMatchObject({ freshFrameAfterMs: null, frozen: { count: 2, totalMs: 5000 }, playerStalls: 1 });
+    expect(second).toMatchObject({ freshFrameAfterMs: 500, frozen: { count: 0, totalMs: 0 }, playerStalls: 0 });
   });
 });
 
@@ -218,6 +235,57 @@ describe('player soak ABR ladder', () => {
     expect(assessSoak({ samples: s, ticks: t }).abr).toBeUndefined();
     const r = assessSoak({ samples: s, ticks: t, abrLog: [], startup: { clickedEpochMs: T0 - 3000 } });
     expect(r.abr).toMatchObject({ downshifts: 1, firstDownshiftS: 8 });
+  });
+
+  it('reads the rate of a netem spec', () => {
+    expect(netemRateKbit('delay 30ms rate 2200kbit limit 200')).toBe(2200);
+    expect(netemRateKbit('delay 30ms rate 3mbit limit 200')).toBe(3000);
+    expect(netemRateKbit('delay 20ms slot 20ms 450ms')).toBeNull();
+    expect(netemRateKbit(undefined)).toBeNull();
+  });
+
+  it('scores bitrate, switches, rebuffering and the time above a capacity timeline', () => {
+    const t = ticks(60, (s) => (s < 20 ? 4500 : s < 40 ? 2500 : 4500));
+    const capacity = [{ epochMs: 0, kbit: 8000 }, { epochMs: T0 + 10_000, kbit: 2200 }, { epochMs: T0 + 40_000, kbit: 8000 }];
+    const stall = [{ startEpochMs: T0 + 30_000, endEpochMs: T0 + 31_500 }];
+    // 221.75 Mbps·s over 57.5 s played of 59; 298 Mbps·s of capacity; 4500 over 2200 for 10 s, 2500 over it for 20 s.
+    expect(abrScore(t, stall, capacity)).toEqual({ meanMbps: 3.86, capacityMbps: 5.05, utilisation: 0.76, overCapacityS: 30,
+      switches: 2, switchedMbps: 4, rebufferS: 1.5, qoePerMin: 214.9 });
+    expect(abrScore(t)).toMatchObject({ capacityMbps: null, utilisation: null, overCapacityS: null, switches: 2 });
+    expect(abrScore(ticks(1, () => 4500))).toBeNull();
+  });
+
+  it('splits a tick interval at a capacity step inside it', () => {
+    const t = [0, 2000].map((ms) => ({ wallEpochMs: T0 + ms, stats: { bitrate: 4_500_000 } }));
+    expect(abrScore(t, [], [{ epochMs: 0, kbit: 8000 }, { epochMs: T0 + 1000, kbit: 1000 }]))
+      .toMatchObject({ capacityMbps: 4.5, overCapacityS: 1 });
+  });
+
+  it('adds the score to a ladder case, with utilisation when the profile sets a rate', () => {
+    const s = samples(40, () => ({}));
+    const t = ticks(10, () => 2500);
+    expect(assessSoak({ samples: s, ticks: t, abrLog: [] }).abr?.score).toMatchObject({ meanMbps: 2.5, capacityMbps: null });
+    expect(assessSoak({ samples: s, ticks: t, abrLog: [], capacity: [{ epochMs: 0, kbit: 3000 }] }).abr?.score)
+      .toMatchObject({ capacityMbps: 3, utilisation: 0.83, overCapacityS: 0 });
+  });
+
+  it('counts catch-up starts and time at a rate other than 1 from the page counters', () => {
+    // A 1.05 chase from sample 8 to 16, a 0.95 slow-down from 24 to 28, another chase from 32 on.
+    const at = (i: number) => (i >= 8 && i < 16 ? 1.05 : i >= 24 && i < 28 ? 0.95 : i >= 32 ? 1.02 : 1);
+    const counted = samples(40, (i) => {
+      let ups = 0;
+      let off = 0;
+      for (let j = 1; j <= i; j++) {
+        if (at(j) > 1 && at(j - 1) <= 1) ups++;
+        if (at(j - 1) !== 1) off += 250;
+      }
+      return { playbackRate: at(i), rateUps: ups + 3, rateOffMs: off + 1000 };
+    });
+    expect(catchUpReport(counted)).toEqual({ rateUps: 2, timeAtRateMs: 4750, maxRate: 1.05, source: 'counters' });
+    const sampled = samples(40, (i) => ({ playbackRate: at(i) }));
+    expect(catchUpReport(sampled)).toEqual({ rateUps: 2, timeAtRateMs: 4750, maxRate: 1.05, source: 'samples' });
+    expect(assessSoak({ samples: sampled, ticks: [] }).catchUp?.rateUps).toBe(2);
+    expect(assessSoak({ samples: samples(10, () => ({})), ticks: [] }).catchUp).toBeNull();
   });
 
   it('gives the p99 audio gap', () => {

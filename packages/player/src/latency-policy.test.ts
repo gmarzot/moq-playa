@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { LatencyPolicy, SMOOTH_MARGIN_US, SMOOTH_CLEAN_WINDOW_US } from './latency-policy.js';
+import { LatencyPolicy, SMOOTH_MARGIN_US, SMOOTH_CLEAN_WINDOW_US, SMOOTH_STARTUP_GRACE_US } from './latency-policy.js';
 
 function makeClock() {
   let now = 0;
@@ -144,5 +144,28 @@ describe('LatencyPolicy', () => {
     p.setBounds({ floorUs: 1_200_000, ceilingUs: 2_000_000 });
     expect(p.heldUs).toBe(1_200_000);
     expect(p.stats).toMatchObject({ floorMs: 1200, ceilingMs: 2000 });
+  });
+
+  it('rearm ignores lateness for the startup grace again and restarts the clean window', () => {
+    const clock = makeClock();
+    const at = (us: number) => clock.advance(us - clock.now());
+    const p = new LatencyPolicy({ mode: 'smooth', baseUs: 200_000, startupGraceUs: SMOOTH_STARTUP_GRACE_US }, clock);
+    p.noteArrival(100_000, 200_000);
+    at(3_000_000);
+    expect(p.noteArrival(-500_000, 200_000)).toBe(750_000);
+    at(32_000_000);
+    expect(p.noteArrival(600_000, 750_000)).toBeNull();     // 29 s into the clean window
+
+    p.rearm();
+    expect(p.noteArrival(600_000, 750_000)).toBeNull();
+    at(33_000_000);
+    expect(p.noteArrival(-900_000, 750_000)).toBeNull();    // inside the new grace
+    at(35_000_000);
+    expect(p.noteArrival(600_000, 750_000)).toBeNull();     // a new window starts here
+    at(64_000_000);
+    expect(p.noteArrival(600_000, 750_000)).toBeNull();
+    at(65_000_000);
+    expect(p.noteArrival(600_000, 750_000)).not.toBeNull();
+    expect(p.stats).toMatchObject({ raises: 1, lowers: 1 });
   });
 });

@@ -182,7 +182,7 @@ export class QualityController {
     catalog: CatalogState,
     constraints?: SelectionConstraints,
   ): SelectedTracks {
-    // LOCMAF §5: a receiver MUST NOT subscribe to a locmafVersion it does not
+    // LOCMAF §5: a receiver MUST NOT subscribe to a LOCMAF version it does not
     // support — exclude those tracks so an alternative packaging is chosen.
     const usable = catalog.tracks.filter(isTrackPackagingSupported);
 
@@ -334,6 +334,29 @@ export class QualityController {
     }
     if (this.videoIndex >= this.videoAlternatives.length - 1) return null;
     return this.videoAlternatives[this.videoIndex + 1] ?? null;
+  }
+
+  /**
+   * Peek at the highest lower track whose bitrate is at most `kbps`, else the lowest,
+   * WITHOUT mutating state; one step when a lower track's bitrate is unknown. Tracks
+   * named in `skip` are passed over. Bypasses the cooldown. Returns null if autoQuality
+   * is off or no lower track is left.
+   */
+  peekVideoQualityAtMost(kbps: number, skip: ReadonlySet<string> = new Set()): CatalogTrack | null {
+    if (!this.autoQuality) return null;
+    const alts = this.videoAlternatives;
+    let first: CatalogTrack | null = null;
+    let last: CatalogTrack | null = null;
+    for (let i = this.videoIndex + 1; i < alts.length; i++) {
+      const track = alts[i]!;
+      if (skip.has(track.name)) continue;
+      first ??= track;
+      const bitrate = track.bitrate;
+      if (bitrate === undefined || !(bitrate > 0)) return first;
+      if (bitrate / 1000 <= kbps) return track;
+      last = track;
+    }
+    return last;
   }
 
   /**

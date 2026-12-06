@@ -186,3 +186,19 @@ export {
   formatLogMessage,
 } from './trace-recorder.js';
 export type { TraceLimits, TraceLane, TraceRecorderOptions } from './trace-recorder.js';
+
+// ─── Client analytics (draft-marzot-moq-analytics) ──────────────────
+
+/** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */
+export {
+  ANALYTICS_PACKAGING, ANALYTICS_ROLE, ANALYTICS_JSON_MIME_TYPE, ANALYTICS_REPORT_VERSION,
+  REPORTER_ID_PLACEHOLDER, DEFAULT_REPORT_INTERVAL_MS, MIN_REPORT_INTERVAL_MS, ANALYTICS_PUBLISHER_PRIORITY,
+  AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters,
+  findAnalyticsRequest, analyticsNamespace, metricSet, encodeReportJson, newReporterId, bitrateSince,
+  sessionSet, transportSet, sameHostCollector, tokenBytes, collectorTokens,
+} from './analytics/index.js';
+/** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */
+export type {
+  MetricSet, MetricReport, ReporterRole, ReportedLocation, AnalyticsRequest, AnalyticsPublishConnection,
+  AnalyticsLog, AnalyticsTrackState, AnalyticsSessionOptions, InboundTrackSnapshot, FlatTransportStats, SessionSetInput,
+} from './analytics/index.js';

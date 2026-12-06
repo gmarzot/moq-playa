@@ -3,12 +3,12 @@
  * and mdat, decides whether it fits the LOCMAF field model, and derives its
  * effective values.
  *
- * @see draft-einarsson-moq-locmaf-01 sections 4.1, 8, 9 (verbatim fallback),
+ * @see draft-einarsson-moq-locmaf-02 sections 4.1, 8, 9 (verbatim fallback),
  *   11.1 (effective values: trun value, else tfhd default, else trex default)
  * @module
  */
 
-import type { LocmafCencSamples, LocmafEffectiveSamples } from './effective.js';
+import { canonicalTrunVersion, type LocmafCencSamples, type LocmafEffectiveSamples } from './effective.js';
 import { LocmafFormatError } from './errors.js';
 import { childBoxes, viewOf, type IsoBoxHeader } from './iso-box.js';
 import type { GenBox } from './model.js';
@@ -65,11 +65,21 @@ export function parseCmafChunk(chunk: Uint8Array, context: LocmafTrackContext): 
     }
     const mdat = top[moofIndex + 1];
     if (mdat?.type !== 'mdat' || escaped(mdat)) return outside('moof is not followed by a 32-bit mdat');
-    if (moofIndex + 2 !== top.length) return outside('boxes follow the mdat');
+    // Version 0.4 does not carry boxes after the last mdat (section 8); 0.3 rides the chunk verbatim.
+    const trailing = top.slice(moofIndex + 2);
+    if (trailing.length > 0 && (context.version === '0.3' || trailing.some((b) => b.type === 'mdat'))) {
+        return outside('boxes follow the mdat');
+    }
     if (escaped(moof)) return outside('moof uses a size escape');
 
     const moofChildren = childBoxes(chunk, moof.contentStart, moof.end, S);
     if (moofChildren.some((b) => b.type !== 'mfhd' && b.type !== 'traf')) return outside('moof carries boxes outside the field model');
+    const mfhd = moofChildren.find((b) => b.type === 'mfhd');
+    let sequenceNumber = 0;
+    if (mfhd !== undefined && context.version !== '0.3') {
+        if (mfhd.end - mfhd.contentStart < 8) throw new LocmafFormatError(S, mfhd.start, "'mfhd' box too short for its fields");
+        sequenceNumber = view.getUint32(mfhd.contentStart + 4);
+    }
     const trafs = moofChildren.filter((b) => b.type === 'traf');
     if (trafs.length !== 1) return outside(`moof has ${trafs.length} traf boxes`);
     const traf = trafs[0]!;
@@ -150,8 +160,10 @@ export function parseCmafChunk(chunk: Uint8Array, context: LocmafTrackContext): 
         if (trFlags & 0x800) compositionTimeOffsets[i] = trVersion === 0 ? view.getUint32((q += 4) - 4) : view.getInt32((q += 4) - 4);
         else compositionTimeOffsets[i] = 0;
     }
-    if (compositionTimeOffsets.some((c) => c < 0) && compositionTimeOffsets.some((c) => c > 0x7fffffff)) {
-        return outside('composition time offsets span both signed and unsigned ranges');
+    // Above 0x7FFFFFFF fits only a 0.3 version 0 trun; 0.4 offsets are signed 32-bit (section 15.6).
+    if (compositionTimeOffsets.some((c) => c > 0x7fffffff)
+        && (context.version !== '0.3' || canonicalTrunVersion(compositionTimeOffsets, context) === 1)) {
+        return outside('composition time offsets exceed the signed 32-bit range');
     }
 
     const payload = chunk.subarray(mdat.contentStart, mdat.end);
@@ -176,6 +188,7 @@ export function parseCmafChunk(chunk: Uint8Array, context: LocmafTrackContext): 
 
     const effective: LocmafEffectiveSamples = {
         baseMediaDecodeTime: bmdt,
+        sequenceNumber,
         sampleDescriptionIndex,
         durations,
         sizes,

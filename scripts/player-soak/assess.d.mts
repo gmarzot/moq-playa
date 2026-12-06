@@ -41,6 +41,17 @@ export interface AbrReport {
   firstDownshiftS: number | null;
   logged: { downshifts: number; upshifts: number; reasons: Record<string, number>; switches: (AbrSwitch & { atS: number })[] };
 }
+export interface CapacityStep { epochMs: number; kbit: number }
+export interface AbrScore {
+  meanMbps: number;
+  capacityMbps: number | null;
+  utilisation: number | null;
+  overCapacityS: number | null;
+  switches: number;
+  switchedMbps: number;
+  rebufferS: number;
+  qoePerMin: number;
+}
 
 export interface HiddenPause {
   startEpochMs: number;
@@ -51,12 +62,26 @@ export interface HiddenPause {
   /** From the return until the next hide or the end. */
   stalls: { count: number; totalMs: number; longestMs: number };
   frozen: { count: number; totalMs: number; longestMs: number };
-  /** `[MSE] stall nudge` lines; null without the console log. */
-  stallNudges: number | null;
+  /** `[MSE] playhead nudge` lines (a stall or stuck video); null without the console log. */
+  playheadNudges: number | null;
   playerStalls: number;
 }
 
+export interface CatchUpReport {
+  /** Rate rising above 1: catch-up starts. */
+  rateUps: number;
+  /** Time at a rate other than 1. */
+  timeAtRateMs: number;
+  maxRate: number;
+  /** The page's running counters, or the 250 ms sampled rate. */
+  source: 'counters' | 'samples';
+}
+
+export function catchUpReport(samples: PlaybackSample[]): CatchUpReport | null;
 export function abrSwitch(text: string): AbrSwitch | null;
+export function netemRateKbit(spec: string | undefined): number | null;
+export function abrScore(ticks: SoakTick[], stalls?: { startEpochMs: number; endEpochMs: number }[],
+  capacity?: CapacityStep[] | null): AbrScore | null;
 export function abrReport(ticks: SoakTick[], log?: { t: number; text: string }[], startEpochMs?: number): AbrReport;
 export function quietIntervals(samples: PlaybackSample[], active: (s: PlaybackSample) => boolean, minMs: number): Interval[];
 export function latencyReport(ticks: SoakTick[]): Record<string, LatencyKeyReport>;
@@ -76,6 +101,8 @@ export function assessSoak(input: {
   hiddenPause?: boolean;
   /** Player console `[MSE] stall nudge` lines, for `hiddenPause`. */
   nudgeLog?: { t: number; text: string }[] | null;
+  /** Downlink capacity timeline; adds utilisation to `abr.score`. */
+  capacity?: CapacityStep[] | null;
 }): {
   verdict: 'played' | 'no-playback' | 'no-audio' | 'unrecovered';
   audio: { advertised: boolean; audible: boolean };
@@ -103,6 +130,8 @@ export function assessSoak(input: {
   latency: Record<string, LatencyKeyReport>;
   abr?: AbrReport;
   hiddenPause?: HiddenPause[];
+  catchUp: CatchUpReport | null;
+  abr?: AbrReport & { score: AbrScore | null; capacity?: CapacityStep[] };
   player: Record<string, unknown>;
   events: Record<string, number>;
 };
