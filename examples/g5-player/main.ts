@@ -1368,10 +1368,12 @@ async function main(): Promise<void> {
     if (!('requestVideoFrameCallback' in video)) return;
     const onFrame = (_now: number, meta: VideoFrameCallbackMetadata): void => {
       if (watchedVideo !== video) return;
+      // Pair the clocks before any work, so the conversion carries no processing delay.
       const perfNowMs = performance.now();
+      const wallNowMs = Date.now();
       noteFrameShown(perfNowMs, meta.mediaTime);
       const captureUs = (player as any).engine?.cmafCaptureUsAt?.(meta.mediaTime) as number | null | undefined;
-      if (captureUs != null) noteFrameDrawn(captureUs, wallMsAt(meta.presentationTime, perfNowMs, Date.now()));
+      if (captureUs != null) noteFrameDrawn(captureUs, wallMsAt(meta.presentationTime, perfNowMs, wallNowMs));
       video.requestVideoFrameCallback(onFrame);
     };
     video.requestVideoFrameCallback(onFrame);
