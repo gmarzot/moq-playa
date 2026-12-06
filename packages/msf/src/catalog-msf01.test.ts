@@ -13,6 +13,7 @@
 import { describe, it, expect } from 'vitest';
 import { parseCatalogAuto } from './catalog-detect.js';
 import { isTrackPackagingSupported } from './selection.js';
+import { locmafVersionOf } from './catalog-msf00.js';
 import { LOCMAF_VERSION, SUPPORTED_LOCMAF_VERSIONS } from './types.js';
 
 const parse = (o: unknown): ReturnType<typeof parseCatalogAuto> =>
@@ -32,9 +33,13 @@ describe('MSF-01 — version detection (§5.1.1)', () => {
     });
 
     it('rejects every other draft/version spelling with an unsupported-version error', () => {
-        for (const v of ['draft-1', 'draft-00', 'draft-02', 'draft-99', 'draft-abc', '2', 'draft-1.0', '']) {
+        for (const v of ['draft-1', 'draft-00', 'draft-03', 'draft-99', 'draft-abc', '2', 'draft-1.0', '']) {
             expect(() => parse({ version: v, tracks: [] }), v).toThrow(/version/i);
         }
+    });
+
+    it('accepts the MSF-02 spelling "draft-02" (see catalog-msf02.test.ts for the rest of MSF-02)', () => {
+        expect(() => parse({ version: 'draft-02', tracks: [] })).not.toThrow();
     });
 
     it('rejects the numeric version 2 (unsupported)', () => {
@@ -210,9 +215,9 @@ describe('LOCMAF — packaging "locmaf" and locmafVersion (draft-einarsson-moq-l
         codec: 'avc1.640028', bitrate: 2_000_000, initRef: 'v', ...extra,
     });
 
-    it('the supported version is "0.3"', () => {
-        expect(LOCMAF_VERSION).toBe('0.3');
-        expect(SUPPORTED_LOCMAF_VERSIONS).toContain('0.3');
+    it('supports versions "0.3" and "0.4"; "0.4" is current', () => {
+        expect(LOCMAF_VERSION).toBe('0.4');
+        expect(SUPPORTED_LOCMAF_VERSIONS).toEqual(['0.3', '0.4']);
     });
 
     it('parses a locmaf track carrying locmafVersion and an initRef that resolves (§5, §6)', () => {
@@ -220,6 +225,7 @@ describe('LOCMAF — packaging "locmaf" and locmafVersion (draft-einarsson-moq-l
         const t = cat.tracks[0]!;
         expect(t.packaging).toBe('locmaf');
         expect(t.locmafVersion).toBe('0.3');
+        expect(locmafVersionOf(t)).toBe('0.3');
         expect(t.initRef).toBe('v');
         expect(isTrackPackagingSupported(t)).toBe(true);
     });
@@ -269,6 +275,61 @@ describe('LOCMAF — packaging "locmaf" and locmafVersion (draft-einarsson-moq-l
         expect(cat.tracks[0]!.locmafVersion).toBe('9.9');
         expect(isTrackPackagingSupported(cat.tracks[0]!)).toBe(false);
         expect(isTrackPackagingSupported(cat.tracks[1]!)).toBe(true); // the alternative stays selectable
+    });
+});
+
+describe('LOCMAF-02 — version as the packagingMetadata key "version" (draft-einarsson-moq-locmaf-02 §5)', () => {
+    const INIT = [{ id: 'v', type: 'inline', data: 'AAAB' }];
+    const locmaf02 = (extra: Record<string, unknown> = {}) => ({
+        name: 'video', packaging: 'locmaf', packagingMetadata: 'version=0.4', role: 'video', isLive: true,
+        codec: 'avc1.640028', bitrate: 2_000_000, initRef: 'v', ...extra,
+    });
+
+    it.each(['draft-01', 'draft-02'])('a 0.4 track parses and is selectable (MSF %s)', (version) => {
+        const t = parse({ version, tracks: [locmaf02()], initDataList: INIT }).tracks[0]!;
+        expect(t.packagingMetadata).toBe('version=0.4');
+        expect(t.locmafVersion).toBeUndefined();
+        expect(locmafVersionOf(t)).toBe('0.4');
+        expect(isTrackPackagingSupported(t)).toBe(true);
+    });
+
+    it('ignores packagingMetadata keys LOCMAF does not define', () => {
+        const t = parse({ version: 'draft-02', tracks: [locmaf02({ packagingMetadata: 'future=1;version=0.4' })], initDataList: INIT }).tracks[0]!;
+        expect(locmafVersionOf(t)).toBe('0.4');
+        expect(isTrackPackagingSupported(t)).toBe(true);
+    });
+
+    it('rejects a track carrying packagingMetadata without initRef, as LOCMAF-02 requires', () => {
+        const { initRef: _omit, ...noInit } = locmaf02();
+        expect(() => parse({ version: 'draft-02', tracks: [noInit], initDataList: INIT })).toThrow(/initRef is required/);
+    });
+
+    it('rejects a locmaf track with neither packagingMetadata nor locmafVersion', () => {
+        const { packagingMetadata: _omit, ...bare } = locmaf02();
+        expect(() => parse({ version: 'draft-02', tracks: [bare], initDataList: INIT })).toThrow(/packagingMetadata/);
+    });
+
+    it('an unsupported version, or no version key, parses but is not selectable; the rest of the catalog stands', () => {
+        const cat = parse({
+            version: 'draft-02',
+            tracks: [
+                locmaf02({ name: 'v-future', packagingMetadata: 'version=9.9' }),
+                locmaf02({ name: 'v-nokey', packagingMetadata: 'other=1' }),
+                locmaf02({ name: 'v-ok' }),
+            ],
+            initDataList: INIT,
+        });
+        expect(cat.tracks.map(locmafVersionOf)).toEqual(['9.9', undefined, '0.4']);
+        expect(cat.tracks.map(isTrackPackagingSupported)).toEqual([false, false, true]);
+    });
+
+    it('packagingMetadata wins over a locmafVersion on the same track', () => {
+        const t = parse({ version: 'draft-02', tracks: [locmaf02({ locmafVersion: '0.3' })], initDataList: INIT }).tracks[0]!;
+        expect(locmafVersionOf(t)).toBe('0.4');
+    });
+
+    it('locmafVersionOf is undefined for other packagings', () => {
+        expect(locmafVersionOf({ packaging: 'cmaf', packagingMetadata: 'version=0.4' })).toBeUndefined();
     });
 });
 

@@ -9,11 +9,14 @@ import {
     serializeLocmafObject,
     sliceFrames,
     parseEmsgBoxes,
-    LOCMAF_VERSION,
+    isSupportedLocmafVersion,
+    type LocmafVersion,
 } from '@openmoq/locmaf';
 import { effectiveProjection, loadLocmafCorpus, rawProjection, splitFramed } from './locmaf-exec.js';
 
 const corpus = loadLocmafCorpus();
+/** The LOCMAF version the vectors were produced with; every decode and encode follows it. */
+const version = corpus.manifest.provenance.locmafVersion as LocmafVersion;
 
 describe('corpus/locmaf — Eyevinn golden vectors (third-party, interop)', () => {
     it('loads 14 verified cases with 38 objects, pinned to a source commit under MIT', () => {
@@ -22,13 +25,14 @@ describe('corpus/locmaf — Eyevinn golden vectors (third-party, interop)', () =
         expect(corpus.manifest.source.commit).toMatch(/^[0-9a-f]{40}$/);
         expect(corpus.manifest.source.license).toBe('MIT');
         expect(corpus.manifest.provenance.class).toBe('third-party');
-        expect(corpus.manifest.provenance.locmafVersion).toBe(LOCMAF_VERSION);
+        expect(version).toBe('0.3');
+        expect(isSupportedLocmafVersion(version)).toBe(true);
     });
 
     for (const c of corpus.cases) {
         describe(c.name, () => {
             it('decodes every object to the canonical chunk and effective values (section 15)', () => {
-                const context = parseLocmafTrackContext(c.init);
+                const context = parseLocmafTrackContext(c.init, version);
                 const reconstructor = new LocmafReconstructor();
                 let group = -1;
                 let state = new LocmafGroupState();
@@ -37,7 +41,7 @@ describe('corpus/locmaf — Eyevinn golden vectors (third-party, interop)', () =
                         group = o.group;
                         state = new LocmafGroupState();
                     }
-                    const object = deserializeLocmafObject(o.payload);
+                    const object = deserializeLocmafObject(o.payload, version);
                     const out = reconstructor.reconstruct(object, state, context, BigInt(o.object));
                     expect(out.bytes, `${o.file} canonical`).toEqual(o.canonical);
                     const projection = out.kind === 'raw' || object.kind === 'rawBoxes'
@@ -49,7 +53,7 @@ describe('corpus/locmaf — Eyevinn golden vectors (third-party, interop)', () =
             });
 
             it('decodes through LocmafTrackDecoder with the same bytes', () => {
-                const decoder = new LocmafTrackDecoder(c.init);
+                const decoder = new LocmafTrackDecoder(c.init, version);
                 for (const o of c.objects) {
                     const result = decoder.push(BigInt(o.group), BigInt(o.object), o.payload);
                     expect(result.kind, o.file).not.toBe('rejected');
@@ -58,7 +62,7 @@ describe('corpus/locmaf — Eyevinn golden vectors (third-party, interop)', () =
             });
 
             it('slices every chunk into frames that tile its mdat payload (section 16)', () => {
-                const decoder = new LocmafTrackDecoder(c.init);
+                const decoder = new LocmafTrackDecoder(c.init, version);
                 for (const o of c.objects) {
                     const result = decoder.push(BigInt(o.group), BigInt(o.object), o.payload);
                     if (result.kind !== 'chunk') continue;
@@ -80,7 +84,7 @@ describe('corpus/locmaf — Eyevinn golden vectors (third-party, interop)', () =
             });
 
             it('re-encodes the canonical chunks to the canonical objects (section 15.9)', () => {
-                const context = parseLocmafTrackContext(c.init);
+                const context = parseLocmafTrackContext(c.init, version);
                 const encoder = new LocmafEncoder();
                 let group = -1;
                 let state = new LocmafGroupState();

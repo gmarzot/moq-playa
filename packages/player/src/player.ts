@@ -39,9 +39,9 @@ import { BufferBasedController } from '@openmoq/playback';
 import type { ClockSource, DecoderCommand, PlaybackEvent, RecoveryAction, RecoveryController, DecoderFeedback } from '@openmoq/playback';
 import type { AltGroup, CatalogState, CatalogTrack } from '@openmoq/msf';
 import type { LocHeaders } from '@openmoq/loc';
-import { LocmafFormatError, LocmafTrackDecoder, deserializeLocmafObject, readVi64, sliceFrames, ticksToMicros, codecDescriptionFromInit, isCmafHeader, isSyncSampleFlags, readCmafChunkSamples, parseEmsgBoxes } from '@openmoq/locmaf';
+import { LocmafFormatError, LocmafTrackDecoder, isSupportedLocmafVersion, deserializeLocmafObject, readVi64, sliceFrames, ticksToMicros, codecDescriptionFromInit, isCmafHeader, isSyncSampleFlags, readCmafChunkSamples, parseEmsgBoxes } from '@openmoq/locmaf';
 import type { EmsgEvent, LocmafEffectiveSamples, GenBox } from '@openmoq/locmaf';
-import { groupByAlt, parseSapTimeline, parseEventTimeline, CMSF_SAP_EVENT_TYPE, isTrackPackagingSupported } from '@openmoq/msf';
+import { groupByAlt, parseSapTimeline, parseEventTimeline, CMSF_SAP_EVENT_TYPE, isTrackPackagingSupported, locmafVersionOf } from '@openmoq/msf';
 
 import { TypedEmitter } from './emitter.js';
 import { HookChain } from './hooks.js';
@@ -104,8 +104,16 @@ import {
   type TimelineState,
 } from './timeline-manager.js';
 import { isDraft22, isRequestStreamDraft } from '@openmoq/transport';
+import {
+  AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, bitrateSince, sessionSet, transportSet,
+  collectorTokens, sameHostCollector,
+} from './analytics/index.js';
+import type { AnalyticsRequest, MetricSet } from './analytics/index.js';
 
 // ─── Constants ──────────────────────────────────────────────────────
+
+/** Track alias of the analytics track; the player publishes no other track. */
+const ANALYTICS_TRACK_ALIAS = 1n;
 
 /** Max objects to stage during make-before-break switch before force-completing. */
 const SWITCH_STAGING_MAX_OBJECTS = 100;
@@ -742,6 +750,19 @@ export class MoqtPlayer {
   /** QUIC handshake RTT — used for startup buffer network classification. */
   private _handshakeRttMs: number | undefined;
 
+  /** The transport binding of the current session, when the player created it. */
+  private transportBinding: 'webtransport' | 'quic' | undefined;
+  /** Metric Reports the catalog requested. */
+  private analytics: AnalyticsSession | null = null;
+  /** The media session analytics was started for; set once per session, refused or not. */
+  private analyticsConn: MoqtConnection | null = null;
+  /** The session to the catalog's collector, when it names one. */
+  private analyticsCollector: MoqtConnection | null = null;
+  /** Per-track receive counters for the analytics `inbound-track` sets. */
+  private readonly inboundTracks = new InboundTrackCounters();
+  /** Bytes received per track at the previous report, for the received bitrate. */
+  private readonly inboundRateMarks = new Map<string, { bytes: number; atMs: number }>();
+
   /**
    * Request ID returned by the catalog SUBSCRIBE.
    * Used to match SUBSCRIBE_OK and identify catalog subscription.
@@ -914,6 +935,8 @@ export class MoqtPlayer {
 
   /** Pending catalog-subscribe retry timer; null when none is pending. */
   private catalogSubscribeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Subscribe-only catalog: the wait for a re-sent catalog before fetching the Largest group. */
+  private subscribeCatalogFetchTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Shortest delay before re-issuing a refused catalog SUBSCRIBE. */
   private static readonly CATALOG_SUBSCRIBE_RETRY_MS = 1_000;
@@ -1172,6 +1195,10 @@ export class MoqtPlayer {
       timeout: ReturnType<typeof setTimeout>;
       /** An open-ended range: cancel what is left once the first object settles it. */
       cancelOnSettle?: boolean;
+      /** Receives each fetched object's payload, in order. */
+      onPayload?: (payload: Uint8Array) => void;
+      /** Takes every object until the stream ends, through one per-call manager. */
+      whole?: { manager: CatalogManager; state: CatalogState | null };
     }
   >();
 
@@ -1917,7 +1944,7 @@ export class MoqtPlayer {
     const target = this._catalogState.tracks.find((t: CatalogTrack) => t.name === trackName && t.role === 'audio');
     if (!target) throw new Error(`Unknown audio track: "${trackName}"`);
     if (!isTrackPackagingSupported(target)) {
-      throw new Error(`Cannot switch to "${trackName}": unsupported locmafVersion "${target.locmafVersion ?? ''}" (LOCMAF §5)`);
+      throw new Error(`Cannot switch to "${trackName}": unsupported LOCMAF version "${locmafVersionOf(target) ?? ''}" (LOCMAF §5)`);
     }
     if (target.packaging === 'locmaf') {
       throw new Error(`Cannot switch to "${trackName}": audio track switching is not supported for LOCMAF yet`);
@@ -2246,6 +2273,7 @@ export class MoqtPlayer {
     if (obj.kind === 'data') {
       const bytes = obj.payload ? obj.payload.byteLength : 0;
       this._stats.recordMediaObject(bytes);
+      this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
       this.recordDeliverySpans(obj);
       if (mediaType === 'video' || mediaType === 'audio') {
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
@@ -2470,6 +2498,8 @@ export class MoqtPlayer {
     this._catalogState = state;
     if (this.qualityController?.updateCatalog(state)) this.syncBufferAbrController();
     this.emitter.emit('catalog_updated', { type: 'catalog_updated', catalog: state });
+    // A later catalog, or the first one on a migrated session, can ask for analytics.
+    this.maybeStartAnalytics(state);
     const sw = this.pendingVideoSwitch;
     if (sw && !this.switchInProgress && !state.tracks.some(t => t.role === 'video' && t.name === sw.newTrackName)) {
       this.abortPendingVideoSwitch(sw, new Error(`the catalog removed "${sw.newTrackName}"`));
@@ -2841,7 +2871,7 @@ export class MoqtPlayer {
     });
   }
 
-  /** The track's LOCMAF decoder, created from its CMAF Header on first use. */
+  /** The track's LOCMAF decoder, created from its CMAF Header and catalog version on first use. */
   private locmafDecoderFor(mediaType: 'video' | 'audio' | 'eventtimeline', trackName: string, trackAlias: bigint): LocmafTrackDecoder | null {
     const existing = this.locmafDecoders.get(trackName);
     if (existing) return existing;
@@ -2854,8 +2884,16 @@ export class MoqtPlayer {
       }
       return null;
     }
+    const version = locmafVersionOf(this._catalogState?.tracks.find((t: CatalogTrack) => t.name === trackName) ?? { packaging: 'locmaf' });
+    if (!isSupportedLocmafVersion(version)) {
+      if (!this.locmafWarned.has(`version:${trackName}`)) {
+        this.locmafWarned.add(`version:${trackName}`);
+        this.log.warn('[LOCMAF] "%s" (%s): unsupported LOCMAF version "%s" — dropping objects', trackName, mediaType, version ?? '');
+      }
+      return null;
+    }
     try {
-      const decoder = new LocmafTrackDecoder(init);
+      const decoder = new LocmafTrackDecoder(init, version);
       this.locmafDecoders.set(trackName, decoder);
       this.locmafDecoderInit.set(trackName, init);
       return decoder;
@@ -3144,10 +3182,10 @@ export class MoqtPlayer {
     if (!targetTrack) {
       throw new Error(`Unknown video track: "${trackName}"`);
     }
-    // LOCMAF §5: a receiver MUST NOT subscribe to a locmafVersion it does not support.
+    // LOCMAF §5: a receiver MUST NOT subscribe to a LOCMAF version it does not support.
     if (!isTrackPackagingSupported(targetTrack)) {
       throw new Error(
-        `Cannot switch to "${trackName}": unsupported locmafVersion "${targetTrack.locmafVersion ?? ''}" (LOCMAF §5)`,
+        `Cannot switch to "${trackName}": unsupported LOCMAF version "${locmafVersionOf(targetTrack) ?? ''}" (LOCMAF §5)`,
       );
     }
     if (!this.undecodableVideoTracks.has(trackName) && this.config.canDecodeVideo
@@ -3269,15 +3307,17 @@ export class MoqtPlayer {
     const currentGroup = this.videoPipeline?.currentGroupId ?? -1n;
     const isLive = targetTrack?.isLive === true;
     const nextGroup = currentGroup >= 0n && !(viewChange && isLive) ? currentGroup + 1n : undefined;
+    const configured = buildSubscribeOptions(this.config);
     const subscribeOptions = nextGroup !== undefined
       ? {
+          ...(configured?.subscriberPriority !== undefined ? { subscriberPriority: configured.subscriberPriority } : {}),
           subscriptionFilter: {
             type: 'AbsoluteStart' as const,
             startGroup: varint(nextGroup),
             startObject: varint(0n),
           },
         }
-      : (buildSubscribeOptions(this.config) ?? defaultMediaSubscriptionFilter(isLive));
+      : (configured ?? defaultMediaSubscriptionFilter(isLive));
     this.log.info('[SWITCH] subscribing at group=%s (current=%s)', nextGroup ?? 'latest', currentGroup);
     // Determine packaging from catalog
     const packaging: TrackPackaging = mediaTrackPackaging(targetTrack.packaging);
@@ -3804,6 +3844,7 @@ export class MoqtPlayer {
       if (obj.kind === 'data') {
         const bytes = obj.payload ? obj.payload.byteLength : 0;
         this._stats.recordMediaObject(bytes);
+        this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
         this.recordDeliverySpans(obj);
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
         if (mediaType === 'video' && bytes > 0) {
@@ -3887,6 +3928,7 @@ export class MoqtPlayer {
       if (obj.kind === 'data') {
         const bytes = obj.payload ? obj.payload.byteLength : 0;
         this._stats.recordMediaObject(bytes);
+        this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
         this.recordDeliverySpans(obj);
         if (mediaType === 'video' || mediaType === 'audio') {
           this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
@@ -4160,6 +4202,7 @@ export class MoqtPlayer {
         throw new Error('Player destroyed or connection superseded during transport creation');
       }
       this._handshakeRttMs = transport.handshakeRttMs;
+      this.transportBinding = transport.kind ?? 'webtransport';
       if (this._handshakeRttMs !== undefined) {
         const classification = this._handshakeRttMs < 1 ? 'LAN (2 frames)'
           : this._handshakeRttMs < 5 ? 'near-LAN (3 frames)'
@@ -4420,6 +4463,43 @@ export class MoqtPlayer {
     coord?.start();
   }
 
+  /** Subscribe-only catalog: how long to wait for a re-sent catalog before fetching it. */
+  private static readonly SUBSCRIBE_CATALOG_FETCH_MS = 1_500;
+
+  /**
+   * A subscription never delivers the catalog published before it, so a
+   * subscribe-only player waits on the publisher re-sending it, which a
+   * publisher serving late joiners by FETCH never does. When nothing has
+   * arrived shortly after a SUBSCRIBE_OK that names a Largest Location, fetch
+   * that group up to the Largest Location once; a refused or failed FETCH
+   * leaves the wait as it was.
+   */
+  private scheduleSubscribeCatalogFetch(conn: MoqtConnection, largest: { group: bigint; object: bigint }): void {
+    if (this.catalogReceived || this.subscribeCatalogFetchTimer !== null) return;
+    const gen = this.bootstrapGeneration;
+    const live = (): boolean => !this._destroyed && !this.isTerminalState() && this.connection === conn
+      && gen === this.bootstrapGeneration && !this.catalogReceived && !this.catalogQuarantinedConns.has(conn);
+    this.subscribeCatalogFetchTimer = setTimeout(() => {
+      this.subscribeCatalogFetchTimer = null;
+      if (!live()) return;
+      const { group, object } = largest;
+      this.log.info('[catalog] nothing on the subscription %d ms after SUBSCRIBE_OK: fetching %s/0..%s',
+        MoqtPlayer.SUBSCRIBE_CATALOG_FETCH_MS, String(group), String(object));
+      const payloads: Uint8Array[] = [];
+      this.issueCatalogFetch({ group, endObject: object }, { onPayload: (p) => payloads.push(p), whole: true }).then(() => {
+        if (!live() || payloads.length === 0) return;
+        // Applied in order through the player's own catalog state, so later objects on the subscription build on it.
+        let state: CatalogState | null = null;
+        for (const p of payloads) state = this.catalogManager!.processCatalogObject(p);
+        this.onCatalogBootstrapReady(state!);
+      }, (err: unknown) => {
+        if (!live()) return;
+        this.log.info('[catalog] fetch of group %s failed (%s): waiting for the catalog on the subscription',
+          String(group), err instanceof Error ? err.message : String(err));
+      });
+    }, MoqtPlayer.SUBSCRIBE_CATALOG_FETCH_MS);
+  }
+
   /** Bounds TRACK_STATUS before fetch-only retrieval falls back to the open-ended FETCH. */
   private static readonly FETCH_ONLY_STATUS_TIMEOUT_MS = 2_000;
   /** End group of the open-ended catalog FETCH: the largest QUIC varint. */
@@ -4614,6 +4694,10 @@ export class MoqtPlayer {
     if (this.catalogSubscribeRetryTimer !== null) {
       clearTimeout(this.catalogSubscribeRetryTimer);
       this.catalogSubscribeRetryTimer = null;
+    }
+    if (this.subscribeCatalogFetchTimer !== null) {
+      clearTimeout(this.subscribeCatalogFetchTimer);
+      this.subscribeCatalogFetchTimer = null;
     }
     this.catalogBootstrapCoord?.abort();
     this.catalogBootstrapCoord = null;
@@ -5480,6 +5564,13 @@ export class MoqtPlayer {
     descending?: boolean;
     timeoutMs?: number;
   }): Promise<CatalogState> {
+    return this.issueCatalogFetch(opts);
+  }
+
+  private async issueCatalogFetch(
+    opts?: { group?: bigint; object?: bigint; endGroup?: bigint; endObject?: bigint; descending?: boolean; timeoutMs?: number },
+    sink?: { onPayload: (payload: Uint8Array) => void; whole?: boolean },
+  ): Promise<CatalogState> {
     if (!this.connection) throw new Error('Player not loaded');
     const group = opts?.group ?? 0n;
     const object = opts?.object ?? 0n;
@@ -5492,7 +5583,7 @@ export class MoqtPlayer {
       startGroup: varint(group),
       startObject: varint(object),
       endGroup: varint(endGroup),
-      endObject: varint(object),
+      endObject: varint(opts?.endObject ?? object),
       ...(opts?.descending ? { groupOrder: varint(0x2n) } : {}),
     };
 
@@ -5514,7 +5605,12 @@ export class MoqtPlayer {
           this.connection?.fetchCancel(varint(id)).catch(() => { /* ignore */ });
           pending.reject(new Error(`fetchCatalog timed out after ${timeoutMs}ms`));
         }, timeoutMs);
-        this.pendingCatalogFetches.set(id, { resolve, reject, timeout, ...(endGroup > group ? { cancelOnSettle: true } : {}) });
+        this.pendingCatalogFetches.set(id, {
+          resolve, reject, timeout,
+          ...(endGroup > group ? { cancelOnSettle: true } : {}),
+          ...(sink ? { onPayload: sink.onPayload } : {}),
+          ...(sink?.whole ? { whole: { manager: new CatalogManager(namespaceDisplay(this.config.namespace)), state: null } } : {}),
+        });
       };
       void (async () => {
         try {
@@ -5543,6 +5639,17 @@ export class MoqtPlayer {
   private handleCatalogFetchObject(reqId: bigint, obj: MoqtObject): void {
     const pending = this.pendingCatalogFetches.get(reqId);
     if (!pending) return;
+    if (pending.whole) {
+      // Settled when the fetch stream ends.
+      if (obj.kind === 'gap' || !obj.payload || obj.payload.byteLength === 0) return;
+      try {
+        pending.whole.state = pending.whole.manager.processCatalogObject(obj.payload);
+        pending.onPayload?.(obj.payload);
+      } catch (err) {
+        this.settleCatalogFetch(reqId, { ok: false, error: err instanceof Error ? err : new Error(String(err)) });
+      }
+      return;
+    }
     if (obj.kind === 'gap') {
       this.settleCatalogFetch(reqId, {
         ok: false,
@@ -5561,6 +5668,7 @@ export class MoqtPlayer {
       // Fresh per-call manager — doesn't read or mutate this.catalogManager.
       const oneShot = new CatalogManager(namespaceDisplay(this.config.namespace));
       const state = oneShot.processCatalogObject(obj.payload);
+      pending.onPayload?.(obj.payload);
       this.settleCatalogFetch(reqId, { ok: true, state });
     } catch (err) {
       this.settleCatalogFetch(reqId, {
@@ -5978,6 +6086,188 @@ export class MoqtPlayer {
     return { location, kind: 'payload', payload: obj.payload };
   }
 
+  /**
+   * Publish Metric Reports on the current session when the catalog asks for them and
+   * `config.analytics` allows it.
+   * @see draft-marzot-moq-analytics, Catalog-Directed Delivery
+   */
+  private maybeStartAnalytics(catalog: CatalogState): void {
+    const conn = this.connection;
+    if (this.config.analytics === false || !conn) return;
+    if (this.analyticsConn === conn) return;
+    const namespace = typeof this.config.namespace === 'string' ? this.config.namespace : this.config.namespace.join('/');
+    const request = findAnalyticsRequest(catalog.publishTracks, namespace);
+    if (!request) return;
+    this.stopAnalytics();
+    this.analyticsConn = conn;
+    if (request.connectionURI !== undefined) {
+      void this.startCollectorAnalytics(request, conn);
+      return;
+    }
+    this.startAnalyticsOn(conn, request, conn);
+  }
+
+  /** Report the media session's metric sets on `publishConn`. */
+  private startAnalyticsOn(publishConn: MoqtConnection, request: AnalyticsRequest, mediaConn: MoqtConnection): void {
+    const session = new AnalyticsSession(publishConn, request, {
+      role: 'subscriber',
+      trackAlias: ANALYTICS_TRACK_ALIAS,
+      log: this.log,
+      collect: (now) => this.collectMetricSets(now, mediaConn),
+    });
+    this.analytics = session;
+    // A relay that holds the track at Forward State 0 resumes it with a REQUEST_UPDATE, whose answer carries this.
+    publishConn.setLargestLocationProvider?.((requestId) => this.analytics?.largestLocation(requestId) ?? null);
+    this.log.info('Analytics: reporting %s every %d ms as %s%s',
+      (request.metricSets ?? ['all sets']).join(', '), request.intervalMs, session.reporterId,
+      request.connectionURI !== undefined ? ` to ${request.connectionURI}` : '');
+    void session.start();
+  }
+
+  /**
+   * Dial the catalog's collector, when local policy allows it, and report there.
+   * @see draft-ietf-moq-msf-02 §5.2.37, §13.6
+   */
+  private async startCollectorAnalytics(request: AnalyticsRequest, mediaConn: MoqtConnection): Promise<void> {
+    const uri = request.connectionURI!;
+    const allowed = this.config.analyticsCollectorAllowed ?? ((u: string) => sameHostCollector(u, this.config.url));
+    if (!allowed(uri)) {
+      this.log.warn('Analytics: not reporting to collector %s: not allowed by analyticsCollectorAllowed', uri);
+      return;
+    }
+    const createTransport = this.config.createTransport;
+    if (!createTransport) {
+      this.log.warn('Analytics: cannot reach collector %s without createTransport', uri);
+      return;
+    }
+    const stale = (): boolean => this._destroyed || this.analyticsConn !== mediaConn;
+    const tokens = collectorTokens(request.authInfo);
+    let collector: MoqtConnection;
+    try {
+      collector = this.config.createConnection ? this.config.createConnection() : this.createDefaultConnection();
+      const transport = await createTransport(uri);
+      if (stale()) {
+        transport.close();
+        return;
+      }
+      await collector.connect(transport, {
+        maxRequestId: varint(16),
+        ...(tokens.length > 0 ? { authorization: { relayUrl: uri, getTokens: () => tokens } } : {}),
+      });
+    } catch (err) {
+      this.log.warn('Analytics: collector %s unreachable: %s', uri, err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (stale()) {
+      void collector.close();
+      return;
+    }
+    collector.onMessage = (msg) => { this.analytics?.onControlMessage(msg); };
+    collector.onError = (err) => { this.log.warn('Analytics: collector %s: %s', uri, err.message); };
+    collector.onClose = () => {
+      if (this.analyticsCollector !== collector) return;
+      this.log.info('Analytics: collector session to %s closed', uri);
+      const session = this.analytics;
+      this.analytics = null;
+      this.analyticsCollector = null;
+      void session?.stop();
+    };
+    this.analyticsCollector = collector;
+    this.startAnalyticsOn(collector, request, mediaConn);
+  }
+
+  private stopAnalytics(): void {
+    const session = this.analytics;
+    const collector = this.analyticsCollector;
+    this.analytics = null;
+    this.analyticsConn = null;
+    this.analyticsCollector = null;
+    void session?.stop().finally(() => { void collector?.close(); });
+  }
+
+  /** The player's metric sets: session, transport, inbound tracks and media, playback. */
+  private async collectMetricSets(now: number, conn: MoqtConnection): Promise<MetricSet[]> {
+    const stats = this.stats;
+    const sets: MetricSet[] = [
+      sessionSet('S1', now, {
+        transportId: 'T1',
+        draftVersion: conn.draftVersion,
+        ...(this.transportBinding !== undefined ? { binding: this.transportBinding } : {}),
+        state: 'established',
+        setupTimeMs: stats.ttffBreakdown?.setupCompleteMs ?? null,
+      }),
+    ];
+    const transport = await conn.getTransportStats();
+    if (transport) sets.push(transportSet('T1', 'S1', now, transport));
+
+    const playing: Array<{ name: string; kind: 'video' | 'audio' }> = [];
+    if (this.currentVideoTrack !== undefined) playing.push({ name: this.currentVideoTrack, kind: 'video' });
+    if (this.currentAudioTrack !== undefined) playing.push({ name: this.currentAudioTrack, kind: 'audio' });
+    const catalogTrack = (name: string): CatalogTrack | undefined => this._catalogState?.tracks.find((t) => t.name === name);
+    for (const name of this.inboundTracks.trackNames()) {
+      const snap = this.inboundTracks.snapshot(name)!;
+      const trackNamespace = catalogTrack(name)?.namespace;
+      sets.push(metricSet('inbound-track', `IT:${name}`, now, {
+        ...(trackNamespace !== undefined ? { namespace: trackNamespace.split('/') } : {}),
+        trackName: name,
+        sessionId: 'S1',
+        ...snap,
+      }));
+      const bitrate = bitrateSince(this.inboundRateMarks.get(name), snap.bytesReceived, now);
+      this.inboundRateMarks.set(name, { bytes: snap.bytesReceived, atMs: now });
+      const kind = playing.find((p) => p.name === name)?.kind;
+      if (kind === undefined) continue;
+      const video = kind === 'video';
+      // MSE decodes inside the media element, so its frame counts come from there.
+      const quality = video && this.usesMse(catalogTrack(name)?.packaging) ? this.mediaSource?.getPlaybackQuality?.() ?? null : undefined;
+      sets.push(metricSet('inbound-media', `IM:${name}`, now, {
+        trackId: `IT:${name}`,
+        kind,
+        codec: catalogTrack(name)?.codec ?? (video ? stats.currentVideoCodec : stats.currentAudioCodec),
+        bitrate,
+        framesDecoded: !video ? undefined : quality !== undefined ? quality?.totalFrames : stats.framesDecoded,
+        framesDropped: !video ? undefined : quality !== undefined ? quality?.droppedFrames : stats.framesDropped,
+        width: video ? stats.currentResolution?.width : undefined,
+        height: video ? stats.currentResolution?.height : undefined,
+      }));
+    }
+
+    const ms = this.mediaSource;
+    const mseVideoAheadMs = ms && 'getBufferAheadMsByKind' in ms
+      ? (ms as { getBufferAheadMsByKind: () => { video: number | null } }).getBufferAheadMsByKind().video : null;
+    // LOC video waits in the renderer's queue instead.
+    const videoAheadMs = mseVideoAheadMs ?? this.commandDispatcher?.videoQueuedAheadMs ?? null;
+    const videoTrack = this.currentVideoTrack !== undefined ? catalogTrack(this.currentVideoTrack) : undefined;
+    sets.push(metricSet('playback', 'P1', now, {
+      trackIds: playing.filter((p) => this.inboundTracks.snapshot(p.name)).map((p) => `IT:${p.name}`),
+      renderGroup: videoTrack?.renderGroup,
+      state: this.state === 'loading' ? 'startup'
+        : this.state === 'playing' ? (stats.ongoingStallMs > 0 ? 'stalled' : 'playing')
+        : this.state === 'paused' || this.state === 'ended' ? this.state : undefined,
+      startupTime: stats.timeToFirstFrameMs !== null ? stats.timeToFirstFrameMs / 1000 : undefined,
+      bufferLevel: videoAheadMs !== null ? videoAheadMs / 1000 : undefined,
+      targetLatency: stats.targetLatencyMs > 0 ? stats.targetLatencyMs / 1000 : undefined,
+      liveLatency: this.reportedLiveLatency(),
+      stallCount: stats.stallCount,
+      totalStallTime: stats.totalStallDurationMs / 1000,
+      switches: stats.qualitySwitchCount,
+    }));
+    return sets;
+  }
+
+  /** The host's live latency in seconds; undefined when unmeasured or when the hook throws. */
+  private reportedLiveLatency(): number | undefined {
+    const read = this.config.analyticsLiveLatencyMs;
+    if (!read) return undefined;
+    try {
+      const latencyMs = read();
+      return latencyMs != null && Number.isFinite(latencyMs) ? latencyMs / 1000 : undefined;
+    } catch (err) {
+      this.log.debug('Analytics: analyticsLiveLatencyMs threw: %s', err instanceof Error ? err.message : String(err));
+      return undefined;
+    }
+  }
+
   /** Readiness: today's first-catalog block, run once with the converged state. */
   /** Announce the catalog. A throwing listener is logged: it must not skip the media subscribe that follows. */
   private emitCatalogReceived(catalog: CatalogState): void {
@@ -6000,6 +6290,7 @@ export class MoqtPlayer {
     this.emitCatalogReceived(catalogState);
     if (this._destroyed || this.isTerminalState() || this.connection !== conn || this.bootstrapGeneration !== gen) return;
     this.log.info('Catalog received (bootstrap): %d tracks', catalogState.tracks.length);
+    this.maybeStartAnalytics(catalogState);
     if (this.pipelinesCreated) {
       // Pipelines already exist: media was subscribed from knownTracks, or
       // is re-subscribed here after a migration.
@@ -7126,6 +7417,38 @@ export class MoqtPlayer {
   /** When the link was last found behind a rung: within ABR_LINK_LAG_MEMORY_US it corroborates a short link rate. */
   private lastLinkLagUs = Number.NEGATIVE_INFINITY;
   private static readonly ABR_LINK_LAG_MEMORY_US = 30_000_000;
+  /** An emergency step-down picks a rung at most this share of the received rate. */
+  private static readonly ABR_EMERGENCY_GOODPUT_SHARE = 0.7;
+  /** MSE: a gap this short just ahead of the playhead is a switch's, not starvation. */
+  private static readonly MSE_SHORT_HOLE_SEC = 2;
+
+  /** Emergency step-down target: the highest lower rung the received rate carries, at least one rung down. */
+  private emergencyDownTarget(): CatalogTrack | null {
+    const qc = this.qualityController;
+    if (!qc) return null;
+    const goodputKbps = (this.bandwidthEstimator?.getEstimateKbps() ?? 0) * MoqtPlayer.ABR_EMERGENCY_GOODPUT_SHARE;
+    return qc.peekVideoQualityAtMost(goodputKbps > 0 ? goodputKbps : Number.POSITIVE_INFINITY, this.undecodableVideoTracks);
+  }
+
+  /** MSE: the playhead sits in a short gap between buffered ranges. */
+  private mediaBufferedPastShortHole(source: { readonly mediaElement: unknown }): boolean {
+    const element = source.mediaElement as { readonly currentTime?: unknown; readonly buffered?: TimeRanges } | null;
+    try {
+      const ct = element?.currentTime;
+      const buffered = element?.buffered;
+      if (typeof ct !== 'number' || !Number.isFinite(ct) || !buffered) return false;
+      let previousEnd: number | null = null;
+      for (let i = 0; i < buffered.length; i++) {
+        const start = buffered.start(i);
+        if (start > ct) {
+          return previousEnd !== null && start > previousEnd && start - previousEnd <= MoqtPlayer.MSE_SHORT_HOLE_SEC
+            && buffered.end(i) > start;
+        }
+        previousEnd = buffered.end(i);
+      }
+    } catch { /* A detached element shows no coverage. */ }
+    return false;
+  }
   /** Timestamp (µs) of last MSE stall — gates live CMAF upshift. */
   private lastMseStallUs = 0;
   /** Timestamp (µs) of last video stall — gates LOC upshift. */
@@ -7329,6 +7652,9 @@ export class MoqtPlayer {
         effectiveBufferUs = 0;
       } else if (bufferUs === null) {
         return; // no trustworthy signal yet — hold
+      } else if (bufferUs === 0 && this.mediaBufferedPastShortHole(this.mediaSource)) {
+        // A switch's gap ahead of the playhead: thin, not empty; a lower rung would not fill it.
+        effectiveBufferUs = this.bufferAbrController.lowThresholdUs;
       } else if (bufferUs === 0) {
         // Truly empty — always report emergency, don't let stale
         // bandwidth estimates suppress the downshift.
@@ -7378,7 +7704,7 @@ export class MoqtPlayer {
     const isEmergency = isDown && effectiveBufferUs < this.bufferAbrController.lowThresholdUs;
     // Non-mutating peek — state only changes on commit.
     const newTrack = isDown
-      ? this.qualityController.peekLowerVideoQuality(isEmergency)
+      ? (isEmergency ? this.emergencyDownTarget() : this.qualityController.peekLowerVideoQuality(false))
       : this.qualityController.peekHigherVideoQuality();
     if (!isDown && newTrack && this.decodeCap && (newTrack.bitrate ?? 0) / 1000 >= this.decodeCap.kbps) return;
 
@@ -7414,6 +7740,7 @@ export class MoqtPlayer {
     // in-flight transaction sees _destroyed at its next validation and rolls back;
     // detaching + closing the candidate here stops its callbacks and unblocks it.
     this.pendingGoaway = null; // never act on a queued GOAWAY after destruction
+    this.stopAnalytics();
     if (this.reconnect?.timer) clearTimeout(this.reconnect.timer);
     this.reconnect = null;
     this.follower.destroy();
@@ -8194,7 +8521,8 @@ export class MoqtPlayer {
         const closeMapsAuthoritative = conn === this.connection;
         const catalogReqId = closeMapsAuthoritative ? this.catalogFetchStreams.get(streamId) : undefined;
         if (catalogReqId !== undefined) {
-          this.settleCatalogFetch(catalogReqId, {
+          const whole = this.pendingCatalogFetches.get(catalogReqId)?.whole;
+          this.settleCatalogFetch(catalogReqId, terminal !== 'reset' && whole?.state ? { ok: true, state: whole.state } : {
             ok: false,
             error: new Error(terminal === 'reset'
               ? `fetchCatalog: stream reset (code 0x${error!.toString(16)})`
@@ -8725,6 +9053,7 @@ export class MoqtPlayer {
       this.log.info('Ignoring control message from a superseded session: %s', msg.type);
       return;
     }
+    if (this.analytics?.onControlMessage(msg)) return;
     if (this.follower.onResponse(msg)) return;
     if ((msg.type === 'SUBSCRIBE_OK' || msg.type === 'REQUEST_ERROR') && 'requestId' in msg) {
       const answeredReqId = BigInt((msg as { requestId: bigint | number }).requestId);
@@ -8873,6 +9202,9 @@ export class MoqtPlayer {
       onCatalogSubscribeOk: (largest) => {
         this.catalogRefusal = null;
         this.catalogBootstrapCoord?.onSubscribeOk(largest);
+        if (largest !== null && this.resolvedCatalogMode(conn) === 'subscribe') {
+          this.scheduleSubscribeCatalogFetch(conn, largest);
+        }
       },
       onCatalogSubscribeError: (errorCode, reason, retryInterval) => {
         if (conn !== this.connection) return;
@@ -9278,6 +9610,7 @@ export class MoqtPlayer {
         }
         this.emitCatalogReceived(catalogState);
         if (!live()) return;
+        this.maybeStartAnalytics(catalogState);
 
         if (this.pipelinesCreated) {
           // Pipelines already exist: media was subscribed from knownTracks, or
@@ -9650,7 +9983,7 @@ export class MoqtPlayer {
 
         // Emergency downshift: non-mutating peek, deferred commit.
         if (this.qualityController && this.bufferAbrController) {
-          const newTrack = this.qualityController.peekLowerVideoQuality(true);
+          const newTrack = this.emergencyDownTarget();
           if (newTrack) {
             this.noteAbrDownshift(this.clock.now(), true);
             this.log.warn('MSE stall %dms → emergency downshift to %s', durationMs, newTrack.name);

@@ -46,6 +46,8 @@ export interface InitSpec {
     readonly omitTrex?: boolean;
     /** Emit an stsd with zero sample entries. */
     readonly emptyStsd?: boolean;
+    /** Add an offset edit list (edts/elst) to the trak. */
+    readonly editList?: boolean;
 }
 
 function tenc(spec: EncryptionSpec): Uint8Array {
@@ -94,7 +96,10 @@ function trak(spec: InitSpec, trackId: number): Uint8Array {
         fullBox('stsz', 0, 0, u32(0), u32(0)), fullBox('stco', 0, 0, u32(0)));
     const mediaHeader = spec.handler === 'soun' ? fullBox('smhd', 0, 0, u32(0)) : fullBox('vmhd', 0, 1, new Uint8Array(8));
     const dinf = isoBox('dinf', fullBox('dref', 0, 0, u32(1), fullBox('url ', 0, 1)));
-    return isoBox('trak', tkhd, isoBox('mdia', mdhd, hdlr, isoBox('minf', mediaHeader, dinf, stbl)));
+    const edts = spec.editList
+        ? [isoBox('edts', fullBox('elst', 0, 0, u32(1), u32(0), u32(3000), u16(1), u16(0)))]
+        : [];
+    return isoBox('trak', tkhd, ...edts, isoBox('mdia', mdhd, hdlr, isoBox('minf', mediaHeader, dinf, stbl)));
 }
 
 /** Build a CMAF Header (ftyp + moov). */
@@ -176,6 +181,8 @@ export interface ChunkSpec {
     readonly extraTrun?: boolean;
     readonly baseDataOffset?: boolean;
     readonly trailing?: readonly Uint8Array[];
+    /** trun version; default 1 when an offset is negative, else 0. */
+    readonly trunVersion?: 0 | 1;
     /** Override trun sample_count (to build a truncated trun). */
     readonly declaredSampleCount?: number;
 }
@@ -186,7 +193,7 @@ export function buildChunk(spec: ChunkSpec): Uint8Array {
     const samples = spec.samples;
     const anyCto = samples.some((s) => (s.cto ?? 0) !== 0);
     const fields = spec.trun ?? { duration: true, size: true, flags: true, cto: anyCto };
-    const negative = samples.some((s) => (s.cto ?? 0) < 0);
+    const negative = spec.trunVersion !== undefined ? spec.trunVersion === 1 : samples.some((s) => (s.cto ?? 0) < 0);
 
     let tfFlags = 0x020000 | (spec.baseDataOffset ? 0x000001 : 0);
     const tfhdFields: Uint8Array[] = [u32(trackId)];

@@ -350,7 +350,7 @@ describe('LOCMAF frame-path regressions', () => {
         ...extra,
       });
       // §9: such a chunk rides verbatim; the encoder confirms it is outside the model.
-      const encoded = new LocmafEncoder().encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init), false, 0n);
+      const encoded = new LocmafEncoder().encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init, '0.3'), false, 0n);
       expect(encoded.kind).toBe('rawBoxes');
       const alias = await h.reqIdFor('video');
       sendLocmaf(h.adapter, alias, 5, 0, serializeLocmafObject({ kind: 'rawBoxes', boxes: chunk }));
@@ -654,7 +654,7 @@ describe('LOCMAF event-only tracks (draft-einarsson-moq-locmaf-01 §14)', () => 
     await player.destroy();
   });
 
-  it('an event-only track with an unsupported locmafVersion is not subscribed', async () => {
+  it('an event-only track with an unsupported LOCMAF version is not subscribed', async () => {
     const { player, subscribedNames } = await bootPlayer(cmsfCatalog(
       [
         { ...LOCMAF_VIDEO, initRef: 'v' },

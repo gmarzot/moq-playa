@@ -175,6 +175,58 @@
         "videoHeight": 1080,
         "videoFps": 30
       }
+    },
+    {
+      "relay": "aiomoqt-relay",
+      "id": "ladder-trace-step-loc",
+      "packaging": "loc",
+      "namespace": "openmoq/aiomoqt/mtt_00/bbb_4k30/loc/h264/1080/30/aac/2/msf/catalog/2000/1/0/alt4",
+      "profile": "trace-step",
+      "auto": true,
+      "level": 0,
+      "minutes": 5,
+      "expected": {
+        "videoFps": 30
+      }
+    },
+    {
+      "relay": "aiomoqt-relay",
+      "id": "ladder-trace-step-cmaf",
+      "packaging": "cmaf",
+      "namespace": "openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2/msf/catalog/2000/1/0/alt4",
+      "profile": "trace-step",
+      "auto": true,
+      "level": 0,
+      "minutes": 5,
+      "expected": {
+        "videoFps": 30
+      }
+    },
+    {
+      "relay": "aiomoqt-relay",
+      "id": "ladder-trace-cell-loc",
+      "packaging": "loc",
+      "namespace": "openmoq/aiomoqt/mtt_00/bbb_4k30/loc/h264/1080/30/aac/2/msf/catalog/2000/1/0/alt4",
+      "profile": "trace-cell",
+      "auto": true,
+      "level": 0,
+      "minutes": 5,
+      "expected": {
+        "videoFps": 30
+      }
+    },
+    {
+      "relay": "aiomoqt-relay",
+      "id": "ladder-trace-cell-cmaf",
+      "packaging": "cmaf",
+      "namespace": "openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2/msf/catalog/2000/1/0/alt4",
+      "profile": "trace-cell",
+      "auto": true,
+      "level": 0,
+      "minutes": 5,
+      "expected": {
+        "videoFps": 30
+      }
     }
   ],
   "restartEveryS": 75,
@@ -189,6 +241,176 @@
     "capped": {
       "down": "delay 30ms rate 3mbit limit 200",
       "up": "delay 30ms"
+    },
+    "trace-step": {
+      "down": "delay 30ms rate 8000kbit limit 200",
+      "up": "delay 30ms",
+      "dispatchOnly": true,
+      "trace": [
+        {
+          "atS": 60,
+          "down": "delay 30ms rate 2200kbit limit 200"
+        },
+        {
+          "atS": 120,
+          "down": "delay 30ms rate 1000kbit limit 200"
+        },
+        {
+          "atS": 180,
+          "down": "delay 30ms rate 8000kbit limit 200"
+        }
+      ]
+    },
+    "trace-cell": {
+      "down": "delay 30ms rate 5000kbit limit 200",
+      "up": "delay 30ms",
+      "dispatchOnly": true,
+      "trace": [
+        {
+          "atS": 6,
+          "down": "delay 30ms rate 4400kbit limit 200"
+        },
+        {
+          "atS": 13,
+          "down": "delay 30ms rate 4000kbit limit 200"
+        },
+        {
+          "atS": 20,
+          "down": "delay 30ms rate 7100kbit limit 200"
+        },
+        {
+          "atS": 30,
+          "down": "delay 30ms rate 8000kbit limit 200"
+        },
+        {
+          "atS": 46,
+          "down": "delay 30ms rate 4500kbit limit 200"
+        },
+        {
+          "atS": 53,
+          "down": "delay 30ms rate 7300kbit limit 200"
+        },
+        {
+          "atS": 58,
+          "down": "delay 30ms rate 4700kbit limit 200"
+        },
+        {
+          "atS": 68,
+          "down": "delay 30ms rate 3900kbit limit 200"
+        },
+        {
+          "atS": 78,
+          "down": "delay 30ms rate 3000kbit limit 200"
+        },
+        {
+          "atS": 86,
+          "down": "delay 30ms rate 2700kbit limit 200"
+        },
+        {
+          "atS": 95,
+          "down": "delay 30ms rate 6200kbit limit 200"
+        },
+        {
+          "atS": 104,
+          "down": "delay 30ms rate 2200kbit limit 200"
+        },
+        {
+          "atS": 109,
+          "down": "delay 30ms rate 1300kbit limit 200"
+        },
+        {
+          "atS": 115,
+          "down": "delay 30ms rate 1000kbit limit 200"
+        },
+        {
+          "atS": 121,
+          "down": "delay 30ms rate 1200kbit limit 200"
+        },
+        {
+          "atS": 126,
+          "down": "delay 30ms rate 1500kbit limit 200"
+        },
+        {
+          "atS": 133,
+          "down": "delay 30ms rate 1200kbit limit 200"
+        },
+        {
+          "atS": 138,
+          "down": "delay 30ms rate 1100kbit limit 200"
+        },
+        {
+          "atS": 147,
+          "down": "delay 30ms rate 3400kbit limit 200"
+        },
+        {
+          "atS": 157,
+          "down": "delay 30ms rate 4200kbit limit 200"
+        },
+        {
+          "atS": 163,
+          "down": "delay 30ms rate 3100kbit limit 200"
+        },
+        {
+          "atS": 168,
+          "down": "delay 30ms rate 1600kbit limit 200"
+        },
+        {
+          "atS": 175,
+          "down": "delay 30ms rate 900kbit limit 200"
+        },
+        {
+          "atS": 196,
+          "down": "delay 30ms rate 1800kbit limit 200"
+        },
+        {
+          "atS": 201,
+          "down": "delay 30ms rate 2200kbit limit 200"
+        },
+        {
+          "atS": 210,
+          "down": "delay 30ms rate 1600kbit limit 200"
+        },
+        {
+          "atS": 220,
+          "down": "delay 30ms rate 1800kbit limit 200"
+        },
+        {
+          "atS": 226,
+          "down": "delay 30ms rate 2100kbit limit 200"
+        },
+        {
+          "atS": 236,
+          "down": "delay 30ms rate 1800kbit limit 200"
+        },
+        {
+          "atS": 241,
+          "down": "delay 30ms rate 2100kbit limit 200"
+        },
+        {
+          "atS": 246,
+          "down": "delay 30ms rate 1600kbit limit 200"
+        },
+        {
+          "atS": 256,
+          "down": "delay 30ms rate 3500kbit limit 200"
+        },
+        {
+          "atS": 266,
+          "down": "delay 30ms rate 3400kbit limit 200"
+        },
+        {
+          "atS": 274,
+          "down": "delay 30ms rate 1800kbit limit 200"
+        },
+        {
+          "atS": 281,
+          "down": "delay 30ms rate 2000kbit limit 200"
+        },
+        {
+          "atS": 287,
+          "down": "delay 30ms rate 900kbit limit 200"
+        }
+      ]
     },
     "wifi": {
       "netem": "delay 10ms 5ms slot 20ms 60ms loss 0.5%"
@@ -229,6 +451,14 @@
     },
     "republish": {
       "variant": "restart"
+    },
+    "group-burst": {
+      "variant": "burst",
+      "dispatchOnly": true,
+      "broadcastQuery": {
+        "groupBurst": "1",
+        "keyframeSec": "2.5"
+      }
     }
   }
 }

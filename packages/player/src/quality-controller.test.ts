@@ -715,3 +715,36 @@ describe('QualityController — programs (renderGroups) and audio languages', ()
     });
   });
 });
+
+describe('QualityController — emergency step target', () => {
+  it('peeks the highest lower rung a rate carries, else the lowest, at least one rung down', () => {
+    const qc = new QualityController();
+    qc.selectInitialTracks(createTestCatalog());
+    qc.commitVideoTrack('video-1080p');
+    expect(qc.peekVideoQualityAtMost(2000)?.name).toBe('video-720p');
+    expect(qc.peekVideoQualityAtMost(9000)?.name).toBe('video-720p');
+    expect(qc.peekVideoQualityAtMost(1000)?.name).toBe('video-360p');
+    expect(qc.peekVideoQualityAtMost(100)?.name).toBe('video-360p');
+    expect(qc.currentVideoTrack?.name).toBe('video-1080p');
+    qc.commitVideoTrack('video-360p');
+    expect(qc.peekVideoQualityAtMost(100)).toBeNull();
+  });
+
+  it('steps one rung when a lower rung has no bitrate', () => {
+    const catalog = createTestCatalog();
+    catalog.tracks[2] = { ...catalog.tracks[2]!, bitrate: 0 };
+    const qc = new QualityController();
+    qc.selectInitialTracks(catalog);
+    qc.commitVideoTrack('video-1080p');
+    expect(qc.peekVideoQualityAtMost(100)?.name).toBe('video-720p');
+  });
+
+  it('passes over skipped rungs', () => {
+    const qc = new QualityController();
+    qc.selectInitialTracks(createTestCatalog());
+    qc.commitVideoTrack('video-1080p');
+    expect(qc.peekVideoQualityAtMost(100, new Set(['video-360p']))?.name).toBe('video-720p');
+    expect(qc.peekVideoQualityAtMost(9000, new Set(['video-720p']))?.name).toBe('video-360p');
+    expect(qc.peekVideoQualityAtMost(100, new Set(['video-720p', 'video-360p']))).toBeNull();
+  });
+});

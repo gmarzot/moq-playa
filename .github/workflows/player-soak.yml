@@ -24,6 +24,9 @@ on:
       adverse_minutes:
         description: Minutes per broadcast under an adverse profile
         default: '3'
+      player_query:
+        description: 'Query appended to every player page URL, e.g. congestionControl=throughput'
+        default: ''
   schedule:
     # On time or at GitHub's usual 7-8.5 h delay, 01:17 starts inside the guard's 01:00-11:00 window.
     - cron: '17 1 * * *'
@@ -47,6 +50,7 @@ env:
   MINUTES: ${{ inputs.minutes || (github.event_name == 'pull_request' && '1') || '5' }}
   ADVERSE_MINUTES: ${{ inputs.adverse_minutes || (github.event_name == 'pull_request' && '2') || '3' }}
   SOAK_TAG: ${{ github.run_id }}
+  PLAYER_QUERY: ${{ inputs.player_query }}
 
 jobs:
   # The matrices come from scripts/player-soak/cases.json; `only` must name one of its
@@ -59,31 +63,47 @@ jobs:
       broadcaster: ${{ steps.cases.outputs.broadcaster }}
       player: ${{ steps.cases.outputs.player }}
       adverse: ${{ steps.cases.outputs.adverse }}
-      restart: ${{ steps.cases.outputs.restart }}
+      variants: ${{ steps.cases.outputs.variants }}
       adverse_broadcasts: ${{ steps.cases.outputs.adverse_broadcasts }}
       ladder: ${{ steps.cases.outputs.ladder }}
     steps:
       - uses: actions/checkout@v4
-      # A scheduled run is skipped when it starts outside 01:00-11:00 UTC or when
-      # moq-test runs jobs besides the standing streams: shared hosts host trials.
+      # A scheduled run is skipped when it starts outside 01:00-11:00 UTC, when moq-test
+      # runs jobs besides the standing streams or has a quiet window within the hour,
+      # or when the moq-test API can't be read.
       - id: guard
         if: github.event_name == 'schedule'
         env:
           MTT_API_KEY: ${{ secrets.MTT_API_KEY }}
         run: |
+          skip() { echo "::notice::scheduled soak skipped: $1"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
           hour=$((10#$(date -u +%H)))
           if [ "$hour" -lt 1 ] || [ "$hour" -ge 11 ]; then
-            echo "::notice::scheduled soak skipped: started $(date -u +%H:%M) UTC, outside 01:00-11:00"
-            echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+            skip "started $(date -u +%H:%M) UTC, outside 01:00-11:00"
           fi
           if [ -n "$MTT_API_KEY" ]; then
-            active=$(curl -sf -H "Authorization: Bearer $MTT_API_KEY" \
-              "https://moq-test.ci.openmoq.org/api/v1/jobs?active=true" \
-              | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s||"[]");console.log((Array.isArray(j)?j:j.jobs??[]).filter(x=>x.owner_name!=="longrun-hifi").length)})' || echo 0)
-            if [ "$active" -gt 0 ]; then
-              echo "::notice::scheduled soak skipped: moq-test has ${active} active job(s)"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-            fi
+            api=https://moq-test.ci.openmoq.org/api/v1
+            get() { curl -sf --max-time 20 -H "Authorization: Bearer $MTT_API_KEY" "$api/$1"; }
+            jobs=$(get 'jobs?active=true') || skip "moq-test jobs API unreachable"
+            quiet=$(get 'quiet?horizon_min=60') || skip "moq-test quiet API unreachable"
+            reason=$(JOBS="$jobs" QUIET="$quiet" node -e '
+              try {
+                const j = JSON.parse(process.env.JOBS);
+                const q = JSON.parse(process.env.QUIET);
+                if (typeof q.quiet !== "boolean") throw new Error("no quiet flag");
+                const jobs = Array.isArray(j) ? j : j?.jobs;
+                if (!Array.isArray(jobs)) throw new Error("no jobs list");
+                const active = jobs.filter((x) => x.owner_name !== "longrun-hifi").length;
+                if (q.quiet) {
+                  const w = q.windows?.[0] ?? {};
+                  console.log(`moq-test quiet window ${w.start ?? "?"} to ${w.end ?? "open"}${w.reason ? ` (${w.reason})` : ""}`);
+                } else if (active > 0) {
+                  console.log(`moq-test has ${active} active job(s)`);
+                }
+              } catch (e) {
+                console.log(`moq-test API response unreadable: ${e.message}`);
+              }')
+            if [ -n "$reason" ]; then skip "$reason"; fi
           fi
       - id: cases
         env:
@@ -110,12 +130,14 @@ jobs:
               console.error(`::error::unknown case ${unknown.join(",")}; cases: ${all.join(" ")}`);
               process.exit(1);
             }
-            const pick = (list) => (only ? list.filter((k) => only.includes(k)) : list);
+            // A dispatchOnly profile plays only when `only` names it.
+            const pick = (list) => (only ? list.filter((k) => only.includes(k)) : list.filter((k) => !c.profiles[k]?.dispatchOnly));
             const player = pick(broadcast);
             const adverse = pick(profiles);
             const needed = new Set(player);
             if (adverse.some((p) => !c.profiles[p].variant)) c.adverse.broadcasts.forEach((b) => needed.add(b));
-            const restart = adverse.some((p) => c.profiles[p].variant === "restart") ? c.adverse.broadcasts : [];
+            const variants = [...new Set(adverse.map((p) => c.profiles[p].variant).filter(Boolean))]
+              .flatMap((variant) => c.adverse.broadcasts.map((b) => ({ variant, case: b })));
             // Ladders on one stream share its test-track job, so they play on one runner.
             const streams = {};
             for (const k of pick(ladders)) {
@@ -123,7 +145,7 @@ jobs:
               (streams[`${l.relay} ${l.namespace}`] ??= []).push(k);
             }
             const out = { mtt: pick(mtt), broadcaster: c.broadcast.map(key).filter((b) => needed.has(b)), player, adverse,
-              restart, adverse_broadcasts: c.adverse.broadcasts.join(","), ladder: Object.values(streams).map((g) => g.join(",")) };
+              variants, adverse_broadcasts: c.adverse.broadcasts.join(","), ladder: Object.values(streams).map((g) => g.join(",")) };
             require("fs").appendFileSync(process.env.GITHUB_OUTPUT,
               Object.entries(out).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}\n`).join(""));
           '
@@ -226,16 +248,17 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-  # A broadcaster that stops and starts again every restartEveryS, on its own namespace.
-  restart-broadcaster:
+  # A profile's own broadcaster on its own namespace: `restart` stops and starts every
+  # restartEveryS; others publish with the profile's broadcastQuery.
+  variant-broadcaster:
     needs: cases
-    if: needs.cases.outputs.restart != '[]'
+    if: needs.cases.outputs.variants != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        case: ${{ fromJSON(needs.cases.outputs.restart) }}
+        include: ${{ fromJSON(needs.cases.outputs.variants) }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -245,14 +268,14 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright install --with-deps chrome
-      - name: Broadcast ${{ matrix.case }} with restarts
+      - name: Broadcast ${{ matrix.case }} as ${{ matrix.variant }}
         run: |
-          node scripts/player-soak/run.mjs --broadcaster "${{ matrix.case }}" --variant restart \
+          node scripts/player-soak/run.mjs --broadcaster "${{ matrix.case }}" --variant "${{ matrix.variant }}" \
             --minutes "$MINUTES" --adverse-minutes "$ADVERSE_MINUTES"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: player-soak-${{ github.run_id }}-restart-broadcaster-${{ strategy.job-index }}
+          name: player-soak-${{ github.run_id }}-${{ matrix.variant }}-broadcaster-${{ strategy.job-index }}
           path: reports/player-soak/
           if-no-files-found: warn
           retention-days: 30
