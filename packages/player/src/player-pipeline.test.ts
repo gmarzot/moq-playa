@@ -1071,6 +1071,36 @@ describe('createPipelines — LOC cushion cap by requested congestion control', 
     expect(prevUs).toBe(RENDER_CUSHION_BURST_MAX_US);
   });
 
+  it('smooth: arrivals on a hidden page do not raise the cushion, nor lateness just after it returns', () => {
+    const doc = { visibilityState: 'visible' };
+    vi.stubGlobal('document', doc);
+    try {
+      const s = session({ latencyMode: 'smooth' });
+      const raises = () => s.result.latencyPolicy!.stats.raises;
+      /** A frame whose base render time is 2 s before now. */
+      const lateFrame = (nowUs: number) => { s.at(nowUs); s.frame(nowUs - 1_100_000); };
+      s.anchor();
+      s.at(200_000);
+      s.frame(1_100_000);
+      const startUs = s.cushionUs();
+
+      doc.visibilityState = 'hidden';
+      lateFrame(4_000_000);
+      lateFrame(4_100_000);
+      expect(raises()).toBe(0);
+      expect(s.cushionUs()).toBeLessThanOrEqual(startUs);
+
+      doc.visibilityState = 'visible';
+      lateFrame(4_500_000);
+      expect(raises()).toBe(0);
+      lateFrame(8_000_000);
+      expect(raises()).toBe(1);
+      expect(s.cushionUs()).toBeGreaterThan(startUs);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('a burst arriving inside the cushion presents at even frame spacing, not at arrival, in every mode', () => {
     for (const mode of ALL_MODES) {
       // A 500 ms cushion; each 15-frame burst lands 20 ms after its last frame's base render time,
