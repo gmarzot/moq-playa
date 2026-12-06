@@ -110,7 +110,7 @@ load to `targetLatency=X`; `latency=` and `latencyMax=` are dropped. The page lo
 |---|---|---|
 | `url=` | relay WebTransport URL | this host's relay, else moqx-main |
 | `ns=` | namespace, split on `/` (`nsField=` repeatable for literal fields) | `live` |
-| `v=` | draft 16, 18 or 22 | auto (offers 16) |
+| `v=` | draft 16, 18 or 22 | auto: offers 22 and 18, then 16 if both are refused |
 | `targetLatency=` | Target latency (ms); see below | Catalog: the catalog's `targetLatency` |
 | `cushion=` / `cushionMax=` | URL only: LOC render-cushion floor / cap (ms) | 200 (50 under 5 ms RTT) / min(target, 750) |
 | `catchUp=` | URL only: LOC max playback rate chasing the target | 1.0 (off) |
