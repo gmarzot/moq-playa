@@ -177,6 +177,7 @@ describe('player analytics over the d18 loopback', () => {
             analyticsLiveLatencyMs: () => { throw new Error('no clock'); },
         });
         await waitFor(() => playbackSets(received.objects).length >= 2, 3000);
+        expect(playbackSets(received.objects).length).toBeGreaterThanOrEqual(2);
         for (const set of playbackSets(received.objects)) {
             expect(set).not.toHaveProperty('bufferLevel');
             expect(set).not.toHaveProperty('liveLatency');

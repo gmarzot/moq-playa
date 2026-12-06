@@ -1272,8 +1272,11 @@ async function main(): Promise<void> {
   // figures read this clock uncorrected, and the label's hover says so.
   const clockUrl = new URLSearchParams(location.search).get('clockUrl') ?? new URL('/time', location.href).href;
   let clockMissingLogged = false;
+  /** When the clock offset in force was adopted (performance.now() ms). */
+  let clockAdoptedAtMs = 0;
   const referenceClock = new ClockReference(clockUrl, {
     onAdopt: (o) => {
+      clockAdoptedAtMs = performance.now();
       log(`Clock: ${describeClockOffset(o, clockUrl)}; latency corrected`);
       clockDrift.disturb(performance.now());
     },
@@ -2253,9 +2256,10 @@ async function main(): Promise<void> {
     latScreen.textContent = frozen ? STALLED : relativeDelay ? '—' : clockFault ? CLOCK
       : screenVals.length ? shown(percentile(screenVals, 0.5))
       : cmafPlayoutMs != null ? `≈${shown(cmafPlayoutMs)}` : '—';
-    // Reports carry only the measured figure, never the CMAF estimate.
+    // Reports carry only frames aged with the offset in force, never the CMAF estimate.
+    const reportVals = screenWindow.filter(([t]) => t >= clockAdoptedAtMs).map(([, v]) => v - driftCorrectionMs);
     liveLatencyForReportsMs = reportedLiveLatencyMs({
-      medianMs: screenVals.length ? percentile(screenVals, 0.5) : null,
+      medianMs: reportVals.length ? percentile(reportVals, 0.5) : null,
       clockCalibrated: clockOffset !== null, clockShared: publisherClockShared, clockFault, relativeDelay, frozen,
     });
     latMax.textContent = frozen ? STALLED : clockFault ? CLOCK : peakMs?.toFixed(0) ?? '—';
@@ -2495,6 +2499,7 @@ async function main(): Promise<void> {
       log(`Clock: the publisher follows ${source}, this page ${here}; E2E includes the difference between them`);
     }
     publisherClockShared = source !== null && source === here;
+    if (!publisherClockShared) liveLatencyForReportsMs = null;
     latScreen.dataset.clock = publisherClockShared ? 'shared' : 'unshared';
   };
   player.on('catalog_raw', ({ bytes, text }) => {
