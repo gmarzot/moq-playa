@@ -56,10 +56,11 @@ describe('broadcaster analytics options', () => {
     expect(options).toEqual({});
     expect(problems).toHaveLength(3);
     expect(problems[0]).toMatch(/%reporterId%/);
-    expect(problems[1]).toMatch(/at least 500/);
+    expect(problems[1]).toMatch(/from 500/);
     expect(problems[2]).toMatch(/bogus/);
     expect(parse('analyticsNs=analytics//%reporterId%').problems[0]).toMatch(/empty namespace field/);
     expect(parse('analyticsInterval=1500.5').problems[0]).toMatch(/whole number/);
+    expect(parse('analyticsInterval=2147483648').problems[0]).toMatch(/to 2147483647/);
   });
 
   it('lays out the catalog entry and the broadcaster\'s own reports', () => {

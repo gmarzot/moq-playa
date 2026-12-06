@@ -22,6 +22,8 @@ export const KNOWN_METRIC_SETS: readonly string[] = [
 /** `{ns}` stands for the broadcast namespace. */
 export const DEFAULT_ANALYTICS_NAMESPACE = `{ns}/analytics/${REPORTER_ID_PLACEHOLDER}`;
 export const MIN_ANALYTICS_INTERVAL_MS = 500;
+/** The longest delay a timer honours. */
+const MAX_ANALYTICS_INTERVAL_MS = 2_147_483_647;
 
 /** Where and how reports are asked for; each field falls back to its default. */
 export interface AnalyticsOptions {
@@ -52,8 +54,11 @@ export function analyticsOptionsFromParams(params: URLSearchParams, report: (pro
   const interval = params.get('analyticsInterval');
   if (interval) {
     const ms = Number(interval);
-    if (!Number.isInteger(ms) || ms < MIN_ANALYTICS_INTERVAL_MS) report(`analyticsInterval=${interval} ignored: a whole number of ms, at least ${MIN_ANALYTICS_INTERVAL_MS}`);
-    else options.intervalMs = ms;
+    if (!Number.isInteger(ms) || ms < MIN_ANALYTICS_INTERVAL_MS || ms > MAX_ANALYTICS_INTERVAL_MS) {
+      report(`analyticsInterval=${interval} ignored: a whole number of ms from ${MIN_ANALYTICS_INTERVAL_MS} to ${MAX_ANALYTICS_INTERVAL_MS}`);
+    } else {
+      options.intervalMs = ms;
+    }
   }
   const sets = params.get('analyticsSets');
   if (sets) {
