@@ -69,6 +69,14 @@ broadcaster's own reports:
 
 An invalid value is logged and its default kept.
 
+A viewer's `playback` set carries `bufferLevel` (the MSE buffer on CMAF, the render queue on
+LOC) and `liveLatency`, the median e2e latency of frames drawn. `liveLatency` is sent only
+while the broadcaster and the page follow the same calibrated clock (the page host's `/time` by
+default) and the e2e readout is a measured value: not the CMAF ≈ estimate, a clock fault,
+relative delay or a frozen picture. Chrome reports the `transport` set only with Experimental
+Web Platform features on (`chrome://flags`), since `WebTransport.getStats()` is behind that
+flag; without it the set is left out.
+
 Readouts: SETUP / PUB_NS / per-track FWD badges (green = a relay
 subscription forwarding); BITRATE A/V, FPS ENC, TARGET, OBJECTS A/V,
 KEYFRAMES, QUEUE A/V, UPTIME. The log has each relay SUBSCRIBE, FETCH and

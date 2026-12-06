@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   SMOOTH_CEILING_MS, catalogIsLive, ccLabel, migrateLatencyQuery, nextLiveState, overlayLine,
-  parseLatencySettings, playbackLatency, postureLabel, targetText,
+  parseLatencySettings, playbackLatency, postureLabel, reportedLiveLatencyMs, targetText,
 } from './latency-settings.js';
 
 const q = (s: string): URLSearchParams => new URLSearchParams(s);
@@ -140,5 +140,25 @@ describe('LIVE indicator', () => {
   });
   it('live again after ENDED is LIVE', () => {
     expect(nextLiveState('ended', true)).toBe('live');
+  });
+});
+
+describe('reported live latency', () => {
+  const measured = {
+    medianMs: 840, clockCalibrated: true, clockShared: true, clockFault: false, relativeDelay: false, frozen: false,
+  };
+  it('is the median screen latency when both ends follow the calibrated reference clock', () => {
+    expect(reportedLiveLatencyMs(measured)).toBe(840);
+  });
+  it('reads 0 for a median within the clock error below zero, as shown', () => {
+    expect(reportedLiveLatencyMs({ ...measured, medianMs: -12 })).toBe(0);
+  });
+  it('is not reported without samples or a shared calibrated clock, or while the readout is not a latency', () => {
+    expect(reportedLiveLatencyMs({ ...measured, medianMs: null })).toBeNull();
+    expect(reportedLiveLatencyMs({ ...measured, clockCalibrated: false })).toBeNull();
+    expect(reportedLiveLatencyMs({ ...measured, clockShared: false })).toBeNull();
+    expect(reportedLiveLatencyMs({ ...measured, clockFault: true })).toBeNull();
+    expect(reportedLiveLatencyMs({ ...measured, relativeDelay: true })).toBeNull();
+    expect(reportedLiveLatencyMs({ ...measured, frozen: true })).toBeNull();
   });
 });

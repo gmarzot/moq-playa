@@ -6233,8 +6233,10 @@ export class MoqtPlayer {
     }
 
     const ms = this.mediaSource;
-    const videoAheadMs = ms && 'getBufferAheadMsByKind' in ms
+    const mseVideoAheadMs = ms && 'getBufferAheadMsByKind' in ms
       ? (ms as { getBufferAheadMsByKind: () => { video: number | null } }).getBufferAheadMsByKind().video : null;
+    // LOC video waits in the renderer's queue instead.
+    const videoAheadMs = mseVideoAheadMs ?? this.commandDispatcher?.videoQueuedAheadMs ?? null;
     const videoTrack = this.currentVideoTrack !== undefined ? catalogTrack(this.currentVideoTrack) : undefined;
     sets.push(metricSet('playback', 'P1', now, {
       trackIds: playing.filter((p) => this.inboundTracks.snapshot(p.name)).map((p) => `IT:${p.name}`),
@@ -6245,11 +6247,25 @@ export class MoqtPlayer {
       startupTime: stats.timeToFirstFrameMs !== null ? stats.timeToFirstFrameMs / 1000 : undefined,
       bufferLevel: videoAheadMs !== null ? videoAheadMs / 1000 : undefined,
       targetLatency: stats.targetLatencyMs > 0 ? stats.targetLatencyMs / 1000 : undefined,
+      liveLatency: this.reportedLiveLatency(),
       stallCount: stats.stallCount,
       totalStallTime: stats.totalStallDurationMs / 1000,
       switches: stats.qualitySwitchCount,
     }));
     return sets;
+  }
+
+  /** The host's live latency in seconds; undefined when unmeasured or when the hook throws. */
+  private reportedLiveLatency(): number | undefined {
+    const read = this.config.analyticsLiveLatencyMs;
+    if (!read) return undefined;
+    try {
+      const latencyMs = read();
+      return latencyMs != null && Number.isFinite(latencyMs) ? latencyMs / 1000 : undefined;
+    } catch (err) {
+      this.log.debug('Analytics: analyticsLiveLatencyMs threw: %s', err instanceof Error ? err.message : String(err));
+      return undefined;
+    }
   }
 
   /** Readiness: today's first-catalog block, run once with the converged state. */

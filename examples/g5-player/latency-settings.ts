@@ -5,6 +5,8 @@
  * target up to SMOOTH_CEILING_MS, Smooth also sending the `throughput` hint.
  */
 
+import { shownLatencyMs } from '../shared/clock-drift.js';
+
 export type CongestionControl = 'low-latency' | 'throughput';
 
 /** The adaptive postures' expansion bound: the most late media may raise the playout buffer to (ms). */
@@ -136,4 +138,26 @@ export function nextLiveState(prev: LiveState | null, isLive: boolean | undefine
   // Missing isLive reads as live: MSF requires the flag, and a relayed broadcast is live.
   if (isLive ?? true) return 'live';
   return prev === 'live' || prev === 'ended' ? 'ended' : 'vod';
+}
+
+/** Inputs behind the e2e readout at one status tick. */
+export interface ScreenLatencyReading {
+  /** Median capture-to-screen age of measured frames (ms), drift-corrected; null without samples. */
+  readonly medianMs: number | null;
+  /** This page's reference clock answered. */
+  readonly clockCalibrated: boolean;
+  /** The publisher follows the same reference clock. */
+  readonly clockShared: boolean;
+  /** The publisher's clock reads ahead of ours beyond the clock error. */
+  readonly clockFault: boolean;
+  /** Ages are relative to the first sample, not absolute. */
+  readonly relativeDelay: boolean;
+  readonly frozen: boolean;
+}
+
+/** The viewer's reported live latency (ms), as shown; null unless both ends follow one calibrated clock. */
+export function reportedLiveLatencyMs(r: ScreenLatencyReading): number | null {
+  const measured = r.clockCalibrated && r.clockShared && !r.clockFault && !r.relativeDelay && !r.frozen;
+  if (r.medianMs === null || !measured) return null;
+  return shownLatencyMs(r.medianMs);
 }
