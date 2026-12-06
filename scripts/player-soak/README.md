@@ -115,7 +115,9 @@ CI: `.github/workflows/player-soak.yml`, on demand and nightly; it needs the
 `MTT_API_KEY` repository secret (a moq-test-tracks key with the `run` role).
 Each profile gets one runner for the `adverse.broadcasts`, and each ladder stream
 one runner (`ladder-player`); a pull request runs only the profiles marked
-`smoke`, and no ladder. A dispatch's `only` takes a comma-separated
+`smoke`, and no ladder. Scheduled runs and pull-request smokes skip during a moq-test
+quiet window, scheduled runs also while moq-test is busy (`gh run rerun` retries a
+skipped run later); dispatches don't check. A dispatch's `only` takes a comma-separated
 list, e.g. `bursty,bursty-smooth` plays both against the same broadcasts. Its
 `player_query` (`--player-query`, `PLAYER_QUERY`) is appended to every player page URL,
 e.g. `congestionControl=throughput`; the acceptance page passes `congestionControl` to the
