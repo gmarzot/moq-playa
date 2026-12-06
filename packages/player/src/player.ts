@@ -935,6 +935,8 @@ export class MoqtPlayer {
 
   /** Pending catalog-subscribe retry timer; null when none is pending. */
   private catalogSubscribeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Subscribe-only catalog: the wait for a re-sent catalog before fetching the Largest group. */
+  private subscribeCatalogFetchTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Shortest delay before re-issuing a refused catalog SUBSCRIBE. */
   private static readonly CATALOG_SUBSCRIBE_RETRY_MS = 1_000;
@@ -1193,6 +1195,8 @@ export class MoqtPlayer {
       timeout: ReturnType<typeof setTimeout>;
       /** An open-ended range: cancel what is left once the first object settles it. */
       cancelOnSettle?: boolean;
+      /** Receives the fetched object's payload before the promise settles. */
+      onPayload?: (payload: Uint8Array) => void;
     }
   >();
 
@@ -4457,6 +4461,39 @@ export class MoqtPlayer {
     coord?.start();
   }
 
+  /** Subscribe-only catalog: how long to wait for a re-sent catalog before fetching it. */
+  private static readonly SUBSCRIBE_CATALOG_FETCH_MS = 1_500;
+
+  /**
+   * A subscription never delivers the catalog published before it, so a
+   * subscribe-only player waits on the publisher re-sending it, which a
+   * publisher serving late joiners by FETCH never does. When nothing has
+   * arrived shortly after a SUBSCRIBE_OK that names a Largest Location, fetch
+   * that group once; a refused or failed FETCH leaves the wait as it was.
+   */
+  private scheduleSubscribeCatalogFetch(conn: MoqtConnection, group: bigint): void {
+    if (this.catalogReceived || this.subscribeCatalogFetchTimer !== null) return;
+    const gen = this.bootstrapGeneration;
+    const live = (): boolean => !this._destroyed && !this.isTerminalState() && this.connection === conn
+      && gen === this.bootstrapGeneration && !this.catalogReceived;
+    this.subscribeCatalogFetchTimer = setTimeout(() => {
+      this.subscribeCatalogFetchTimer = null;
+      if (!live()) return;
+      this.log.info('[catalog] nothing on the subscription %d ms after SUBSCRIBE_OK: fetching group %s',
+        MoqtPlayer.SUBSCRIBE_CATALOG_FETCH_MS, String(group));
+      let payload: Uint8Array | null = null;
+      this.issueCatalogFetch({ group }, (p) => { payload = p; }).then(() => {
+        if (!live() || payload === null) return;
+        // Applied through the player's own catalog state, so later objects on the subscription build on it.
+        this.onCatalogBootstrapReady(this.catalogManager!.processCatalogObject(payload));
+      }, (err: unknown) => {
+        if (!live()) return;
+        this.log.info('[catalog] fetch of group %s failed (%s): waiting for the catalog on the subscription',
+          String(group), err instanceof Error ? err.message : String(err));
+      });
+    }, MoqtPlayer.SUBSCRIBE_CATALOG_FETCH_MS);
+  }
+
   /** Bounds TRACK_STATUS before fetch-only retrieval falls back to the open-ended FETCH. */
   private static readonly FETCH_ONLY_STATUS_TIMEOUT_MS = 2_000;
   /** End group of the open-ended catalog FETCH: the largest QUIC varint. */
@@ -4651,6 +4688,10 @@ export class MoqtPlayer {
     if (this.catalogSubscribeRetryTimer !== null) {
       clearTimeout(this.catalogSubscribeRetryTimer);
       this.catalogSubscribeRetryTimer = null;
+    }
+    if (this.subscribeCatalogFetchTimer !== null) {
+      clearTimeout(this.subscribeCatalogFetchTimer);
+      this.subscribeCatalogFetchTimer = null;
     }
     this.catalogBootstrapCoord?.abort();
     this.catalogBootstrapCoord = null;
@@ -5517,6 +5558,13 @@ export class MoqtPlayer {
     descending?: boolean;
     timeoutMs?: number;
   }): Promise<CatalogState> {
+    return this.issueCatalogFetch(opts);
+  }
+
+  private async issueCatalogFetch(
+    opts?: { group?: bigint; object?: bigint; endGroup?: bigint; descending?: boolean; timeoutMs?: number },
+    onPayload?: (payload: Uint8Array) => void,
+  ): Promise<CatalogState> {
     if (!this.connection) throw new Error('Player not loaded');
     const group = opts?.group ?? 0n;
     const object = opts?.object ?? 0n;
@@ -5551,7 +5599,11 @@ export class MoqtPlayer {
           this.connection?.fetchCancel(varint(id)).catch(() => { /* ignore */ });
           pending.reject(new Error(`fetchCatalog timed out after ${timeoutMs}ms`));
         }, timeoutMs);
-        this.pendingCatalogFetches.set(id, { resolve, reject, timeout, ...(endGroup > group ? { cancelOnSettle: true } : {}) });
+        this.pendingCatalogFetches.set(id, {
+          resolve, reject, timeout,
+          ...(endGroup > group ? { cancelOnSettle: true } : {}),
+          ...(onPayload ? { onPayload } : {}),
+        });
       };
       void (async () => {
         try {
@@ -5598,6 +5650,7 @@ export class MoqtPlayer {
       // Fresh per-call manager — doesn't read or mutate this.catalogManager.
       const oneShot = new CatalogManager(namespaceDisplay(this.config.namespace));
       const state = oneShot.processCatalogObject(obj.payload);
+      pending.onPayload?.(obj.payload);
       this.settleCatalogFetch(reqId, { ok: true, state });
     } catch (err) {
       this.settleCatalogFetch(reqId, {
@@ -9114,6 +9167,9 @@ export class MoqtPlayer {
       onCatalogSubscribeOk: (largest) => {
         this.catalogRefusal = null;
         this.catalogBootstrapCoord?.onSubscribeOk(largest);
+        if (largest !== null && this.resolvedCatalogMode(conn) === 'subscribe') {
+          this.scheduleSubscribeCatalogFetch(conn, largest.group);
+        }
       },
       onCatalogSubscribeError: (errorCode, reason, retryInterval) => {
         if (conn !== this.connection) return;

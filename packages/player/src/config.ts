@@ -242,8 +242,11 @@ export interface ConnectionConfig {
    * - `'strict'` — standards mode: any fallback off the joining path is a
    *   fatal load error (no emulation, no legacy resubscribe).
    * - `'subscribe'` — the explicitly named COMPATIBILITY escape hatch:
-   *   legacy wire behavior (`AbsoluteStart{0,0}` subscription, no fetch),
-   *   accepting any catalog profile. Forever reachable.
+   *   legacy wire behavior (`AbsoluteStart{0,0}` subscription, no joining
+   *   fetch), accepting any catalog profile. Forever reachable. When nothing
+   *   arrives 1.5 s after a SUBSCRIBE_OK that names a Largest Location, that
+   *   group is fetched once (standalone FETCH); a refused FETCH keeps waiting
+   *   on the subscription.
    * - `'fetch'` — for relays that serve the catalog only by FETCH: no catalog
    *   subscription. TRACK_STATUS finds the latest group, fetched with a standalone
    *   FETCH; failing that, one FETCH of every group newest first. The catalog is
