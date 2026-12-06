@@ -57,7 +57,17 @@ player publishes a JSON Metric Report every 2 s on `<ns>/analytics/<reporter id>
 `qoe`, over its own session, and the broadcaster reports its own sets on the same layout.
 With `analyticsCollector=URL` as well, the catalog names that collector (`connectionURI`):
 players and the broadcaster report to it on a session of their own. A player dials only a
-collector on its relay's host.
+collector on its relay's host. More options, all with `analytics=1`, which also lay out the
+broadcaster's own reports:
+
+| Parameter | Effect | Default |
+|---|---|---|
+| `analyticsNs=TEMPLATE` | report namespace; `{ns}` is the broadcast namespace, `%reporterId%` is required (e.g. `analytics/{ns}/%reporterId%` for one shared root) | `{ns}/analytics/%reporterId%` |
+| `analyticsTrack=NAME` | report track name | `qoe` |
+| `analyticsInterval=MS` | report interval, at least 500 | 2000 |
+| `analyticsSets=LIST` | sets viewers are asked for, comma-separated: `session`, `transport`, `inbound-track`, `inbound-media`, `playback` | all five |
+
+An invalid value is logged and its default kept.
 
 Readouts: SETUP / PUB_NS / per-track FWD badges (green = a relay
 subscription forwarding); BITRATE A/V, FPS ENC, TARGET, OBJECTS A/V,
