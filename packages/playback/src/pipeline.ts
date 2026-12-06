@@ -243,6 +243,12 @@ export class PlaybackPipeline {
         return this.lastConsumedGroupId;
     }
 
+    /** Interarrival jitter from capture timestamps (ms); null until measured or without adaptive tolerance. */
+    get arrivalJitterMs(): number | null {
+        const t = this.adaptiveTolerance;
+        return t && t.jitterSamples > 0 ? t.jitterEmaMs : null;
+    }
+
     /** Number of distinct groups currently in the jitter buffer. */
     get bufferedGroupCount(): number {
         return this.bufferedGroupCounts.size;

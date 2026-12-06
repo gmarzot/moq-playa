@@ -79,6 +79,21 @@ relative delay or a frozen picture. Chrome reports the `transport` set only with
 Web Platform features on (`chrome://flags`), since `WebTransport.getStats()` is behind that
 flag; without it the set is left out.
 
+Every report's `reporter` names the page (`G5 Player` or `G5 Broadcast`) and its build, and the
+browser, OS and device type as far as the browser tells them. `playback` also carries
+`pauseCount` and `totalPauseTime` (after the first frame, never counted as stall time). On LOC,
+`inbound-media` carries `framesReceived`, `jitter` and, for video, `keyFramesDecoded`; video's
+`framesPerSecond` comes on both paths. A user id and a location come only from the link, on either page (the
+broadcaster's with `analytics=1`):
+
+| Parameter | Effect |
+|---|---|
+| `analyticsUserId=ID` | `reporter.userId`, an id the application chose |
+| `analyticsCountry=CC` | `reporter.location.country`, ISO 3166-1 alpha-2 (e.g. `US`) |
+| `analyticsRegion=CC-RR` | `reporter.location.region`, ISO 3166-2 within that country (e.g. `US-AZ`) |
+
+A malformed or stray value is logged and left out.
+
 Readouts: SETUP / PUB_NS / per-track FWD badges (green = a relay
 subscription forwarding); BITRATE A/V, FPS ENC, TARGET, OBJECTS A/V,
 KEYFRAMES, QUEUE A/V, UPTIME. The log has each relay SUBSCRIBE, FETCH and

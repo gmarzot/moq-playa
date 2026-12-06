@@ -538,3 +538,42 @@ describe('gap-jump stats', () => {
     expect(stats.snapshot().gapJumpCount).toBe(2);
   });
 });
+
+describe('StatsAccumulator — pauses and key frames', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('counts pauses only after the first frame, and times them apart from stalls', () => {
+    const stats = new StatsAccumulator();
+    stats.recordLoadStart();
+    stats.recordPause();
+    vi.advanceTimersByTime(500);
+    stats.recordResume();
+    expect(stats.snapshot()).toMatchObject({ pauseCount: 0, totalPauseDurationMs: 0 });
+
+    stats.recordFirstFrameRendered();
+    stats.recordPause();
+    stats.recordPause();
+    vi.advanceTimersByTime(2000);
+    expect(stats.snapshot()).toMatchObject({ pauseCount: 1, totalPauseDurationMs: 2000 });
+    stats.recordResume();
+    vi.advanceTimersByTime(1000);
+    stats.recordPause();
+    vi.advanceTimersByTime(500);
+    stats.recordResume();
+    stats.recordResume();
+    const snap = stats.snapshot();
+    expect(snap).toMatchObject({ pauseCount: 2, totalPauseDurationMs: 2500, totalStallDurationMs: 0 });
+  });
+
+  it('counts key frames among decoded frames', () => {
+    const stats = new StatsAccumulator();
+    stats.recordFrameDecoded(true);
+    stats.recordFrameDecoded();
+    stats.recordFrameDecoded(false);
+    expect(stats.snapshot()).toMatchObject({ framesDecoded: 3, keyFramesDecoded: 1 });
+  });
+});

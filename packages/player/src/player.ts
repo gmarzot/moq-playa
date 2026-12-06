@@ -105,10 +105,10 @@ import {
 } from './timeline-manager.js';
 import { isDraft22, isRequestStreamDraft } from '@openmoq/transport';
 import {
-  AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, bitrateSince, sessionSet, transportSet,
-  collectorTokens, sameHostCollector,
+  AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, bitrateSince, framesPerSecondSince,
+  sessionSet, transportSet, collectorTokens, sameHostCollector, detectClient, inboundMediaSet,
 } from './analytics/index.js';
-import type { AnalyticsRequest, MetricSet } from './analytics/index.js';
+import type { AnalyticsRequest, MetricSet, ReporterInfo } from './analytics/index.js';
 
 // ─── Constants ──────────────────────────────────────────────────────
 
@@ -762,6 +762,10 @@ export class MoqtPlayer {
   private readonly inboundTracks = new InboundTrackCounters();
   /** Bytes received per track at the previous report, for the received bitrate. */
   private readonly inboundRateMarks = new Map<string, { bytes: number; atMs: number }>();
+  /** Frames decoded at each track's previous report, for `framesPerSecond`. */
+  private readonly decodedFrameMarks = new Map<string, { frames: number; atMs: number }>();
+  /** Reporter fields for Metric Reports, resolved once. */
+  private reporterInfoPromise: Promise<ReporterInfo> | null = null;
 
   /**
    * Request ID returned by the catalog SUBSCRIBE.
@@ -4728,6 +4732,7 @@ export class MoqtPlayer {
     this.playbackIntent = true;
     this.mediaSource?.setPlaybackIntent?.(true);
     this._stats.recordPlayStart();
+    this._stats.recordResume();
 
     // Resuming from pause on a live stream: the media position has moved on.
     // Reset pipeline state so the first arriving group is accepted cleanly
@@ -4774,6 +4779,7 @@ export class MoqtPlayer {
     this.playbackIntent = false;
     this.mediaSource?.setPlaybackIntent?.(false);
     this._stats.recordPlayStop();
+    this._stats.recordPause();
     this.stopTicking();
     this.clearStallPark();
     this.clearRaiseHold();
@@ -6112,6 +6118,7 @@ export class MoqtPlayer {
     const session = new AnalyticsSession(publishConn, request, {
       role: 'subscriber',
       trackAlias: ANALYTICS_TRACK_ALIAS,
+      reporter: this.analyticsReporterInfo(),
       log: this.log,
       collect: (now) => this.collectMetricSets(now, mediaConn),
     });
@@ -6185,6 +6192,20 @@ export class MoqtPlayer {
     void session?.stop().finally(() => { void collector?.close(); });
   }
 
+  /** Detected client fields, with the application's userId, client and location over them. */
+  private analyticsReporterInfo(): Promise<ReporterInfo> {
+    if (!this.reporterInfoPromise) {
+      const cfg = this.config.analyticsReporter;
+      const detected = cfg?.detectClient === false ? Promise.resolve({}) : detectClient().catch(() => ({}));
+      this.reporterInfoPromise = detected.then((client) => ({
+        ...(cfg?.userId !== undefined ? { userId: cfg.userId } : {}),
+        client: { ...client, ...cfg?.client },
+        ...(cfg?.location !== undefined ? { location: cfg.location } : {}),
+      }));
+    }
+    return this.reporterInfoPromise;
+  }
+
   /** The player's metric sets: session, transport, inbound tracks and media, playback. */
   private async collectMetricSets(now: number, conn: MoqtConnection): Promise<MetricSet[]> {
     const stats = this.stats;
@@ -6218,18 +6239,27 @@ export class MoqtPlayer {
       const kind = playing.find((p) => p.name === name)?.kind;
       if (kind === undefined) continue;
       const video = kind === 'video';
+      const mse = this.usesMse(catalogTrack(name)?.packaging);
       // MSE decodes inside the media element, so its frame counts come from there.
-      const quality = video && this.usesMse(catalogTrack(name)?.packaging) ? this.mediaSource?.getPlaybackQuality?.() ?? null : undefined;
-      sets.push(metricSet('inbound-media', `IM:${name}`, now, {
-        trackId: `IT:${name}`,
+      const quality = video && mse ? this.mediaSource?.getPlaybackQuality?.() ?? null : undefined;
+      const framesDecoded = !video ? undefined : quality !== undefined ? quality?.totalFrames : stats.framesDecoded;
+      const framesPerSecond = framesPerSecondSince(this.decodedFrameMarks.get(name), framesDecoded, now);
+      if (framesDecoded != null) this.decodedFrameMarks.set(name, { frames: framesDecoded, atMs: now });
+      sets.push(inboundMediaSet({
+        name,
         kind,
+        mse,
         codec: catalogTrack(name)?.codec ?? (video ? stats.currentVideoCodec : stats.currentAudioCodec),
         bitrate,
-        framesDecoded: !video ? undefined : quality !== undefined ? quality?.totalFrames : stats.framesDecoded,
-        framesDropped: !video ? undefined : quality !== undefined ? quality?.droppedFrames : stats.framesDropped,
-        width: video ? stats.currentResolution?.width : undefined,
-        height: video ? stats.currentResolution?.height : undefined,
-      }));
+        objectsReceived: snap.objectsReceived,
+        framesDecoded,
+        framesDropped: quality !== undefined ? quality?.droppedFrames : stats.framesDropped,
+        keyFramesDecoded: stats.keyFramesDecoded,
+        framesPerSecond,
+        jitterMs: mse ? null : (video ? this.videoPipeline : this.audioPipeline)?.arrivalJitterMs ?? null,
+        width: stats.currentResolution?.width,
+        height: stats.currentResolution?.height,
+      }, now));
     }
 
     const ms = this.mediaSource;
@@ -6250,6 +6280,8 @@ export class MoqtPlayer {
       liveLatency: this.reportedLiveLatency(),
       stallCount: stats.stallCount,
       totalStallTime: stats.totalStallDurationMs / 1000,
+      pauseCount: stats.timeToFirstFrameMs !== null ? stats.pauseCount : undefined,
+      totalPauseTime: stats.timeToFirstFrameMs !== null ? stats.totalPauseDurationMs / 1000 : undefined,
       switches: stats.qualitySwitchCount,
     }));
     return sets;
@@ -7756,6 +7788,7 @@ export class MoqtPlayer {
       try { await txn.conn.close(); } catch { /* candidate transport already gone */ }
     }
     this._stats.recordPlayStop();
+    this._stats.recordResume();
     this.stopTicking();
     // Liveness: quiet destroy — cancel any in-flight restart ladder (it must
     // never emit MEDIA_STARVED for an intentional teardown) and disarm.
@@ -10935,7 +10968,7 @@ export class MoqtPlayer {
       if (event.command && (event.command as DecoderCommand).type === 'configure') {
         this._stats.recordDecoderConfigured();
       } else if (event.command && (event.command as DecoderCommand).type === 'decode_video') {
-        this._stats.recordFrameDecoded();
+        this._stats.recordFrameDecoded((event.command as { chunk?: { type?: string } }).chunk?.type === 'key');
       }
       this.emitter.emit(event.type as any, event as any);
     };

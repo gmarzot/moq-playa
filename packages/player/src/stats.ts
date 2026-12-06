@@ -88,6 +88,8 @@ export interface PlayerStats {
   // ── Frames ──────────────────────────────────────────────────
   /** Number of frames decoded. */
   readonly framesDecoded: number;
+  /** Key frames decoded (LOC video). */
+  readonly keyFramesDecoded: number;
   /** Number of frames dropped. 0 until Item 7. */
   readonly framesDropped: number;
   /** Number of frames rendered to the display surface. */
@@ -135,6 +137,10 @@ export interface PlayerStats {
    * once.
    */
   readonly totalStallDurationMs: number;
+  /** Times playback was paused after the first frame. */
+  readonly pauseCount: number;
+  /** Time paused after the first frame (ms), the current pause included; never stall time. */
+  readonly totalPauseDurationMs: number;
   /**
    * Elapsed time of a detected stall still in progress (ms); 0 when none.
    * Not included in `totalStallDurationMs` until the episode completes.
@@ -252,6 +258,7 @@ export class StatsAccumulator {
 
   // ── Frames ──────────────────────────────────────────────────
   private _framesDecoded = 0;
+  private _keyFramesDecoded = 0;
   private _framesDropped = 0;
   private _framesRendered = 0;
 
@@ -289,6 +296,10 @@ export class StatsAccumulator {
   private _accumulatedPlayMs = 0;
   /** Start of current playback segment (Date.now()). null when paused/stopped. */
   private _playSegmentStartMs: number | null = null;
+  private _pauseCount = 0;
+  private _accumulatedPauseMs = 0;
+  /** When the current pause began (Date.now()); null when not paused or paused before the first frame. */
+  private _pausedAtMs: number | null = null;
 
   // ── TTFF recording (idempotent — first write wins) ─────────
 
@@ -374,8 +385,9 @@ export class StatsAccumulator {
   // ── Frames ──────────────────────────────────────────────────
 
   /** Record a frame decoded. */
-  recordFrameDecoded(): void {
+  recordFrameDecoded(keyFrame = false): void {
     this._framesDecoded++;
+    if (keyFrame) this._keyFramesDecoded++;
   }
 
   /** Record a frame rendered. */
@@ -538,6 +550,20 @@ export class StatsAccumulator {
     }
   }
 
+  /** Playback paused. Counted only after the first frame; a repeat while paused is ignored. */
+  recordPause(): void {
+    if (this._firstFrameRenderedMs === null || this._pausedAtMs !== null) return;
+    this._pauseCount++;
+    this._pausedAtMs = Date.now();
+  }
+
+  /** Playback resumed or torn down: the current pause, if any, ends. */
+  recordResume(): void {
+    if (this._pausedAtMs === null) return;
+    this._accumulatedPauseMs += Date.now() - this._pausedAtMs;
+    this._pausedAtMs = null;
+  }
+
   // ─── Snapshot ──────────────────────────────────────────────
 
   /**
@@ -597,6 +623,7 @@ export class StatsAccumulator {
 
       // Frames
       framesDecoded: this._framesDecoded,
+      keyFramesDecoded: this._keyFramesDecoded,
       framesDropped: this._framesDropped,
       framesRendered: this._framesRendered,
       dropRatio,
@@ -618,6 +645,8 @@ export class StatsAccumulator {
       gapJumpCount: this._gapJumpCount,
       locmafObjectsRejected: this._locmafObjectsRejected,
       totalStallDurationMs: this._totalStallDurationMs,
+      pauseCount: this._pauseCount,
+      totalPauseDurationMs: this._accumulatedPauseMs + (this._pausedAtMs === null ? 0 : Math.max(0, now - this._pausedAtMs)),
       ongoingStallMs: this._stallOnsetMs === null ? 0 : Math.max(0, now - this._stallOnsetMs),
       decodeErrorCount: this._decodeErrorCount,
       recoveryActionCount: this._recoveryActionCount,

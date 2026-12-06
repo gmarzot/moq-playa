@@ -81,3 +81,13 @@ export function bitrateSince(
   if (!previous || atMs <= previous.atMs || bytes < previous.bytes) return undefined;
   return Math.round(((bytes - previous.bytes) * 8 * 1000) / (atMs - previous.atMs));
 }
+
+/** Frames per second from a previous frame count to this one; undefined without an interval or a count. */
+export function framesPerSecondSince(
+  previous: { readonly frames: number; readonly atMs: number } | undefined,
+  frames: number | null | undefined,
+  atMs: number,
+): number | undefined {
+  if (!previous || frames == null || atMs <= previous.atMs || frames < previous.frames) return undefined;
+  return Math.round(((frames - previous.frames) * 1000 * 10) / (atMs - previous.atMs)) / 10;
+}

@@ -186,6 +186,41 @@ describe('player analytics over the d18 loopback', () => {
         await player.destroy();
     });
 
+    it('reports the application\'s userId, client and location, and only id and role without them', async () => {
+        const reports = (objects: MoqtObject[]) => objects.filter((o) => o.kind === 'data')
+            .map((o) => JSON.parse(td.decode((o as { payload: Uint8Array }).payload)) as MetricReport);
+        const withInfo = await startPlayer(catalog([ANALYTICS_ENTRY]), undefined, false, {
+            analyticsReporter: {
+                userId: 'u-1', detectClient: false, client: { appName: 'Test App', appVersion: '1.2.3' },
+                location: { country: 'US', region: 'US-AZ' },
+            },
+        });
+        await waitFor(() => reports(withInfo.received.objects).length >= 1, 3000);
+        expect(reports(withInfo.received.objects)[0]!.reporter).toMatchObject({
+            role: 'subscriber', userId: 'u-1', client: { appName: 'Test App', appVersion: '1.2.3' },
+            location: { country: 'US', region: 'US-AZ' },
+        });
+        await withInfo.player.destroy();
+
+        const without = await startPlayer(catalog([ANALYTICS_ENTRY]), undefined, false, { analyticsReporter: { detectClient: false } });
+        await waitFor(() => reports(without.received.objects).length >= 1, 3000);
+        expect(Object.keys(reports(without.received.objects)[0]!.reporter).sort()).toEqual(['id', 'role']);
+        await without.player.destroy();
+    });
+
+    it('leaves the pause counters out before the first frame', async () => {
+        const { player, received, errors } = await startPlayer(catalog([ANALYTICS_ENTRY]), undefined, false, locPath());
+        player.play();
+        player.pause();
+        await waitFor(() => playbackSets(received.objects).length >= 1, 3000);
+        const set = playbackSets(received.objects).at(-1)!;
+        expect(set.state).toBe('paused');
+        expect(set).not.toHaveProperty('pauseCount');
+        expect(set).not.toHaveProperty('totalPauseTime');
+        expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
     it('publishes nothing when analytics is off', async () => {
         const { player, received } = await startPlayer(catalog([ANALYTICS_ENTRY]), false);
         await sleep(700);

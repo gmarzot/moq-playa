@@ -16,6 +16,34 @@ export const ANALYTICS_REPORT_VERSION = 'draft-00';
 
 export type ReporterRole = 'publisher' | 'subscriber' | 'relay';
 
+export type DeviceType = 'desktop' | 'phone' | 'tablet' | 'tv' | 'other';
+
+/** The reporter's software and device; each field only when known. */
+export interface ReporterClient {
+  readonly appName?: string;
+  readonly appVersion?: string;
+  readonly browserName?: string;
+  readonly browserVendor?: string;
+  readonly browserVersion?: string;
+  readonly osName?: string;
+  readonly osVersion?: string;
+  readonly deviceType?: DeviceType;
+}
+
+/** Approximate location from the application: ISO 3166-1 alpha-2 country, ISO 3166-2 region. */
+export interface ReporterLocation {
+  readonly country: string;
+  readonly region?: string;
+}
+
+/** What a report says about its reporter beyond id and role. */
+export interface ReporterInfo {
+  /** Opaque id the application supplies; never generated here. */
+  readonly userId?: string;
+  readonly client?: ReporterClient;
+  readonly location?: ReporterLocation;
+}
+
 /** One metric set. Members other than type, id and timestamp are present only when measured. */
 export interface MetricSet {
   readonly type: string;
@@ -27,7 +55,7 @@ export interface MetricSet {
 
 export interface MetricReport {
   readonly version: string;
-  readonly reporter: { readonly id: string; readonly role: ReporterRole };
+  readonly reporter: { readonly id: string; readonly role: ReporterRole } & ReporterInfo;
   /** ms since the Unix epoch. */
   readonly generatedAt: number;
   readonly sequence?: number;
@@ -69,4 +97,59 @@ export function newReporterId(): string {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const CLIENT_STRING_KEYS = [
+  'appName', 'appVersion', 'browserName', 'browserVendor', 'browserVersion', 'osName', 'osVersion',
+] as const;
+export const DEVICE_TYPES: readonly DeviceType[] = ['desktop', 'phone', 'tablet', 'tv', 'other'];
+const COUNTRY = /^[A-Z]{2}$/;
+const REGION = /^([A-Z]{2})-[A-Z0-9]{1,3}$/;
+
+/** A string worth reporting: not blank and not a placeholder for "not known". */
+function known(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const v = value.trim().toLowerCase();
+  return v !== '' && v !== 'unknown';
+}
+
+/** Why a location cannot be reported, or null when it can. */
+export function reporterLocationProblem(location: ReporterLocation): string | null {
+  if (!COUNTRY.test(location.country)) return `country must be an ISO 3166-1 alpha-2 code, got ${JSON.stringify(location.country)}`;
+  if (location.region === undefined) return null;
+  const m = REGION.exec(location.region);
+  if (!m) return `region must be an ISO 3166-2 code, got ${JSON.stringify(location.region)}`;
+  if (m[1] !== location.country) return `region ${location.region} is not in ${location.country}`;
+  return null;
+}
+
+/**
+ * Reporter info as reported: blank, placeholder or malformed members are left out, and a
+ * location only with a valid country.
+ */
+export function reporterInfo(info: ReporterInfo | undefined): ReporterInfo {
+  if (!info) return {};
+  const out: { userId?: string; client?: ReporterClient; location?: ReporterLocation } = {};
+  if (known(info.userId)) out.userId = info.userId;
+  if (info.client) {
+    const client: Record<string, string> = {};
+    for (const key of CLIENT_STRING_KEYS) {
+      const value = info.client[key];
+      if (known(value)) client[key] = value;
+    }
+    if (info.client.deviceType !== undefined && DEVICE_TYPES.includes(info.client.deviceType)) {
+      client['deviceType'] = info.client.deviceType;
+    }
+    if (Object.keys(client).length > 0) out.client = client as ReporterClient;
+  }
+  const loc = info.location;
+  if (loc && typeof loc.country === 'string') {
+    const country = loc.country.trim().toUpperCase();
+    const region = typeof loc.region === 'string' && loc.region.trim() !== '' ? loc.region.trim().toUpperCase() : undefined;
+    if (reporterLocationProblem({ country }) === null) {
+      out.location = region !== undefined && reporterLocationProblem({ country, region }) === null
+        ? { country, region } : { country };
+    }
+  }
+  return out;
 }

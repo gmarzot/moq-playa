@@ -100,6 +100,8 @@ export type { PlayerStateValue } from './state.js';
 
 export type { MoqtPlayerConfig } from './config.js';
 export type { PlayerAuthorization } from './config.js';
+/** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */
+export type { AnalyticsReporterConfig } from './config.js';
 export { catToken, AuthorizationError } from '@openmoq/webtransport';
 export type { AuthorizationToken, AuthorizationContext, AuthorizationProvider, AuthorizationOperation } from '@openmoq/webtransport';
 export {
@@ -196,9 +198,11 @@ export {
   AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters,
   findAnalyticsRequest, analyticsNamespace, metricSet, encodeReportJson, newReporterId, bitrateSince,
   sessionSet, transportSet, sameHostCollector, tokenBytes, collectorTokens,
+  reporterInfo, reporterLocationProblem, detectClient, DEVICE_TYPES,
 } from './analytics/index.js';
 /** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */
 export type {
   MetricSet, MetricReport, ReporterRole, ReportedLocation, AnalyticsRequest, AnalyticsPublishConnection,
   AnalyticsLog, AnalyticsTrackState, AnalyticsSessionOptions, InboundTrackSnapshot, FlatTransportStats, SessionSetInput,
+  ReporterInfo, ReporterClient, ReporterLocation, DeviceType, NavigatorLike,
 } from './analytics/index.js';

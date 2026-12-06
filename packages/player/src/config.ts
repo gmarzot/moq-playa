@@ -20,6 +20,8 @@ import type { VideoDecoderLike, AudioDecoderLike, VideoRendererLike, AudioOutput
 import type { PlayerError } from './errors.js';
 import type { LogLevel, LoggerLike } from './logger.js';
 import type { LatencyMode } from './latency-policy.js';
+import type { ReporterClient, ReporterLocation } from './analytics/report.js';
+import { DEVICE_TYPES, reporterLocationProblem } from './analytics/report.js';
 
 // ─── Known Track Metadata (TTFF optimization) ────────────────────────
 
@@ -780,6 +782,24 @@ export interface DebugConfig {
    * publisher; null when not measured. Reported as `playback.liveLatency`.
    */
   readonly analyticsLiveLatencyMs?: () => number | null;
+
+  /** userId, client and location for Metric Reports, all from the application. */
+  readonly analyticsReporter?: AnalyticsReporterConfig;
+}
+
+/**
+ * Reporter fields an application supplies (draft-marzot-moq-analytics, Client and Location).
+ * The player never generates a userId and never looks a location up.
+ */
+export interface AnalyticsReporterConfig {
+  /** Opaque user id, reported as `reporter.userId`. */
+  readonly userId?: string;
+  /** Client fields such as appName and appVersion; they override detected ones. */
+  readonly client?: ReporterClient;
+  /** Approximate location from the application's own configuration. */
+  readonly location?: ReporterLocation;
+  /** Fill browser, OS and device fields from the browser. Default true. */
+  readonly detectClient?: boolean;
 }
 
 // ─── MoqtPlayerConfig ─────────────────────────────────────────────────────
@@ -893,6 +913,7 @@ export const DEFAULT_PLAYER_CONFIG = {
  * into a stream.
  */
 export function validateConfig(config: MoqtPlayerConfig): void {
+  validateAnalyticsReporter(config.analyticsReporter);
   if (config.videoAltGroup !== undefined) {
     if (!Number.isSafeInteger(config.videoAltGroup)) {
       throw new RangeError('videoAltGroup must be a safe integer');
@@ -1093,5 +1114,24 @@ export function validateConfig(config: MoqtPlayerConfig): void {
     if (config.capLevelToResolution.width <= 0 || config.capLevelToResolution.height <= 0) {
       throw new RangeError(`capLevelToResolution dimensions must be > 0, got ${config.capLevelToResolution.width}x${config.capLevelToResolution.height}`);
     }
+  }
+}
+
+/** Wrong types and malformed codes in `analyticsReporter` are configuration errors. */
+function validateAnalyticsReporter(r: AnalyticsReporterConfig | undefined): void {
+  if (r === undefined) return;
+  if (r.userId !== undefined && typeof r.userId !== 'string') throw new TypeError('analyticsReporter.userId must be a string');
+  for (const [key, value] of Object.entries(r.client ?? {})) {
+    if (key === 'deviceType') {
+      if (!DEVICE_TYPES.includes(value as never)) {
+        throw new RangeError(`analyticsReporter.client.deviceType must be one of ${DEVICE_TYPES.join(', ')}`);
+      }
+    } else if (typeof value !== 'string') {
+      throw new TypeError(`analyticsReporter.client.${key} must be a string`);
+    }
+  }
+  if (r.location !== undefined) {
+    const problem = typeof r.location?.country === 'string' ? reporterLocationProblem(r.location) : 'country is required';
+    if (problem) throw new RangeError(`analyticsReporter.location: ${problem}`);
   }
 }
