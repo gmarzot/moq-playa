@@ -29,7 +29,9 @@ import {
 import type { AnalyticsOptions } from './analytics.js';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
 import type { MediaPublisher, MediaPublisherOptions } from './media-publisher.js';
-import { CMAF_AUDIO_TRACK_ID, CMAF_VIDEO_TRACK_ID } from './media-publisher.js';
+import {
+  CMAF_AUDIO_TRACK_ID, CMAF_VIDEO_TRACK_ID, DEFAULT_AUDIO_FRAMES_PER_GROUP, parseAudioFramesPerGroup,
+} from './media-publisher.js';
 import {
   aacAudioSpecificConfig, buildAudioInit, buildVideoInit, MICROSECOND_TIMESCALE, opusHead,
 } from '../shared/browser/cmaf-mux.js';
@@ -171,6 +173,11 @@ const minGroupMs = Number.isFinite(minGroupParam) && minGroupParam >= 0 ? minGro
 /** `?groupBurst=1`: each video group, and the audio sent meanwhile, goes out at once when
  *  the next group starts. URL only. */
 const groupBurst = params.get('groupBurst') === '1';
+/** `?audioFramesPerGroup=N`: LOC and CMAF audio frames per group on subgroup streams, 1-100.
+ *  URL only. */
+const audioFramesParam = params.get('audioFramesPerGroup');
+const audioFramesPerGroup = (audioFramesParam !== null ? parseAudioFramesPerGroup(audioFramesParam) : null)
+  ?? DEFAULT_AUDIO_FRAMES_PER_GROUP;
 /** Dynamic groups in effect: asked for and draft-18. */
 let videoDynamicGroups = false;
 /** Parameter carrying a NEW_GROUP_REQUEST (§10.2.13). */
@@ -489,7 +496,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     const next = new URLSearchParams(saved ? '' : qs);
     const current = new URLSearchParams(window.location.search);
     for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'locmafVersion', 'analytics', 'analyticsCollector',
-      'analyticsNs', 'analyticsTrack', 'analyticsInterval', 'analyticsSets']) {
+      'analyticsNs', 'analyticsTrack', 'analyticsInterval', 'analyticsSets', 'audioFramesPerGroup']) {
       const value = current.get(key);
       if (value) next.set(key, value);
     }
@@ -1417,6 +1424,11 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       videoDynamicGroups = dynamicGroups && negotiatedDraft >= 18;
       if (dynamicGroups && !videoDynamicGroups) log(`Dynamic groups need draft 18 or later; off on draft-${negotiatedDraft}`);
       if (groupBurst) log(`Group burst: each ${describeKeyframes()} group is held and sent when the next starts`);
+      if (audioFramesParam !== null && parseAudioFramesPerGroup(audioFramesParam) === null) {
+        log(`audioFramesPerGroup=${audioFramesParam} ignored: not a whole number 1-100; `
+          + `using ${DEFAULT_AUDIO_FRAMES_PER_GROUP}`);
+      }
+      if (audio && packaging !== 'locmaf' && !audioOnDatagrams) log(`Audio: ${audioFramesPerGroup} frame${audioFramesPerGroup === 1 ? '' : 's'} per group`);
       log(`Congestion control: requested ${congestionControl ?? 'browser default'}, `
         + `browser applied ${transport.congestionControl ?? 'not reported'}`);
 
@@ -1485,6 +1497,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           onStatus: (track, message) => log(`${track}: ${message}`),
           onKeyframeNeeded: () => videoEncoder?.requestKeyframe(),
           minGroupMs,
+          audioFramesPerGroup,
           ...(groupBurst ? { groupBurst: { onLog: log } } : {}),
         },
         dynamicGroups: videoDynamicGroups,

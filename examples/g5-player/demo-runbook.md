@@ -52,7 +52,9 @@ parameter overrides a saved value
 | Advanced | dynamic groups, self-describing objects, LOC timescale, voice processing, H.264 Annex B, certificate hash, status overlay, verbose logging |
 
 URL only: `msf=draft-01` publishes an MSF-01 catalog, for players that do not read MSF-02
-(the default). `analytics=1` asks viewers for analytics (draft-marzot-moq-analytics): each G5
+(the default). `audioFramesPerGroup=N` sends N LOC or CMAF audio frames per group, one Object
+each (1-100, default 10; `1` gives every frame its own group). Datagram audio stays one frame
+per group, and LOCMAF audio groups follow video. `analytics=1` asks viewers for analytics (draft-marzot-moq-analytics): each G5
 player publishes a JSON Metric Report every 2 s on `<ns>/analytics/<reporter id>`, track
 `qoe`, over its own session, and the broadcaster reports its own sets on the same layout.
 With `analyticsCollector=URL` as well, the catalog names that collector (`connectionURI`):
