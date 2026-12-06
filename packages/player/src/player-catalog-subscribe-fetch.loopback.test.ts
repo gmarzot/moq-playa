@@ -24,15 +24,17 @@ const track = (name: string, role: 'video' | 'audio') => ({
         : { codec: 'opus', samplerate: 48000, channelConfig: '2', bitrate: 32_000 }),
 });
 const CATALOG = { version: 'draft-02', tracks: [track('video', 'video')] };
-const CATALOG_2 = { version: 'draft-02', tracks: [track('video', 'video'), track('audio', 'audio')] };
+const ADD_AUDIO = { deltaUpdate: [{ op: 'add', tracks: [track('audio', 'audio')] }] };
+const ADD_CAPTIONS = { deltaUpdate: [{ op: 'add', tracks: [{ name: 'captions', packaging: 'loc', renderGroup: 1, isLive: true, role: 'caption', codec: 'wvtt' }] }] };
 
 interface Server {
     conn: MoqtConnection;
     catalogAlias: bigint;
-    fetches: Array<{ requestId: bigint; fetchType: number; startGroup?: bigint }>;
+    fetches: Array<{ requestId: bigint; fetchType: number; startGroup?: bigint; endObject?: bigint }>;
 }
 
-function wireServer(server: MoqtConnection, opts: { largest?: boolean; refuseFetch?: boolean; sendOnSubscribe?: boolean }): Server {
+function wireServer(server: MoqtConnection, opts: { largest?: boolean; refuseFetch?: boolean; sendOnSubscribe?: boolean; deltaInGroup?: boolean }): Server {
+    const lastObject = opts.deltaInGroup ? 1n : 0n;
     const state: Server = { conn: server, catalogAlias: 40n, fetches: [] };
     let nextAlias = 41n;
     server.onSubscribe = (requestId, _ns, trackName) => {
@@ -43,22 +45,26 @@ function wireServer(server: MoqtConnection, opts: { largest?: boolean; refuseFet
                 return;
             }
             await server.acceptSubscribe(requestId, state.catalogAlias, opts.largest === false ? {} : {
-                parameters: new Map([[0x09n, [{ group: 5n, object: 0n }]]]) as never,
+                parameters: new Map([[0x09n, [{ group: 5n, object: lastObject }]]]) as never,
             });
             if (opts.sendOnSubscribe) await sendLive(state, 6n, CATALOG);
         })();
     };
     server.onFetch = (requestId, fetch) => {
         const f = fetch.fetch;
-        state.fetches.push({ requestId, fetchType: f.fetchType, ...(f.fetchType === 0x1 ? { startGroup: f.startLocation.group } : {}) });
+        state.fetches.push({ requestId, fetchType: f.fetchType,
+            ...(f.fetchType === 0x1 ? { startGroup: f.startLocation.group, endObject: f.endLocation.object } : {}) });
         void (async () => {
             if (opts.refuseFetch) {
                 await server.rejectFetch(requestId, 0x10n, 'not served');
                 return;
             }
-            await server.acceptFetch(requestId, { endLocation: { group: 5n, object: 1n } });
+            await server.acceptFetch(requestId, { endLocation: { group: 5n, object: lastObject + 1n } });
             const sid = await server.openFetchStream(requestId);
             await server.sendFetchObject(sid, { groupId: 5n, subgroupId: 0n, objectId: 0n, publisherPriority: 5, payload: enc(CATALOG) });
+            if (opts.deltaInGroup) {
+                await server.sendFetchObject(sid, { groupId: 5n, subgroupId: 0n, objectId: 1n, publisherPriority: 5, payload: enc(ADD_AUDIO) });
+            }
             await server.closeFetchStream(sid);
         })();
     };
@@ -102,12 +108,30 @@ describe("catalogBootstrap 'subscribe': fetch when the catalog is not re-sent", 
         expect(received).toEqual([]);
 
         await sleep(PAST_WAIT_MS);
-        expect(state.fetches).toEqual([{ requestId: state.fetches[0]!.requestId, fetchType: 0x1, startGroup: 5n }]);
+        expect(state.fetches).toEqual([{ requestId: state.fetches[0]!.requestId, fetchType: 0x1, startGroup: 5n, endObject: 0n }]);
         expect(received).toEqual([['video']]);
 
-        await sendLive(state, 6n, CATALOG_2);
+        // A delta needs the fetched catalog as its base.
+        await sendLive(state, 6n, ADD_AUDIO);
         await sleep(50);
         expect(updated).toEqual([['video', 'audio']]);
+        expect(fatal).toEqual([]);
+        expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
+    it('applies every object of the fetched group up to the Largest Location', async () => {
+        const { client, server, errors } = await connectedPair(18);
+        const state = wireServer(server as unknown as MoqtConnection, { deltaInGroup: true });
+        const { player, received, updated, fatal } = await startPlayer(client);
+
+        await sleep(PAST_WAIT_MS);
+        expect(state.fetches.map((f) => f.endObject)).toEqual([1n]);
+        expect(received).toEqual([['video', 'audio']]);
+
+        await sendLive(state, 6n, ADD_CAPTIONS);
+        await sleep(50);
+        expect(updated).toEqual([['video', 'audio', 'captions']]);
         expect(fatal).toEqual([]);
         expect(errors).toEqual([]);
         await player.destroy();
