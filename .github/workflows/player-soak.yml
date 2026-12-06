@@ -68,23 +68,27 @@ jobs:
       ladder: ${{ steps.cases.outputs.ladder }}
     steps:
       - uses: actions/checkout@v4
-      # A scheduled run is skipped when it starts outside 01:00-11:00 UTC, when moq-test
-      # runs jobs besides the standing streams or has a quiet window within the hour,
-      # or when the moq-test API can't be read.
+      # A scheduled run or PR smoke is skipped when moq-test has a quiet window within the
+      # hour or its API can't be read; a scheduled run also when it starts outside
+      # 01:00-11:00 UTC or moq-test runs jobs besides the standing streams.
       - id: guard
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || github.event_name == 'pull_request'
         env:
           MTT_API_KEY: ${{ secrets.MTT_API_KEY }}
+          EVENT: ${{ github.event_name }}
         run: |
-          skip() { echo "::notice::scheduled soak skipped: $1"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          skip() { echo "::notice::$EVENT soak skipped: $1"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
           hour=$((10#$(date -u +%H)))
-          if [ "$hour" -lt 1 ] || [ "$hour" -ge 11 ]; then
+          if [ "$EVENT" = schedule ] && { [ "$hour" -lt 1 ] || [ "$hour" -ge 11 ]; }; then
             skip "started $(date -u +%H:%M) UTC, outside 01:00-11:00"
           fi
           if [ -n "$MTT_API_KEY" ]; then
             api=https://moq-test.ci.openmoq.org/api/v1
             get() { curl -sf --max-time 20 -H "Authorization: Bearer $MTT_API_KEY" "$api/$1"; }
-            jobs=$(get 'jobs?active=true') || skip "moq-test jobs API unreachable"
+            jobs='{"jobs":[]}'
+            if [ "$EVENT" = schedule ]; then
+              jobs=$(get 'jobs?active=true') || skip "moq-test jobs API unreachable"
+            fi
             quiet=$(get 'quiet?horizon_min=60') || skip "moq-test quiet API unreachable"
             reason=$(JOBS="$jobs" QUIET="$quiet" node -e '
               try {
