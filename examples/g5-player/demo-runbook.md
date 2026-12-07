@@ -180,8 +180,8 @@ be down; check before a demo. Each carries video, audio and an MSF catalog.
 |---|---|---|
 | `openmoq/ffmpeg/artemis` | aiomoqt-relay, draft 18 | LOC, multitrack |
 | `openmoq/aiomoqt/mtt_00/artemis_directors/loc/h264/1080/30/aac/2` | aiomoqt-relay | LOC |
-| `openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2` | aiomoqt-relay | CMAF |
-| `openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2` | moqx-main (optional) | CMAF |
+| `openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2/msf/catalog/2000/10` | aiomoqt-relay | CMAF |
+| `openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2/msf/catalog/2000/10` | moqx-main (optional) | CMAF |
 
 Play with the relay given: `/g5-player/?url=https://aiomoqt-relay.marzresearch.net:4443/&ns=<namespace>&v=22`
 (`v=18` for moqx-main and for `openmoq/ffmpeg/artemis`). Without `url=` the
