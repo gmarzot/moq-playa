@@ -2306,7 +2306,7 @@ describe('PlaybackPipeline — stalled audio groups', () => {
         for (const a of held) a.atUs = Math.max(a.atUs, untilUs);
     }
 
-    function setup(initialCushionUs = 200_000) {
+    function setup(initialCushionUs = 200_000, maxBufferDepth = 100) {
         const clock = new MockClock();
         clock.set(START_US);
         const state = { cushionUs: initialCushionUs, raise: false };
@@ -2314,7 +2314,7 @@ describe('PlaybackPipeline — stalled audio groups', () => {
         const decoded: Array<{ frame: number; atUs: number }> = [];
         const pipeline = new PlaybackPipeline({
             mediaType: 'audio',
-            config: DEFAULT_CONFIG,
+            config: { ...DEFAULT_CONFIG, maxBufferDepth },
             clock,
             sync: new SyncController({ driftThresholdUs: DEFAULT_CONFIG.driftThresholdUs, dropThresholdUs: 100_000, clock }),
             onCommand: (cmd) => {
@@ -2387,6 +2387,22 @@ describe('PlaybackPipeline — stalled audio groups', () => {
         expect(s.frames()).toEqual([...range(0, 19), ...range(20, 30)]);
         const slotUs = 20 * FRAME_US + 200_000;
         expect(s.decoded.find(d => d.frame === 20)!.atUs).toBe(slotUs - 30_000);
+    });
+
+    it('stops waiting before a small buffer fills', () => {
+        const s = setup(2_000_000, 20);
+        s.run(stream(6, 10).filter(a => a.group !== 1 || a.object < 5));
+        expect(s.frames()).toEqual([...range(0, 15), ...range(20, 60)]);
+        // The tenth frame buffered behind the hole.
+        expect(s.decoded.find(d => d.frame === 20)!.atUs).toBe(29 * FRAME_US);
+    });
+
+    it('waits for a group that stalls after its first frame', () => {
+        const s = setup();
+        const arrivals = stream(4, 10);
+        stall(arrivals, 1, 1, 190_000);
+        s.run(arrivals);
+        expect(s.frames()).toEqual(range(0, 40));
     });
 
     it('does not wait when the group has ended', () => {

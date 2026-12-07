@@ -73,6 +73,7 @@ export class PlaybackPipeline {
     private readonly recovery: RecoveryController | undefined;
 
     private readonly buffer: JitterBuffer;
+    private readonly maxBufferDepth: number;
     private readonly gapDetector: GapDetector;
     private readonly decoderState: DecoderStateMachine;
 
@@ -207,6 +208,7 @@ export class PlaybackPipeline {
             : 0;
 
         this.buffer = new JitterBuffer(opts.config.maxBufferDepth);
+        this.maxBufferDepth = opts.config.maxBufferDepth;
         this.configuredGapTimeoutUs = opts.config.gapTimeoutUs;
         this.gapDetector = new GapDetector({
             gapTimeoutUs: opts.config.gapTimeoutUs,
@@ -789,8 +791,9 @@ export class PlaybackPipeline {
         return 2n * (nextUs - missingUs) > this.audioFrameUs ? { missingUs, nextUs } : null;
     }
 
-    /** The missing frame's slot is still ahead, and waiting does not make the next group late. */
+    /** The missing frame's slot is still ahead, and waiting neither makes the next group late nor fills the buffer. */
     private canStillPlay(hole: { missingUs: bigint; nextUs: bigint }): boolean {
+        if (this.buffer.size * 2 >= this.maxBufferDepth) return false;
         const missing = this.sync.computeAudioRenderTime(hole.missingUs);
         const next = this.sync.computeAudioRenderTime(hole.nextUs);
         if (missing === null || next === null) return false;
