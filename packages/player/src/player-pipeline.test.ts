@@ -1007,6 +1007,47 @@ describe('createPipelines — LOC cushion cap by requested congestion control', 
     expect(lastUs).toBeGreaterThanOrEqual(200_000);
   });
 
+  describe('audio that arrives after its group was left', () => {
+    const FRAME_US = 20_000;
+
+    /** 5 s of 10-frame audio groups; the second half of group 20 arrives 300 ms late. */
+    function stalledTail(overrides: Partial<MoqtPlayerConfig>) {
+      const s = session(overrides);
+      const audio = s.result.audioPipeline!;
+      audio.configure(new Uint8Array([1]));
+      const push = (frame: number) => audio.pushObject({
+        kind: 'data', trackAlias: varint(1), groupId: varint(Math.floor(frame / 10)), subgroupId: varint(0),
+        objectId: varint(frame % 10), publisherPriority: 128, extensions: undefined, payload: new Uint8Array([1]),
+      }, { captureTimestamp: 1_000_000n + BigInt(frame * FRAME_US) });
+      for (let frame = 0; frame < 250; frame++) {
+        s.at(100_000 + frame * FRAME_US);
+        if (frame < 205 || frame >= 210) push(frame);
+        if (frame === 220) for (let f = 205; f < 210; f++) push(f);
+        audio.tick();
+        if (frame % 5 === 0) s.frame(1_000_000 + frame * FRAME_US);
+      }
+      return { ...s, drops: audio.lateAudioDrops };
+    }
+
+    it.each([
+      ['smooth', { latencyMode: 'smooth', smoothFloorMs: 200 }],
+      ['live', {}],
+    ] as const)('%s: raises the cushion by its lateness and realigns audio', (_mode, overrides) => {
+      const s = stalledTail(overrides);
+      expect(s.drops).toBe(5);
+      // Due 300 ms earlier, against a 200 ms cushion.
+      expect(s.cushionUs()).toBe(200_000 + 100_000 + SMOOTH_MARGIN_US);
+      expect(s.realigns()).toBe(1);
+    });
+
+    it('low latency: the cushion stays', () => {
+      const s = stalledTail(cc('low-latency'));
+      expect(s.drops).toBe(5);
+      expect(s.cushionUs()).toBe(200_000);
+      expect(s.realigns()).toBe(0);
+    });
+  });
+
   it('live: a later, larger lateness raises a held cushion again', () => {
     const s = session({});
     s.anchor();

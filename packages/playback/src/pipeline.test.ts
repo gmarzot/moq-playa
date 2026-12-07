@@ -2283,3 +2283,191 @@ describe('PlaybackPipeline — LOC-04 Audio Config', () => {
         expect(commands.filter(c => c.type === 'configure')).toHaveLength(0);
     });
 });
+
+describe('PlaybackPipeline — stalled audio groups', () => {
+    const FRAME_US = 20_000;
+    const TICK_US = 5_000;
+    const START_US = 10_000_000;
+    const C0 = 1_000_000_000n;
+
+    interface Arrival { group: number; object: number; frame: number; atUs: number; end?: boolean }
+
+    /** `groups` groups of `perGroup` frames, each arriving as it is captured. */
+    function stream(groups: number, perGroup: number): Arrival[] {
+        return Array.from({ length: groups * perGroup }, (_, frame) => ({
+            group: Math.floor(frame / perGroup), object: frame % perGroup, frame, atUs: frame * FRAME_US,
+        }));
+    }
+
+    /** Frames from `object` on of `group` arrive no sooner than `stallUs` after the first of them was due. */
+    function stall(arrivals: Arrival[], group: number, object: number, stallUs: number): void {
+        const held = arrivals.filter(a => a.group === group && a.object >= object);
+        const untilUs = held[0]!.atUs + stallUs;
+        for (const a of held) a.atUs = Math.max(a.atUs, untilUs);
+    }
+
+    function setup(initialCushionUs = 200_000, maxBufferDepth = 100) {
+        const clock = new MockClock();
+        clock.set(START_US);
+        const state = { cushionUs: initialCushionUs, raise: false };
+        const late: number[] = [];
+        const decoded: Array<{ frame: number; atUs: number }> = [];
+        const pipeline = new PlaybackPipeline({
+            mediaType: 'audio',
+            config: { ...DEFAULT_CONFIG, maxBufferDepth },
+            clock,
+            sync: new SyncController({ driftThresholdUs: DEFAULT_CONFIG.driftThresholdUs, dropThresholdUs: 100_000, clock }),
+            onCommand: (cmd) => {
+                if (cmd.type !== 'decode_audio') return;
+                decoded.push({ frame: (Number(cmd.chunk.timestamp) - Number(C0)) / FRAME_US, atUs: clock.now() - START_US });
+            },
+            onEvent: () => {},
+            getPlaybackDelayUs: () => 2_000_000,
+            getCushionUs: () => state.cushionUs,
+            onLateAudio: (slackUs) => {
+                late.push(slackUs);
+                if (state.raise) state.cushionUs += 50_000 - slackUs;
+            },
+        });
+        pipeline.configure(new Uint8Array([1]));
+        const run = (arrivals: Arrival[]) => {
+            const queue = [...arrivals].sort((a, b) => a.atUs - b.atUs || a.frame - b.frame);
+            const endUs = queue.at(-1)!.atUs + 1_000_000;
+            for (let t = clock.now() - START_US; t <= endUs; t += TICK_US) {
+                clock.set(START_US + t);
+                while (queue.length > 0 && queue[0]!.atUs <= t) {
+                    const a = queue.shift()!;
+                    if (a.end) pipeline.pushObject(makeGap(a.group, a.object, ObjectStatus.END_OF_GROUP));
+                    else pipeline.pushObject(makeData(a.group, a.object), audioHeaders(C0 + BigInt(a.frame * FRAME_US)));
+                }
+                pipeline.tick();
+            }
+        };
+        return { pipeline, state, late, decoded, run, frames: () => decoded.map(d => d.frame) };
+    }
+    const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
+
+    it('plays a tail that arrives after the next group started but before its slot', () => {
+        const s = setup();
+        const arrivals = stream(4, 10);
+        stall(arrivals, 1, 5, 160_000);
+        s.run(arrivals);
+        expect(s.frames()).toEqual(range(0, 40));
+        expect(s.late).toEqual([]);
+        expect(s.pipeline.lateAudioDrops).toBe(0);
+    });
+
+    it('moves on at the missing frame\'s slot, then drops the tail and reports how late it came', () => {
+        const s = setup();
+        const arrivals = stream(5, 10);
+        stall(arrivals, 1, 5, 300_000);
+        s.run(arrivals);
+        expect(s.frames()).toEqual([...range(0, 15), ...range(20, 50)]);
+        // Frame 15 was due at 300 ms and plays 200 ms later.
+        expect(s.decoded.find(d => d.frame === 20)!.atUs).toBe(500_000);
+        expect(s.late[0]).toBe(-100_000);
+        expect(s.pipeline.lateAudioDrops).toBe(5);
+    });
+
+    it('loses a tail once; with the cushion raised, the same stall loses nothing', () => {
+        const s = setup();
+        s.state.raise = true;
+        const arrivals = stream(20, 10);
+        stall(arrivals, 1, 5, 300_000);
+        stall(arrivals, 11, 5, 300_000);
+        s.run(arrivals);
+        expect(s.frames()).toEqual([...range(0, 15), ...range(20, 200)]);
+        expect(s.late).toEqual([-100_000]);
+        expect(s.state.cushionUs).toBe(350_000);
+    });
+
+    it('releases the next group in time for its own slot when one frame is lost', () => {
+        const s = setup();
+        s.run(stream(3, 10).filter(a => a.frame !== 19));
+        expect(s.frames()).toEqual([...range(0, 19), ...range(20, 30)]);
+        const slotUs = 20 * FRAME_US + 200_000;
+        expect(s.decoded.find(d => d.frame === 20)!.atUs).toBe(slotUs - 30_000);
+    });
+
+    it('stops waiting before a small buffer fills', () => {
+        const s = setup(2_000_000, 20);
+        s.run(stream(6, 10).filter(a => a.group !== 1 || a.object < 5));
+        expect(s.frames()).toEqual([...range(0, 15), ...range(20, 60)]);
+        // The tenth frame buffered behind the hole.
+        expect(s.decoded.find(d => d.frame === 20)!.atUs).toBe(29 * FRAME_US);
+    });
+
+    it('waits for a group that stalls after its first frame', () => {
+        const s = setup();
+        const arrivals = stream(4, 10);
+        stall(arrivals, 1, 1, 190_000);
+        s.run(arrivals);
+        expect(s.frames()).toEqual(range(0, 40));
+    });
+
+    it('does not wait when the group has ended', () => {
+        const s = setup();
+        const arrivals = stream(3, 10).filter(a => a.group !== 1 || a.object < 5);
+        arrivals.push({ group: 1, object: 5, frame: 15, atUs: 14 * FRAME_US, end: true });
+        s.run(arrivals);
+        expect(s.frames()).toEqual([...range(0, 15), ...range(20, 30)]);
+        expect(s.decoded.find(d => d.frame === 20)!.atUs).toBe(20 * FRAME_US);
+    });
+
+    it('never waits without a hole in capture time, however short the group', () => {
+        const s = setup();
+        const arrivals = stream(1, 40).map(a => a.frame < 10 ? a
+            : a.frame < 13 ? { ...a, group: 1, object: a.frame - 10 }
+                : { ...a, group: 2, object: a.frame - 13 });
+        s.run(arrivals);
+        expect(s.decoded.map(d => d.atUs)).toEqual(range(0, 40).map(f => f * FRAME_US));
+    });
+
+    it.each(['from the start', 'after longer groups'])('one-frame groups do not wait or report, %s', (when) => {
+        const s = setup();
+        const lead = when === 'from the start' ? 0 : 10;
+        const arrivals = stream(1, 40).map(a => a.frame < lead ? a
+            : { ...a, group: a.frame - lead + (lead ? 1 : 0), object: 0 });
+        // Captured after a pause: consecutive groups, but a hole in capture time.
+        for (const a of arrivals) if (a.frame >= 20) { a.frame += 5; a.atUs += 5 * FRAME_US; }
+        s.run(arrivals);
+        expect(s.decoded.map(d => d.atUs)).toEqual(arrivals.map(a => a.atUs));
+        expect(s.late).toEqual([]);
+
+        const stalled = setup();
+        const held = stream(40, 1);
+        stall(held, 20, 0, 400_000);
+        stalled.run(held);
+        expect(stalled.late).toEqual([]);
+        expect(stalled.pipeline.lateAudioDrops).toBe(0);
+    });
+
+    it('reports a whole group that arrives after it was skipped', () => {
+        const s = setup();
+        const arrivals = stream(6, 10);
+        stall(arrivals, 2, 0, 450_000);
+        s.run(arrivals);
+        expect(s.frames()).toEqual([...range(0, 20), ...range(30, 60)]);
+        expect(s.late[0]).toBe(-250_000);
+        expect(s.pipeline.lateAudioDrops).toBe(10);
+    });
+
+    it('does not report a frame later than the drop limit', () => {
+        const s = setup();
+        const arrivals = stream(5, 10);
+        stall(arrivals, 1, 9, 2_500_000);
+        s.run(arrivals);
+        expect(s.late).toEqual([]);
+        expect(s.pipeline.lateAudioDrops).toBe(1);
+    });
+
+    it.each(['reset', 'track switch'])('a %s forgets the groups it left', (kind) => {
+        const s = setup();
+        s.run(stream(3, 10).filter(a => a.group !== 1 || a.object < 5));
+        if (kind === 'reset') s.pipeline.reset(10n);
+        else s.pipeline.resetForTrackSwitch(10n);
+        s.pipeline.pushObject(makeData(1, 5), audioHeaders(C0 + BigInt(15 * FRAME_US)));
+        expect(s.late).toEqual([]);
+        expect(s.pipeline.lateAudioDrops).toBe(0);
+    });
+});

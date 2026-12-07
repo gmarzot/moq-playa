@@ -547,6 +547,9 @@ export function createPipelines(
       // The cushion the dispatcher adds to audio render times (peek only).
       // An armed hold drops before decode only audio late past its ceiling; the rest raises the cushion.
       getPlaybackDelayUs: () => playout?.armedCeilingUs ?? playout?.cushion.currentUs ?? cushionUs(),
+      getCushionUs: () => playout?.cushion.currentUs ?? cushionUs(),
+      // Audio dropped with its group raises the cushion like audio decoded late.
+      onLateAudio: (slackUs) => { if (playout?.raisesOnLate) playout.noteSlack(slackUs); },
     });
   }
 
