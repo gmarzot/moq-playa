@@ -6234,10 +6234,11 @@ export class MoqtPlayer {
 
   /** The player's metric sets: session, transport, inbound tracks and media, playback, and environment when asked for. */
   private async collectMetricSets(now: number, conn: MoqtConnection, probes: ReportProbes): Promise<MetricSet[]> {
+    const transport = await conn.getTransportStats();
     const stats = this.stats;
     const sets: MetricSet[] = [
       sessionSet('S1', now, {
-        transportId: 'T1',
+        ...(transport ? { transportId: 'T1' } : {}),
         draftVersion: conn.draftVersion,
         ...(this.transportBinding !== undefined ? { binding: this.transportBinding } : {}),
         state: 'established',
@@ -6245,7 +6246,6 @@ export class MoqtPlayer {
         sessionUid: conn.sessionUid,
       }),
     ];
-    const transport = await conn.getTransportStats();
     if (transport) sets.push(transportSet('T1', 'S1', now, transport, probes.lost));
 
     const playing: Array<{ name: string; kind: 'video' | 'audio' }> = [];

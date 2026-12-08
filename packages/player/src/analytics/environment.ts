@@ -51,10 +51,17 @@ export class EnvironmentMonitor {
   private longTasks: LongTaskObserver | null = null;
   private pressure: PressureObserverInstance | null = null;
   private blockedMs = 0;
-  private cpuPressure: string | undefined;
+  private cpuPressure: { readonly state: string; readonly atMs: number } | null = null;
+  /** Records come every sample interval, changed or not, but only while the page may observe, such as with focus. */
+  private readonly pressureStaleMs: number;
 
   /** @param intervalMs How often the CPU pressure is sampled: the report interval. */
-  constructor(intervalMs: number, private readonly scope: EnvironmentScope = globalThis as unknown as EnvironmentScope) {
+  constructor(
+    intervalMs: number,
+    private readonly scope: EnvironmentScope = globalThis as unknown as EnvironmentScope,
+    private readonly now: () => number = Date.now,
+  ) {
+    this.pressureStaleMs = 2 * Math.max(intervalMs, 1000);
     const Tasks = scope.PerformanceObserver;
     if (Tasks?.supportedEntryTypes?.includes('longtask')) {
       try {
@@ -66,27 +73,29 @@ export class EnvironmentMonitor {
     const Pressure = scope.PressureObserver;
     if (Pressure) {
       try {
-        const observer = new Pressure((records) => { this.cpuPressure = records[records.length - 1]?.state; });
+        const observer = new Pressure((records) => {
+          const state = records[records.length - 1]?.state;
+          this.cpuPressure = state !== undefined && CPU_PRESSURE.includes(state) ? { state, atMs: this.now() } : null;
+        });
         this.pressure = observer;
         observer.observe('cpu', { sampleInterval: intervalMs }).catch(() => { /* not allowed or no sensor */ });
       } catch { /* not observable here */ }
     }
   }
 
-  /** The set at `now`; members the browser does not offer are left out. */
-  sample(id: string, now: number): MetricSet {
+  /** The set at `timestamp`; members the browser does not offer are left out. */
+  sample(id: string, timestamp: number): MetricSet {
     if (this.longTasks) this.addBlocked(this.longTasks.takeRecords());
     const visibility = this.scope.document?.visibilityState;
     const net = this.scope.navigator?.connection;
-    return metricSet('environment', id, now, {
+    const pressure = this.cpuPressure;
+    return metricSet('environment', id, timestamp, {
       visible: visibility !== undefined ? visibility === 'visible' : undefined,
       networkType: net?.type !== undefined ? NETWORK_TYPES[net.type] : undefined,
       downlinkEstimate: net?.downlink !== undefined ? Math.round(net.downlink * 1e6) : undefined,
       networkRttEstimate: net?.rtt !== undefined ? net.rtt / 1000 : undefined,
       saveData: net?.saveData,
-      // A hidden page gets no updates.
-      cpuPressure: visibility !== 'hidden' && this.cpuPressure !== undefined && CPU_PRESSURE.includes(this.cpuPressure)
-        ? this.cpuPressure : undefined,
+      cpuPressure: pressure && this.now() - pressure.atMs <= this.pressureStaleMs ? pressure.state : undefined,
       blockedTime: this.longTasks ? this.blockedMs / 1000 : undefined,
     });
   }

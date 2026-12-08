@@ -138,7 +138,8 @@ export class BroadcastMetrics {
   sets(s: BroadcastSample): MetricSet[] {
     const sets: MetricSet[] = [
       sessionSet('S1', s.now, {
-        transportId: 'T1', draftVersion: s.draftVersion, binding: 'webtransport', state: 'established', sessionUid: s.sessionUid,
+        ...(s.transport ? { transportId: 'T1' } : {}),
+        draftVersion: s.draftVersion, binding: 'webtransport', state: 'established', sessionUid: s.sessionUid,
       }),
     ];
     if (s.transport) sets.push(transportSet('T1', 'S1', s.now, s.transport, this.lost));

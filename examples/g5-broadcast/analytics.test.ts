@@ -113,7 +113,10 @@ describe('BroadcastMetrics', () => {
   });
 
   it('reports only the session and transport before the publisher has counters', () => {
-    expect(new BroadcastMetrics().sets({ ...sample(1, 1), counters: null, transport: null }).map((s) => s.type)).toEqual(['session']);
+    const sets = new BroadcastMetrics().sets({ ...sample(1, 1), counters: null, transport: null });
+    expect(sets.map((s) => s.type)).toEqual(['session']);
+    expect(sets[0]).not.toHaveProperty('transportId');
+    expect(new BroadcastMetrics().sets(sample(1, 1))[0]).toMatchObject({ transportId: 'T1' });
   });
 });
 

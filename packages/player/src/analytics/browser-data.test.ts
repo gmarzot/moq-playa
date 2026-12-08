@@ -131,14 +131,24 @@ describe('EnvironmentMonitor', () => {
     expect(h.disconnected).toBe(2);
   });
 
-  it('reports a hidden page, without a CPU pressure that is no longer updated', () => {
-    const { h, scope } = fullScope();
+  it('reports a hidden page', () => {
+    const { scope } = fullScope();
     const m = new EnvironmentMonitor(2000, asScope(scope));
-    h.pressure('fair');
     scope.document.visibilityState = 'hidden';
-    const set = m.sample('E1', 9);
-    expect(set).toMatchObject({ visible: false });
-    expect(set).not.toHaveProperty('cpuPressure');
+    expect(m.sample('E1', 9)).toMatchObject({ visible: false });
+  });
+
+  it('leaves out a CPU pressure whose records stopped, and reports it again when they resume', () => {
+    const { h, scope } = fullScope();
+    let now = 0;
+    const m = new EnvironmentMonitor(2000, asScope(scope), () => now);
+    h.pressure('fair');
+    now = 4000;
+    expect(m.sample('E1', now)).toMatchObject({ visible: true, cpuPressure: 'fair' });
+    now = 4001;
+    expect(m.sample('E1', now)).not.toHaveProperty('cpuPressure');
+    h.pressure('fair');
+    expect(m.sample('E1', now)).toMatchObject({ cpuPressure: 'fair' });
   });
 
   it.each([['none', undefined], ['unknown', undefined], ['bluetooth', 'other'], ['ethernet', 'ethernet'], ['future', undefined]])(
