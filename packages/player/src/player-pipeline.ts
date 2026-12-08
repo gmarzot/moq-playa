@@ -9,7 +9,7 @@
  * @module
  */
 
-import { PlaybackPipeline, SyncController, DefaultRecoveryController } from '@openmoq/playback';
+import { PlaybackPipeline, SyncController, DefaultRecoveryController, DEFAULT_TOLERANCE_CONFIG } from '@openmoq/playback';
 import type {
   ClockSource,
   DecoderCommand,
@@ -449,9 +449,13 @@ export function createPipelines(
   // scheduling. Gap detection continues to use the raw value.
   const hasLoc = (trackInfo.video !== undefined && !hasCmafVideo)
     || (trackInfo.audio !== undefined && !hasCmafAudio);
+  // A join's backlog arrives in a burst: the jitter estimate counts again once its window holds live frames only.
+  let framesSinceJoin = Infinity;
+  const jitterUs = (): number => (syncController.videoJoining || framesSinceJoin < DEFAULT_TOLERANCE_CONFIG.slidingWindowSize
+    ? 0 : videoPipeline?.effectiveGapTimeoutUs ?? 0);
   const playout = hasLoc
     ? new LocPlayout(config, trackInfo.targetLatencyMs, handshakeRttMs, clock,
-      () => videoPipeline?.effectiveGapTimeoutUs ?? 0, () => audioOutput?.realign?.())
+      jitterUs, () => audioOutput?.realign?.())
     : null;
   /** The cushion in force; without LOC media, the static floor. */
   const cushionUs = (): number => playout?.cushionUs()
@@ -495,6 +499,7 @@ export function createPipelines(
         const timing = syncController.computeVideoRenderTime(captureTimestampUs, playbackDelayUs);
         if (!timing) return clock.now() + playbackDelayUs; // safety: shouldn't happen
         // A join's backlog is shown as it decodes; its lateness is not the network's.
+        framesSinceJoin = syncController.videoJoining ? 0 : framesSinceJoin + 1;
         if (syncController.videoJoining) return timing.renderTimeUs + playbackDelayUs;
         // Frames held for the sync reference waited on the player, not the network.
         if (playout?.raisesOnLate && !fromHoldQueue) {

@@ -1164,21 +1164,41 @@ describe('createPipelines — LOC cushion cap by requested congestion control', 
     }
   });
 
-  it('a join on a slow link does not raise the cushion while it catches up', () => {
+  it('neither the lateness nor the jitter of a join on a slow link raises the cushion', () => {
     for (const overrides of [{}, { latencyMode: 'smooth' as const, smoothFloorMs: 0 }]) {
-      const s = session(overrides);
+      const s = session(overrides, () => 2_000_000);
       s.anchor();
       s.result.syncController.onVideoJoin();
       const cushion = s.schedule();
-      // 1 s behind, at 1.2x real time: in step after 4 s, past the startup grace.
-      for (let t = 0; t < 6_000_000; t += 27_778) {
+      expect(cushion).toBe(200_000);
+      // 1 s behind, at 1.2x real time: in step after 5 s, past the startup grace.
+      let joinedUs = 0;
+      for (let t = 0; t < 6_000_000 && s.result.syncController.videoJoining; t += 27_778) {
         s.at(100_000 + t);
-        const capture = 1_000_000 - 1_000_000 - cushion + Math.min(1.2 * t, t + 1_000_000);
-        s.frame(Math.round(capture));
+        s.frame(Math.round(-cushion + 1.2 * t));
         expect(s.cushionUs()).toBe(cushion);
+        joinedUs = t;
       }
-      expect(s.result.syncController.videoJoining).toBe(false);
+      expect(joinedUs).toBeGreaterThan(4_900_000);
+      expect(joinedUs).toBeLessThan(5_100_000);
     }
+  });
+
+  it('the jitter estimate counts again once its window holds live frames only', () => {
+    const s = session({}, () => 2_000_000);
+    s.anchor();
+    s.result.syncController.onVideoJoin();
+    const cushion = s.schedule();
+    s.at(200_000);
+    s.frame(500_000);
+    const live = (i: number) => {
+      s.at(200_000 + i * 33_333);
+      s.frame(1_100_000 + i * 33_333);
+      return s.cushionUs();
+    };
+    for (let i = 0; i < 128; i++) expect(live(i)).toBe(cushion);
+    live(128);
+    expect(live(129)).toBeGreaterThan(cushion);
   });
 
   it('a join that stops gaining on audio raises the cushion like other late video', () => {
