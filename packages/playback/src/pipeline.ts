@@ -681,17 +681,9 @@ export class PlaybackPipeline {
         if (this.mediaType === 'video' && this.activeGroupWaitStartUs !== null) {
             const elapsed = this.clock.now() - this.activeGroupWaitStartUs;
             if (elapsed > this.gapDetector.gapTimeoutUs) {
-                const nextGroupId = this.lastConsumedGroupId + 1n;
-                this.onEvent({
-                    type: 'partial_group_abandoned',
-                    fromGroupId: this.lastConsumedGroupId,
-                    toGroupId: nextGroupId,
-                    reason: 'intra-group timeout',
-                } as PlaybackEvent);
-                this.endedGroups.add(this.lastConsumedGroupId);
+                this.abandonCurrentGroup('intra-group timeout');
                 const decision = this.decoderState.notifyGap();
                 this.emitFsmDecision(decision);
-                this.activeGroupWaitStartUs = null;
             }
         }
 
@@ -739,6 +731,8 @@ export class PlaybackPipeline {
                     if (hole) this.leaveAudioGroups(top.groupId);
                     else if (this.nextExpectedObjectId === 1n) this.audioFrameUs = null;
                 }
+                if (this.mediaType === 'video' && top.objectId > 0n
+                    && this.missingVideoMayArrive(top.groupId, true)) break;
                 this.activeGroupWaitStartUs = null;
                 this.endedGroups.delete(this.lastConsumedGroupId);
             }
@@ -760,6 +754,8 @@ export class PlaybackPipeline {
                 this.discardBefore(top.groupId + 1n);
                 this.lastConsumedGroupId = top.groupId;
                 this.nextExpectedObjectId = 0n;
+                // What is left is a later group: it need not wait for this one.
+                if (this.buffer.size > 0 && !this.endedGroups.has(top.groupId)) this.abandonCurrentGroup('missing frame');
                 // Let decoder know it needs a fresh keyframe
                 const decision = this.decoderState.notifyGap();
                 this.emitFsmDecision(decision);
@@ -785,6 +781,18 @@ export class PlaybackPipeline {
     }
 
     // ─── Internal ───────────────────────────────────────────────────
+
+    /** Let the next group start although the current one did not end. */
+    private abandonCurrentGroup(reason: string): void {
+        this.onEvent({
+            type: 'partial_group_abandoned',
+            fromGroupId: this.lastConsumedGroupId,
+            toGroupId: this.lastConsumedGroupId + 1n,
+            reason,
+        } as PlaybackEvent);
+        this.endedGroups.add(this.lastConsumedGroupId);
+        this.activeGroupWaitStartUs = null;
+    }
 
     /**
      * Whether to wait for the frames missing before the buffered ones of `groupId`:

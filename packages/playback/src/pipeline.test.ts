@@ -1902,6 +1902,34 @@ describe('PlaybackPipeline', () => {
             expect(decoded()).toEqual(['1:0']);
         });
 
+        it('keeps a later group whose live frames overtake its head', () => {
+            const { pipeline, push, tick, decoded, count } = setup();
+            push(0, 0, 1);
+            pipeline.pushObject(makeGap(0, 2, ObjectStatus.END_OF_GROUP));
+            tick();
+            push(1, 2);
+            tick();
+            tick();
+            push(1, 0, 1);
+            tick();
+            expect(decoded()).toEqual(['0:0', '0:1', '1:0', '1:1', '1:2']);
+            expect(count('partial_group_abandoned')).toBe(0);
+        });
+
+        it('skips a later group without a head as soon as the next one can start', () => {
+            const { pipeline, push, tick, decoded, count } = setup();
+            push(0, 0);
+            pipeline.pushObject(makeGap(0, 1, ObjectStatus.END_OF_GROUP));
+            tick();
+            push(1, 2);
+            tick();
+            push(2, 0);
+            tick();
+            tick();
+            expect(decoded()).toEqual(['0:0', '2:0']);
+            expect(count('partial_group_abandoned')).toBe(1);
+        });
+
         it('drops headless frames at the gap timeout', () => {
             const { pipeline, push, tick, decoded } = setup();
             push(0, 5, 6);
