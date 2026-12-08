@@ -1191,6 +1191,8 @@ export class PlaybackPipeline {
                 mediaType: this.mediaType,
                 reason: (decision as any).reason ?? 'gap',
             });
+            // The emptied decoder has no output left to clear the throttle.
+            this._throttled = false;
         } else if (decision.action === 'flush') {
             this.onCommand({
                 type: 'flush',

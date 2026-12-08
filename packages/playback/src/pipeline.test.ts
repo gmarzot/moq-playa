@@ -1042,6 +1042,37 @@ describe('PlaybackPipeline', () => {
             expect(skipEvt).toBeDefined();
         });
 
+        it('decodes again after a gap skip resets a throttled decoder', () => {
+            const clock = new MockClock();
+            clock.set(5_000_000);
+            const { pipeline, commands, sync } = createPipeline({ mediaType: 'video', clock });
+            sync.setAudioReference(1_000_000_000n);
+
+            pipeline.pushObject(
+                makeData(0, 0),
+                videoHeaders(1_000_000_000n, true, new Uint8Array([0x01])),
+            );
+            pipeline.tick();
+
+            // Group 1 is missing, and the decoder is behind.
+            pipeline.pushObject(
+                makeData(2, 0),
+                videoHeaders(1_000_100_000n, true, new Uint8Array([0x01])),
+            );
+            pipeline.handleFeedback({
+                type: 'queue_pressure', mediaType: 'video', depth: 10, maxRecommended: 8,
+            });
+            commands.length = 0;
+
+            clock.advance(250_000);
+            pipeline.tick();
+            expect(commands.some(c => c.type === 'reset')).toBe(true);
+
+            // The emptied decoder outputs nothing, so no feedback follows.
+            pipeline.tick();
+            expect(commands.filter(c => c.type === 'decode_video')).toHaveLength(1);
+        });
+
         it('routes decode_error to RecoveryController', () => {
             const clock = new MockClock();
             clock.set(5_000_000);
