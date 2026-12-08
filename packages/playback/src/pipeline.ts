@@ -1143,11 +1143,10 @@ export class PlaybackPipeline {
             const decision = this.decoderState.processVideoChunk(chunk, marking);
 
             // Detect live join: NEEDS_KEYFRAME → DECODING (first keyframe decoded)
-            // Apply video join re-anchor to prevent startup stutter.
+            // Video catches up with the audio clock from here.
             if (prevState === 'needs_keyframe' && this.decoderState.state === 'decoding'
                 && headers.captureTimestamp !== undefined) {
-                this.sync.onVideoJoin(headers.captureTimestamp);
-                // Recompute render time with the offset applied
+                this.sync.onVideoJoin();
                 const recomputed = this.sync.computeVideoRenderTime(headers.captureTimestamp);
                 if (recomputed) {
                     renderTimeUs = recomputed.renderTimeUs;

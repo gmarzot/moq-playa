@@ -492,8 +492,10 @@ export function createPipelines(
         // Sync reference is guaranteed here — CommandDispatcher holds frames
         // until hasSyncReference() returns true, so this callback only fires
         // after the reference is established. No speculative fallback needed.
-        const timing = syncController.computeVideoRenderTime(captureTimestampUs);
+        const timing = syncController.computeVideoRenderTime(captureTimestampUs, playbackDelayUs);
         if (!timing) return clock.now() + playbackDelayUs; // safety: shouldn't happen
+        // A join's backlog is shown as it decodes; its lateness is not the network's.
+        if (syncController.videoJoining) return timing.renderTimeUs + playbackDelayUs;
         // Frames held for the sync reference waited on the player, not the network.
         if (playout?.raisesOnLate && !fromHoldQueue) {
           playbackDelayUs = playout!.noteSlack(timing.renderTimeUs + playbackDelayUs - clock.now());

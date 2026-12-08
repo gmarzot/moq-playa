@@ -114,17 +114,16 @@ export class SyncController {
     private static readonly MAX_LOWER_STEP_US = 20_000;
 
     /**
-     * Video join offset — shifts video render times forward during live join.
-     *
-     * When joining a live stream, video starts from the GOP boundary
-     * (which has an older CaptureTimestamp than the current audio).
-     * This offset shifts video render times forward so the first frames
-     * render in the future instead of the past, preventing startup stutter.
-     *
-     * Snaps to zero when the video timeline catches up to the audio live edge.
-     * Audio render times are unaffected.
+     * A live join starts at the group's first frame, behind the audio clock.
+     * While set, video frames are due at once; audio render times are unaffected.
      */
-    private _videoJoinOffsetUs = 0;
+    private _videoJoining = false;
+    /** Lowest lag of the current check window, the window before's, and when this one started. */
+    private joinLag: { sinceUs: number; lowUs: number; beforeUs: number } | null = null;
+
+    /** How often a join must have gained on the audio clock, and by how much. */
+    private static readonly JOIN_CHECK_US = 1_000_000;
+    private static readonly JOIN_MIN_GAIN_US = 100_000;
 
     // ── Catch-up state ─────────────────────────────────────────
     private readonly wallClock: WallClockSource;
@@ -180,10 +179,10 @@ export class SyncController {
     /**
      * Whether PRESENTATION SCHEDULE drift exceeds the threshold.
      *
-     * Deliberately has NO live-join suppression. The exact queued schedule
-     * already contains the join offset, so missing that schedule during a join
-     * is a real miss. (The legacy PTS-era metric needed the suppression because
-     * the offset itself showed up as drift; see {@link needsResync}.)
+     * Deliberately has NO live-join suppression. A joining frame is scheduled
+     * for the time it was queued, so missing that is a real miss. (The legacy
+     * PTS-era metric needs the suppression because the join lag itself shows up
+     * as drift; see {@link needsResync}.)
      */
     get presentationDriftExceeded(): boolean {
         return Math.abs(this._currentDriftUs) >= this._driftThresholdUs;
@@ -196,8 +195,8 @@ export class SyncController {
      */
     get needsResync(): boolean {
         // Suppress during video join — under the LEGACY PTS-anchored metric the
-        // offset itself appeared as drift.
-        if (this._videoJoinOffsetUs > 0) return false;
+        // lag itself appears as drift.
+        if (this._videoJoining) return false;
         return Math.abs(this._currentDriftUs) >= this._driftThresholdUs;
     }
 
@@ -289,68 +288,47 @@ export class SyncController {
         this._currentDriftUs = 0;
     }
 
-    /** Current video join offset in microseconds. 0 = no offset active. */
-    get videoJoinOffsetUs(): number {
-        return this._videoJoinOffsetUs;
+    /** Whether video is still catching up with the audio clock after a live join. */
+    get videoJoining(): boolean {
+        return this._videoJoining;
+    }
+
+    /** The first keyframe of a live join goes to the decoder: video catches up from here. */
+    onVideoJoin(): void {
+        this._videoJoining = true;
+        this.joinLag = null;
     }
 
     /**
-     * Apply video join re-anchor for live stream join.
-     *
-     * Called when the first video keyframe is decoded after a live join.
-     * Computes an offset that shifts video render times forward so the
-     * first frame renders at `now + cushion` instead of in the past.
-     *
-     * The offset is a constant added to all video render times. It preserves
-     * inter-frame timing (33ms spacing) while shifting the whole timeline.
-     * Snaps to zero when video catches up to the live edge.
-     *
-     * @param firstKeyframeCaptureUs CaptureTimestamp of the first keyframe
-     * @param cushionUs Extra future cushion (default: 16ms ≈ 1 rAF tick)
-     */
-    onVideoJoin(firstKeyframeCaptureUs: bigint, cushionUs: number = 16_000): void {
-        if (this.localBaselineUs === undefined || this.captureBaselineUs === undefined) return;
-
-        const naiveRenderTimeUs = this.localBaselineUs +
-            Number(firstKeyframeCaptureUs - this.captureBaselineUs);
-        const nowUs = this.clock.now();
-        const gapUs = nowUs + cushionUs - naiveRenderTimeUs;
-
-        if (gapUs > 0) {
-            this._videoJoinOffsetUs = gapUs;
-        }
-    }
-
-    /**
-     * Compute render timing for a video frame.
+     * Compute render timing for a video frame. During a join, a frame whose slot
+     * has passed is due now; the join ends with the first frame that makes its
+     * slot, or when presented video stops gaining on the audio clock.
      *
      * @param captureTimestampUs CaptureTimestamp in microseconds
+     * @param playoutDelayUs At presentation: the delay the caller adds to the render time
      */
-    computeVideoRenderTime(captureTimestampUs: bigint): RenderTiming | null {
+    computeVideoRenderTime(captureTimestampUs: bigint, playoutDelayUs?: number): RenderTiming | null {
         const timing = this.computeRenderTime(captureTimestampUs);
-        if (timing === null) return null;
+        if (timing === null || !this._videoJoining) return timing;
 
-        if (this._videoJoinOffsetUs > 0) {
-            // Apply offset — shift render time forward
-            const adjustedRenderTimeUs = timing.renderTimeUs + this._videoJoinOffsetUs;
-            const nowUs = this.clock.now();
-
-            // Check if base render time (without offset) is now in the future
-            // → video has caught up to live edge, snap offset to zero
-            if (timing.renderTimeUs > nowUs) {
-                this._videoJoinOffsetUs = 0;
-                return timing; // use unmodified timing from here
-            }
-
-            const offsetUs = adjustedRenderTimeUs - nowUs;
-            return {
-                renderTimeUs: adjustedRenderTimeUs,
-                offsetUs,
-                shouldDrop: offsetUs < -this.dropThresholdUs,
-            };
+        const lagUs = -(timing.offsetUs + (playoutDelayUs ?? 0));
+        if (lagUs <= 0 || (playoutDelayUs !== undefined && !this.joinGains(lagUs))) {
+            this._videoJoining = false;
+            return timing;
         }
+        return { renderTimeUs: timing.renderTimeUs + lagUs, offsetUs: timing.offsetUs + lagUs, shouldDrop: false };
+    }
 
-        return timing;
+    /** Whether a join's lag still falls by JOIN_MIN_GAIN_US every JOIN_CHECK_US. */
+    private joinGains(lagUs: number): boolean {
+        const nowUs = this.clock.now();
+        this.joinLag ??= { sinceUs: nowUs, lowUs: lagUs, beforeUs: lagUs };
+        const w = this.joinLag;
+        w.lowUs = Math.min(w.lowUs, lagUs);
+        if (nowUs - w.sinceUs < SyncController.JOIN_CHECK_US) return true;
+        if (w.beforeUs - w.lowUs < SyncController.JOIN_MIN_GAIN_US) return false;
+        this.joinLag = { sinceUs: nowUs, lowUs: lagUs, beforeUs: w.lowUs };
+        return true;
     }
 
     /**
@@ -368,7 +346,7 @@ export class SyncController {
      *
      * `scheduledUs` must be the EXACT timestamp stored with the rendered frame.
      * It already accounts for the playout cushion actually applied to that
-     * frame, the live-join offset, decode-output recomputation and late-frame
+     * frame, a live join, decode-output recomputation and late-frame
      * handling — none of which may be recomputed or subtracted later, because an
      * adaptive cushion can move between enqueue and presentation.
      *
@@ -491,7 +469,7 @@ export class SyncController {
         this.captureBaselineUs = undefined;
         this._currentDriftUs = 0;
         this._baselineDebtUs = 0;
-        this._videoJoinOffsetUs = 0;
+        this._videoJoining = false;
         this._catchUpActive = false;
         this._currentRate = 1.0;
         this.latencyLows.clear();

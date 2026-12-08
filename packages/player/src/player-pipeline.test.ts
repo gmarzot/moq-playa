@@ -1142,6 +1142,58 @@ describe('createPipelines — LOC cushion cap by requested congestion control', 
     }
   });
 
+  it('a join shows its backlog as it decodes, then plays in step with audio, in every mode', () => {
+    for (const mode of ALL_MODES) {
+      const s = session(cc(mode));
+      s.anchor();
+      s.result.syncController.onVideoJoin();
+      const cushion = s.schedule();
+      // 1 s of backlog decodes at 5 ms a frame, then live frames arrive 40 ms after capture.
+      const captures = Array.from({ length: 90 }, (_, i) => 100_000 + i * 33_333);
+      let nowUs = 100_000;
+      let inStep = 0;
+      for (const capture of captures) {
+        nowUs = Math.max(nowUs + 5_000, baseRenderUs(capture));
+        s.at(nowUs);
+        const slotUs = baseRenderUs(capture) + cushion;
+        expect(s.frame(capture)).toBe(Math.max(nowUs, slotUs));
+        if (slotUs >= nowUs) inStep++;
+      }
+      expect(inStep).toBeGreaterThan(60);
+      expect(s.cushionUs()).toBe(cushion);
+    }
+  });
+
+  it('a join on a slow link does not raise the cushion while it catches up', () => {
+    for (const overrides of [{}, { latencyMode: 'smooth' as const, smoothFloorMs: 0 }]) {
+      const s = session(overrides);
+      s.anchor();
+      s.result.syncController.onVideoJoin();
+      const cushion = s.schedule();
+      // 1 s behind, at 1.2x real time: in step after 4 s, past the startup grace.
+      for (let t = 0; t < 6_000_000; t += 27_778) {
+        s.at(100_000 + t);
+        const capture = 1_000_000 - 1_000_000 - cushion + Math.min(1.2 * t, t + 1_000_000);
+        s.frame(Math.round(capture));
+        expect(s.cushionUs()).toBe(cushion);
+      }
+      expect(s.result.syncController.videoJoining).toBe(false);
+    }
+  });
+
+  it('a join that stops gaining on audio raises the cushion like other late video', () => {
+    const s = session({ latencyMode: 'smooth', smoothFloorMs: 0 });
+    s.anchor();
+    s.result.syncController.onVideoJoin();
+    const cushion = s.schedule();
+    for (let t = 0; t < 6_000_000; t += 33_333) {
+      s.at(100_000 + t);
+      s.frame(1_000_000 - cushion - 600_000 + t);
+    }
+    expect(s.result.syncController.videoJoining).toBe(false);
+    expect(s.cushionUs()).toBeGreaterThanOrEqual(cushion + 600_000);
+  });
+
   it('a burst arriving inside the cushion presents at even frame spacing, not at arrival, in every mode', () => {
     for (const mode of ALL_MODES) {
       // A 500 ms cushion; each 15-frame burst lands 20 ms after its last frame's base render time,
