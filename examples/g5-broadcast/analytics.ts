@@ -4,20 +4,20 @@
  */
 import {
   ANALYTICS_JSON_MIME_TYPE, ANALYTICS_PACKAGING, ANALYTICS_ROLE, REPORTER_ID_PLACEHOLDER,
-  metricSet, bitrateSince, sessionSet, transportSet,
+  metricSet, bitrateSince, sessionSet, transportSet, LostPackets,
 } from '@openmoq/player';
 import type { AnalyticsLog, AnalyticsRequest, FlatTransportStats, MetricSet } from '@openmoq/player';
 
 export const ANALYTICS_TRACK_NAME = 'qoe';
 export const ANALYTICS_INTERVAL_MS = 2000;
-/** The sets a G5 player measures. */
+/** The sets viewers are asked for by default: all a G5 player measures except `environment`. */
 export const VIEWER_METRIC_SETS: readonly string[] = ['session', 'transport', 'inbound-track', 'inbound-media', 'playback'];
 /** Alias of the broadcaster's own analytics PUBLISH: above the subscription alias allocator's range. */
 export const ANALYTICS_TRACK_ALIAS = 1n << 32n;
 
 /** The metric set types draft-marzot-moq-analytics defines. */
 export const KNOWN_METRIC_SETS: readonly string[] = [
-  'session', 'transport', 'inbound-track', 'inbound-media', 'playback', 'outbound-track', 'media-source',
+  'session', 'transport', 'inbound-track', 'inbound-media', 'playback', 'outbound-track', 'media-source', 'environment',
 ];
 /** `{ns}` stands for the broadcast namespace. */
 export const DEFAULT_ANALYTICS_NAMESPACE = `{ns}/analytics/${REPORTER_ID_PLACEHOLDER}`;
@@ -132,15 +132,17 @@ export interface BroadcastSample {
 
 /** Builds the broadcaster's sets; keeps the previous sample for rates. */
 export class BroadcastMetrics {
+  private readonly lost = new LostPackets();
   private previous: { atMs: number; videoBytes: number; audioBytes: number; videoFrames: number } | undefined;
 
   sets(s: BroadcastSample): MetricSet[] {
     const sets: MetricSet[] = [
       sessionSet('S1', s.now, {
-        transportId: 'T1', draftVersion: s.draftVersion, binding: 'webtransport', state: 'established', sessionUid: s.sessionUid,
+        ...(s.transport ? { transportId: 'T1' } : {}),
+        draftVersion: s.draftVersion, binding: 'webtransport', state: 'established', sessionUid: s.sessionUid,
       }),
     ];
-    if (s.transport) sets.push(transportSet('T1', 'S1', s.now, s.transport));
+    if (s.transport) sets.push(transportSet('T1', 'S1', s.now, s.transport, this.lost));
     const c = s.counters;
     if (!c) return sets;
     const namespace = s.namespace.split('/');

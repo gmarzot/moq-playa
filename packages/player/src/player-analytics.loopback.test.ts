@@ -157,6 +157,9 @@ describe('player analytics over the d18 loopback', () => {
         expect(types.every((t) => ANALYTICS_ENTRY.metricSets.includes(t))).toBe(true);
         expect(reports[0]!.sets.find((s) => s.type === 'session')).toMatchObject({ version: 'draft-18', state: 'established' });
         expect(sessionUids(received.objects)[0]).toBeUndefined();
+        // The loopback has no transport stats, so nothing to refer to.
+        expect(types).not.toContain('transport');
+        expect(reports[0]!.sets.find((s) => s.type === 'session')).not.toHaveProperty('transportId');
         expect(errors).toEqual([]);
         await player.destroy();
     });
@@ -265,6 +268,19 @@ describe('player analytics over the d18 loopback', () => {
         expect(set.state).toBe('paused');
         expect(set).not.toHaveProperty('pauseCount');
         expect(set).not.toHaveProperty('totalPauseTime');
+        expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
+    it.each([
+        ['the catalog asks for it', [...ANALYTICS_ENTRY.metricSets, 'environment'], true],
+        ['the catalog names other sets', ANALYTICS_ENTRY.metricSets, false],
+        ['the catalog names no sets', undefined, false],
+    ])('environment set when %s: %s -> %s', async (_name, metricSets, expected) => {
+        const { metricSets: _default, ...entry } = ANALYTICS_ENTRY;
+        const { player, received, errors } = await startPlayer(catalog([{ ...entry, ...(metricSets ? { metricSets } : {}) }]));
+        await waitFor(() => reportsOf(received.objects).length >= 1, 3000);
+        expect(reportsOf(received.objects)[0]!.sets.some((s) => s.type === 'environment')).toBe(expected);
         expect(errors).toEqual([]);
         await player.destroy();
     });

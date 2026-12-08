@@ -7,6 +7,7 @@
 
 import { metricSet } from './report.js';
 import type { MetricSet } from './report.js';
+import type { HistogramSnapshot } from './histogram.js';
 
 export interface InboundMediaInput {
   readonly name: string;
@@ -26,6 +27,10 @@ export interface InboundMediaInput {
   readonly jitterMs?: number | null | undefined;
   readonly width?: number | undefined;
   readonly height?: number | undefined;
+  /** Frames waiting in the WebCodecs decoder. */
+  readonly decodeQueue?: number | undefined;
+  /** Time between presented frames on the LOC path. */
+  readonly renderInterval?: HistogramSnapshot | undefined;
 }
 
 /** One `inbound-media` set; members a path cannot measure are left out. */
@@ -42,6 +47,8 @@ export function inboundMediaSet(input: InboundMediaInput, now: number): MetricSe
     keyFramesDecoded: video && loc ? input.keyFramesDecoded : undefined,
     framesDropped: video ? input.framesDropped : undefined,
     framesPerSecond: video ? input.framesPerSecond : undefined,
+    decodeQueue: loc ? input.decodeQueue : undefined,
+    renderInterval: video && loc ? input.renderInterval : undefined,
     jitter: loc && input.jitterMs != null ? input.jitterMs / 1000 : undefined,
     width: video ? input.width : undefined,
     height: video ? input.height : undefined,

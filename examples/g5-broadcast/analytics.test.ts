@@ -100,13 +100,23 @@ describe('BroadcastMetrics', () => {
     expect(second.find((s) => s.id === 'MS:audio')).toMatchObject({ bitrate: 128_000 });
   });
 
+  it('reports sent bytes with overhead and a loss count that never goes down', () => {
+    const m = new BroadcastMetrics();
+    const at = (packetsLost: number) => m.sets({ ...sample(1, 1), transport: { bytesSent: 900, bytesSentOverhead: 100, packetsLost } })[1];
+    expect(at(4)).toMatchObject({ type: 'transport', bytesSent: 1000, packetsLost: 4 });
+    expect(at(2)).toMatchObject({ packetsLost: 4 });
+  });
+
   it('reports the session ID the relay gave the broadcast', () => {
     const [session] = new BroadcastMetrics().sets({ ...sample(1, 1), sessionUid: new Uint8Array(16).fill(0xab) });
     expect(session).toMatchObject({ type: 'session', sessionUid: 'ab'.repeat(16) });
   });
 
   it('reports only the session and transport before the publisher has counters', () => {
-    expect(new BroadcastMetrics().sets({ ...sample(1, 1), counters: null, transport: null }).map((s) => s.type)).toEqual(['session']);
+    const sets = new BroadcastMetrics().sets({ ...sample(1, 1), counters: null, transport: null });
+    expect(sets.map((s) => s.type)).toEqual(['session']);
+    expect(sets[0]).not.toHaveProperty('transportId');
+    expect(new BroadcastMetrics().sets(sample(1, 1))[0]).toMatchObject({ transportId: 'T1' });
   });
 });
 
