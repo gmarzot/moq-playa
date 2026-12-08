@@ -99,6 +99,7 @@ function createPipeline(opts: {
     sync?: SyncController;
     recovery?: import('./recovery.js').RecoveryController;
     getPlaybackDelayUs?: () => number;
+    isLive?: boolean;
 }) {
     const commands: DecoderCommand[] = [];
     const events: PlaybackEvent[] = [];
@@ -117,6 +118,7 @@ function createPipeline(opts: {
         onEvent: (evt) => events.push(evt),
         recovery: opts.recovery,
         ...(opts.getPlaybackDelayUs ? { getPlaybackDelayUs: opts.getPlaybackDelayUs } : {}),
+        ...(opts.isLive !== undefined ? { isLive: opts.isLive } : {}),
     });
 
     return { pipeline, commands, events, sync };
@@ -1784,32 +1786,184 @@ describe('PlaybackPipeline', () => {
             const ts = decoded.map((c: any) => c.captureTimestampUs as bigint);
             expect([...ts].sort((a, b) => Number(a - b))).toEqual(ts);
         });
+    });
 
-        it('DOCUMENTED LIMITATION: a tick between live tail and fetched head discards one tail object per tick', () => {
-            // The reset-sync path (initial join / pause-resume) extracts and
-            // drops the buffer top when it is not a keyframe, one object per
-            // tick, until a keyframe-starting group appears. Under warm start
-            // this means live-tail objects racing ahead of the FETCH head can
-            // be discarded, leaving a gap the existing gap-timeout recovery
-            // must skip. This test pins that exact behavior so any future
-            // keyframe-wait relaxation shows up as a deliberate change.
+    describe('video frames missing before live ones', () => {
+        const CONFIG = new Uint8Array([0x01, 0x64]);
+        function setup(isLive = true) {
             const clock = new MockClock();
             clock.set(5_000_000);
-            const { pipeline, commands, sync } = createPipeline({ mediaType: 'video', clock });
-            sync.setAudioReference(1_000_000_000n);
+            const p = createPipeline({ mediaType: 'video', clock, isLive });
+            p.sync.setAudioReference(1_000_000_000n);
+            const push = (group: number, ...objects: number[]) => {
+                for (const o of objects) {
+                    const captureUs = 1_000_000_000n + BigInt(group) * 1_000_000n + BigInt(o) * 33_000n;
+                    p.pipeline.pushObject(makeData(group, o), videoHeaders(captureUs, o === 0, o === 0 ? CONFIG : undefined));
+                }
+            };
+            const tick = (advanceUs = 16_000) => { clock.advance(advanceUs); p.pipeline.tick(); };
+            /** Decoded frames as 'group:object'. */
+            const decoded = () => p.commands.filter((c) => c.type === 'decode_video').map((c: any) => {
+                const us = Number(c.captureTimestampUs - 1_000_000_000n);
+                return `${Math.floor(us / 1_000_000)}:${(us % 1_000_000) / 33_000}`;
+            });
+            const count = (type: string) => p.events.filter((e) => e.type === type).length;
+            return { ...p, push, tick, decoded, count };
+        }
 
-            pipeline.pushObject(makeData(0, 2), videoHeaders(1_000_066_000n, false));
-            pipeline.pushObject(makeData(0, 3), videoHeaders(1_000_100_000n, false));
-            pipeline.tick(); // discards object 2 (top, not a keyframe)
+        it('keeps live frames that overtake the head of their group', () => {
+            const { push, tick, decoded } = setup();
+            push(0, 2, 3);
+            tick();
+            tick();
+            push(0, 0, 1);
+            tick();
+            expect(decoded()).toEqual(['0:0', '0:1', '0:2', '0:3']);
+        });
 
-            pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([0x01, 0x64])));
-            pipeline.pushObject(makeData(0, 1), videoHeaders(1_000_033_000n, false));
-            pipeline.tick();
+        it('keeps the group when a live frame overtakes the rest of the FETCH or fill', () => {
+            const { push, tick, decoded, commands } = setup();
+            push(0, 0, 1);
+            tick();
+            commands.length = 0;
+            push(0, 4);
+            tick();
+            expect(decoded()).toEqual([]);
+            push(0, 2);
+            tick();
+            push(0, 3, 5);
+            tick();
+            expect(decoded()).toEqual(['0:2', '0:3', '0:4', '0:5']);
+            expect(commands.some((c) => c.type === 'reset')).toBe(false);
+        });
 
-            // Head decodes; object 3 is stranded behind the discarded 2 (gap
-            // recovery, not this test's scope, would eventually skip forward).
-            const decoded = commands.filter((c) => c.type === 'decode_video');
-            expect(decoded.length).toBe(2);
+        it('keeps a group whose missing frames came before a late tick', () => {
+            const { push, tick, decoded } = setup();
+            push(0, 0);
+            tick();
+            push(0, 2);
+            tick();
+            push(0, 1);
+            tick(1_000_000);
+            expect(decoded()).toEqual(['0:0', '0:1', '0:2']);
+        });
+
+        it('gives each missing frame the whole gap timeout', () => {
+            const { push, tick, decoded } = setup();
+            push(0, 0, 2);
+            tick();
+            tick(150_000);
+            push(0, 1, 4);
+            tick();
+            tick(150_000);
+            push(0, 3);
+            tick();
+            expect(decoded()).toEqual(['0:0', '0:1', '0:2', '0:3', '0:4']);
+        });
+
+        it('gives the group up at the gap timeout and starts the next one without a second wait', () => {
+            const { push, tick, decoded, count, commands } = setup();
+            push(0, 0, 2);
+            tick();
+            tick(150_000);
+            push(1, 0, 1);
+            tick();
+            expect(decoded()).toEqual(['0:0']);
+            tick(50_000);
+            tick();
+            tick();
+            expect(decoded()).toEqual(['0:0', '1:0', '1:1']);
+            expect(count('partial_group_abandoned')).toBe(1);
+            expect(commands.some((c) => c.type === 'reset')).toBe(true);
+        });
+
+        it('drops later frames of a group it gave up without holding the next group', () => {
+            const { push, tick, decoded } = setup();
+            push(0, 0, 2);
+            tick();
+            tick(200_000);
+            push(0, 1, 3);
+            tick();
+            push(0, 4);
+            push(1, 0);
+            tick();
+            tick();
+            tick();
+            expect(decoded()).toEqual(['0:0', '1:0']);
+        });
+
+        it('starts at the next group at once when the head of the first never came', () => {
+            const { push, tick, decoded } = setup();
+            push(0, 5, 6);
+            tick();
+            push(1, 0);
+            tick();
+            tick();
+            expect(decoded()).toEqual(['1:0']);
+        });
+
+        it('keeps a later group whose live frames overtake its head', () => {
+            const { pipeline, push, tick, decoded, count } = setup();
+            push(0, 0, 1);
+            pipeline.pushObject(makeGap(0, 2, ObjectStatus.END_OF_GROUP));
+            tick();
+            push(1, 2);
+            tick();
+            tick();
+            push(1, 0, 1);
+            tick();
+            expect(decoded()).toEqual(['0:0', '0:1', '1:0', '1:1', '1:2']);
+            expect(count('partial_group_abandoned')).toBe(0);
+        });
+
+        it('skips a later group without a head as soon as the next one can start', () => {
+            const { pipeline, push, tick, decoded, count } = setup();
+            push(0, 0);
+            pipeline.pushObject(makeGap(0, 1, ObjectStatus.END_OF_GROUP));
+            tick();
+            push(1, 2);
+            tick();
+            push(2, 0);
+            tick();
+            tick();
+            expect(decoded()).toEqual(['0:0', '2:0']);
+            expect(count('partial_group_abandoned')).toBe(1);
+        });
+
+        it('drops headless frames at the gap timeout', () => {
+            const { pipeline, push, tick, decoded } = setup();
+            push(0, 5, 6);
+            tick();
+            expect(pipeline.bufferedGroupCount).toBe(1);
+            tick(200_000);
+            expect(pipeline.bufferedGroupCount).toBe(0);
+            push(0, 7);
+            tick();
+            expect(pipeline.bufferedGroupCount).toBe(0);
+            push(1, 0);
+            tick();
+            expect(decoded()).toEqual(['1:0']);
+        });
+
+        it('waits afresh after a reset', () => {
+            const { pipeline, push, tick, decoded } = setup();
+            push(0, 5);
+            tick();
+            tick(200_000);
+            pipeline.reset();
+            push(3, 1);
+            tick();
+            push(3, 0);
+            tick();
+            expect(decoded()).toEqual(['3:0', '3:1']);
+        });
+
+        it('does not wait on a track that is not live', () => {
+            const { push, tick, commands, pipeline } = setup(false);
+            push(0, 0, 2);
+            tick();
+            expect(commands.some((c) => c.type === 'reset')).toBe(true);
+            expect(pipeline.bufferedGroupCount).toBe(0);
         });
     });
 
