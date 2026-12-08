@@ -1041,7 +1041,7 @@ export class PlaybackPipeline {
         let renderTimeUs: number;
         if (headers.captureTimestamp !== undefined) {
             const timing = this.mediaType === 'video'
-                ? this.sync.computeVideoRenderTime(headers.captureTimestamp)
+                ? this.sync.computeVideoDecodeTiming(headers.captureTimestamp)
                 : this.sync.computeAudioRenderTime(headers.captureTimestamp);
 
             if (timing === null) {
@@ -1147,7 +1147,7 @@ export class PlaybackPipeline {
             if (prevState === 'needs_keyframe' && this.decoderState.state === 'decoding'
                 && headers.captureTimestamp !== undefined) {
                 this.sync.onVideoJoin();
-                const recomputed = this.sync.computeVideoRenderTime(headers.captureTimestamp);
+                const recomputed = this.sync.computeVideoDecodeTiming(headers.captureTimestamp);
                 if (recomputed) {
                     renderTimeUs = recomputed.renderTimeUs;
                 }

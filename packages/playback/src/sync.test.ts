@@ -656,13 +656,29 @@ describe('SyncController', () => {
             expect(timing.offsetUs).toBe(-DELAY_US);
         });
 
-        it('frames on their way to the decoder are not late; one ahead of its render time ends the join', () => {
+        it('frames on their way to the decoder are not late and do not end the join', () => {
             const { clock, sync } = joined();
-            expect(sync.computeVideoRenderTime(990_000_000n)).toEqual(
+            expect(sync.computeVideoDecodeTiming(990_000_000n)).toEqual(
                 { renderTimeUs: clock.now(), offsetUs: 0, shouldDrop: false });
+            expect(sync.computeVideoDecodeTiming(1_001_000_000n)!.offsetUs).toBe(500_000);
             expect(sync.videoJoining).toBe(true);
-            expect(sync.computeVideoRenderTime(1_001_000_000n)!.offsetUs).toBe(500_000);
-            expect(sync.videoJoining).toBe(false);
+            sync.computeVideoRenderTime(1_001_000_000n, DELAY_US);
+            expect(sync.computeVideoDecodeTiming(990_000_000n)!.shouldDrop).toBe(true);
+        });
+
+        it('counts the gain on the audio clock, not a change of the playout delay', () => {
+            const lagged = (clock: MockClock, lagUs: number) => BigInt(1_000_000_000 - 100_000 + clock.now() - lagUs);
+            const run = (gainPerSec: number, delayPerSec: number) => {
+                const { clock, sync } = joined();
+                for (let t = 0; t <= 2_000_000 && sync.videoJoining; t += FRAME_US) {
+                    clock.set(600_000 + t);
+                    sync.computeVideoRenderTime(
+                        lagged(clock, 1_500_000 - Math.round(gainPerSec * t)), 500_000 + Math.round(delayPerSec * t));
+                }
+                return sync.videoJoining;
+            };
+            expect(run(0.12, -0.025)).toBe(true);
+            expect(run(0, 0.1)).toBe(false);
         });
 
         it('goes on for as long as video gains on the audio clock', () => {

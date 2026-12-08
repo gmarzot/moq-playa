@@ -300,26 +300,36 @@ export class SyncController {
     }
 
     /**
-     * Compute render timing for a video frame. During a join, a frame whose slot
-     * has passed is due now; the join ends with the first frame that makes its
-     * slot, or when presented video stops gaining on the audio clock.
+     * Compute render timing for a decoded video frame. During a join, a frame
+     * whose slot has passed is due now; the join ends with the first frame that
+     * makes its slot, or when video stops gaining on the audio clock.
      *
      * @param captureTimestampUs CaptureTimestamp in microseconds
-     * @param playoutDelayUs At presentation: the delay the caller adds to the render time
+     * @param playoutDelayUs The delay the caller adds to the render time
      */
-    computeVideoRenderTime(captureTimestampUs: bigint, playoutDelayUs?: number): RenderTiming | null {
+    computeVideoRenderTime(captureTimestampUs: bigint, playoutDelayUs: number = 0): RenderTiming | null {
         const timing = this.computeRenderTime(captureTimestampUs);
         if (timing === null || !this._videoJoining) return timing;
-
-        const lagUs = -(timing.offsetUs + (playoutDelayUs ?? 0));
-        if (lagUs <= 0 || (playoutDelayUs !== undefined && !this.joinGains(lagUs))) {
+        if (timing.offsetUs + playoutDelayUs >= 0 || !this.joinGains(-timing.offsetUs)) {
             this._videoJoining = false;
             return timing;
         }
-        return { renderTimeUs: timing.renderTimeUs + lagUs, offsetUs: timing.offsetUs + lagUs, shouldDrop: false };
+        return { renderTimeUs: this.clock.now() - playoutDelayUs, offsetUs: 0 - playoutDelayUs, shouldDrop: false };
     }
 
-    /** Whether a join's lag still falls by JOIN_MIN_GAIN_US every JOIN_CHECK_US. */
+    /**
+     * Render timing for a video frame on its way to the decoder: during a join it
+     * is never late. Does not end the join, as earlier frames may still be decoding.
+     *
+     * @param captureTimestampUs CaptureTimestamp in microseconds
+     */
+    computeVideoDecodeTiming(captureTimestampUs: bigint): RenderTiming | null {
+        const timing = this.computeRenderTime(captureTimestampUs);
+        if (timing === null || !this._videoJoining || timing.offsetUs >= 0) return timing;
+        return { renderTimeUs: this.clock.now(), offsetUs: 0, shouldDrop: false };
+    }
+
+    /** Whether a join's lag, playout delay aside, still falls by JOIN_MIN_GAIN_US every JOIN_CHECK_US. */
     private joinGains(lagUs: number): boolean {
         const nowUs = this.clock.now();
         this.joinLag ??= { sinceUs: nowUs, lowUs: lagUs, beforeUs: lagUs };
