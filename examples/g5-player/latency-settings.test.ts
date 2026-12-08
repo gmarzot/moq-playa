@@ -100,11 +100,11 @@ describe('overlay line', () => {
   });
   it('shows measured latency in seconds next to the target', () => {
     const base = { targetMs: 380, initialMs: 250, initialSource: 'catalog' as const, cc: undefined, audioMs: 299, videoMs: 313 };
-    expect(overlayLine(base)).toBe('target latency: 380 ms (initial: 250 ms [catalog]) · cc-algo: default · buffer: 299/313 ms');
+    expect(overlayLine(base)).toBe('target latency: 380 ms (250 ms [catalog]) · cc-algo: default · buffer: 299/313 ms');
     expect(overlayLine({ ...base, targetMs: 3000, initialMs: 0, initialSource: 'default', cc: 'throughput', audioMs: 2987.4, videoMs: 3012.6 }))
-      .toBe('target latency: 3000 ms (initial: 0 ms [default]) · cc-algo: smooth · buffer: 2987/3013 ms');
+      .toBe('target latency: 3000 ms (0 ms [default]) · cc-algo: smooth · buffer: 2987/3013 ms');
     expect(overlayLine({ ...base, targetMs: null, initialSource: 'manual', cc: 'low-latency', audioMs: null, videoMs: null }))
-      .toBe('target latency: — (initial: 250 ms [manual]) · cc-algo: low-latency · buffer: —/— ms');
+      .toBe('target latency: — (250 ms [manual]) · cc-algo: low-latency · buffer: —/— ms');
     expect(ccLabel(undefined)).toBe('default');
     expect(ccLabel('low-latency')).toBe('low-latency');
   });
