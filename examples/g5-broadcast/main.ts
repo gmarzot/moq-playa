@@ -1575,6 +1575,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
               return metrics.sets({
                 now,
                 draftVersion: conn.draftVersion,
+                sessionUid: conn.sessionUid,
                 namespace,
                 transport: await conn.getTransportStats(),
                 counters: {

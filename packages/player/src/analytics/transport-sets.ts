@@ -40,7 +40,11 @@ export interface SessionSetInput {
   readonly state?: 'connecting' | 'established' | 'draining' | 'closed';
   /** ms from connection start to MoQT setup complete. */
   readonly setupTimeMs?: number | null;
+  /** The ID the relay gave the reported session. */
+  readonly sessionUid?: Uint8Array | undefined;
 }
+
+const hex = (bytes: Uint8Array): string => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 
 export function sessionSet(id: string, timestamp: number, input: SessionSetInput): MetricSet {
   return metricSet('session', id, timestamp, {
@@ -49,5 +53,6 @@ export function sessionSet(id: string, timestamp: number, input: SessionSetInput
     binding: input.binding,
     state: input.state,
     setupTime: input.setupTimeMs != null ? input.setupTimeMs / 1000 : undefined,
+    sessionUid: input.sessionUid !== undefined ? hex(input.sessionUid) : undefined,
   });
 }

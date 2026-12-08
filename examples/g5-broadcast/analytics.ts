@@ -119,6 +119,7 @@ export interface BroadcastCounters {
 export interface BroadcastSample {
   readonly now: number;
   readonly draftVersion: number;
+  readonly sessionUid?: Uint8Array | undefined;
   readonly namespace: string;
   readonly transport: FlatTransportStats | null;
   /** Null before the media publisher exists. */
@@ -135,7 +136,9 @@ export class BroadcastMetrics {
 
   sets(s: BroadcastSample): MetricSet[] {
     const sets: MetricSet[] = [
-      sessionSet('S1', s.now, { transportId: 'T1', draftVersion: s.draftVersion, binding: 'webtransport', state: 'established' }),
+      sessionSet('S1', s.now, {
+        transportId: 'T1', draftVersion: s.draftVersion, binding: 'webtransport', state: 'established', sessionUid: s.sessionUid,
+      }),
     ];
     if (s.transport) sets.push(transportSet('T1', 'S1', s.now, s.transport));
     const c = s.counters;

@@ -6216,6 +6216,7 @@ export class MoqtPlayer {
         ...(this.transportBinding !== undefined ? { binding: this.transportBinding } : {}),
         state: 'established',
         setupTimeMs: stats.ttffBreakdown?.setupCompleteMs ?? null,
+        sessionUid: conn.sessionUid,
       }),
     ];
     const transport = await conn.getTransportStats();
