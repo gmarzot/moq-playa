@@ -320,6 +320,14 @@ describe('transport and session sets', () => {
     expect(sessionSet('S1', 9, { draftVersion: 18, binding: 'webtransport', state: 'established', setupTimeMs: 250 }))
       .toEqual({ type: 'session', id: 'S1', timestamp: 9, version: 'draft-18', binding: 'webtransport', state: 'established', setupTime: 0.25 });
   });
+
+  it('reports the relay\'s session ID as 32 lowercase hex digits', () => {
+    const sessionUid = Uint8Array.from({ length: 16 }, (_, i) => i * 17);
+    expect(sessionSet('S1', 9, { sessionUid })).toEqual({
+      type: 'session', id: 'S1', timestamp: 9, sessionUid: '00112233445566778899aabbccddeeff',
+    });
+    expect(sessionSet('S1', 9, { sessionUid: undefined })).not.toHaveProperty('sessionUid');
+  });
 });
 
 describe('collector helpers', () => {

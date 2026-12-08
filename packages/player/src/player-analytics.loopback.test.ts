@@ -10,6 +10,7 @@ import { MoqtPlayer } from './player.js';
 import type { MoqtPlayerConfig } from './config.js';
 import type { MoqtConnection, IncomingPublish } from '@openmoq/webtransport';
 import { ForwardState } from '@openmoq/transport';
+import { SESSION_UID_OPTION } from '../../transport/src/control/parameters.js';
 import type { MoqtObject } from '@openmoq/transport';
 import type { MetricReport, MetricSet } from './analytics/index.js';
 
@@ -109,6 +110,27 @@ const locPath = (queuedAheadMs?: () => number | null): Partial<MoqtPlayerConfig>
     },
 });
 
+const reportsOf = (objects: MoqtObject[]): MetricReport[] => objects.filter((o) => o.kind === 'data')
+    .map((o) => JSON.parse(td.decode((o as { payload: Uint8Array }).payload)) as MetricReport);
+const sessionUids = (objects: MoqtObject[]): unknown[] => reportsOf(objects)
+    .map((r) => r.sets.find((s) => s.type === 'session')?.['sessionUid']);
+
+/** A relay endpoint whose SETUP carries SESSION_UID with every byte `fill`. */
+function relayEndpoint(fill: number, doc: unknown) {
+    const { a, b } = createLoopback({}, {});
+    const server = new Connection(18, { role: 'server' });
+    const gate = (server.session as unknown as { setupGate: { createSetup18(o: unknown): { setupOptions: Map<bigint, unknown[]> } } }).setupGate;
+    const createSetup18 = gate.createSetup18.bind(gate);
+    gate.createSetup18 = (o) => {
+        const setup = createSetup18(o);
+        setup.setupOptions.set(SESSION_UID_OPTION, [new Uint8Array(16).fill(fill)]);
+        return setup;
+    };
+    const received = wireServer(server as unknown as MoqtConnection, doc);
+    void server.connect(b, {});
+    return { a, received };
+}
+
 describe('player analytics over the d18 loopback', () => {
     it('publishes the requested metric sets on the catalog\'s analytics track', async () => {
         const { player, received, errors } = await startPlayer(catalog([ANALYTICS_ENTRY]));
@@ -134,7 +156,33 @@ describe('player analytics over the d18 loopback', () => {
         expect(types).toContain('playback');
         expect(types.every((t) => ANALYTICS_ENTRY.metricSets.includes(t))).toBe(true);
         expect(reports[0]!.sets.find((s) => s.type === 'session')).toMatchObject({ version: 'draft-18', state: 'established' });
+        expect(sessionUids(received.objects)[0]).toBeUndefined();
         expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
+    it('reports each session\'s ID from the relay, across a migration and never in the log', async () => {
+        const relays = [relayEndpoint(0xa1, catalog([ANALYTICS_ENTRY])), relayEndpoint(0xb2, catalog([ANALYTICS_ENTRY]))];
+        const dial = relays.map((r) => r.a);
+        const lines: string[] = [];
+        const log = (msg: string, ...args: unknown[]) => { lines.push([msg, ...args.map((v) => (v instanceof Uint8Array ? `${v}` : String(v)))].join(' ')); };
+        const player = new MoqtPlayer({
+            url: 'https://relay.example/moq',
+            namespace: 'live/broadcast',
+            createTransport: async () => dial.shift() as never,
+            createConnection: () => new Connection(18) as unknown as MoqtConnection,
+            draftVersion: 18,
+            logLevel: 'debug',
+            logger: { error: log, warn: log, info: log, debug: log },
+        });
+        await player.load();
+        await waitFor(() => sessionUids(relays[0]!.received.objects).length >= 1, 3000);
+        await player.migrate(new Connection(18) as unknown as MoqtConnection);
+        await waitFor(() => sessionUids(relays[1]!.received.objects).length >= 1, 3000);
+        expect(new Set(sessionUids(relays[0]!.received.objects))).toEqual(new Set(['a1'.repeat(16)]));
+        expect(new Set(sessionUids(relays[1]!.received.objects))).toEqual(new Set(['b2'.repeat(16)]));
+        expect(lines.length).toBeGreaterThan(0);
+        expect(lines.filter((l) => /(a1){4}|(b2){4}|(161,){4}|(178,){4}/i.test(l))).toEqual([]);
         await player.destroy();
     });
 
@@ -279,6 +327,23 @@ describe('player analytics over the d18 loopback', () => {
             const report = JSON.parse(td.decode((collector.objects.find((o) => o.kind === 'data') as { payload: Uint8Array }).payload)) as MetricReport;
             expect(report.reporter.role).toBe('subscriber');
             expect(media.publishes).toEqual([]);
+            await player.destroy();
+        });
+
+        it('reports the media session\'s ID to a collector, not the collector session\'s', async () => {
+            const uri = 'https://relay.example:4444/collect';
+            const media = relayEndpoint(0xa1, catalog([{ ...ANALYTICS_ENTRY, connectionURI: uri }]));
+            const collector = relayEndpoint(0xcc, catalog());
+            const player = new MoqtPlayer({
+                url: 'https://relay.example/moq',
+                namespace: 'live/broadcast',
+                createTransport: async (u: string) => (u === uri ? collector.a : media.a) as never,
+                createConnection: () => new Connection(18) as unknown as MoqtConnection,
+                draftVersion: 18,
+            });
+            await player.load();
+            await waitFor(() => sessionUids(collector.received.objects).length >= 1, 3000);
+            expect(sessionUids(collector.received.objects)[0]).toBe('a1'.repeat(16));
             await player.destroy();
         });
 
