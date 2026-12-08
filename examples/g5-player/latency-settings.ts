@@ -111,9 +111,9 @@ export interface OverlayValues {
 const ms = (v: number | null): string => (v === null || !Number.isFinite(v) ? '—' : String(Math.round(v)));
 const msOrDash = (v: number | null): string => (v === null || !Number.isFinite(v) ? '—' : `${Math.round(v)} ms`);
 
-/** "target latency: 380 ms (initial: 250 ms [catalog]) · cc-algo: default · buffer: 299/313 ms" (audio/video). */
+/** "target latency: 380 ms (250 ms [catalog]) · cc-algo: default · buffer: 299/313 ms" (audio/video). */
 export function overlayLine(v: OverlayValues): string {
-  return `target latency: ${msOrDash(v.targetMs)} (initial: ${msOrDash(v.initialMs)} [${v.initialSource}])`
+  return `target latency: ${msOrDash(v.targetMs)} (${msOrDash(v.initialMs)} [${v.initialSource}])`
     + ` · cc-algo: ${ccLabel(v.cc)} · buffer: ${ms(v.audioMs)}/${ms(v.videoMs)} ms`;
 }
 
