@@ -3,7 +3,7 @@ import type { CatalogTrack } from '@openmoq/msf';
 import type { ControlMessage, DraftVersion } from '@openmoq/transport';
 import {
   AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, analyticsNamespace, findAnalyticsRequest,
-  metricSet, bitrateSince, sessionSet, transportSet, ANALYTICS_PUBLISHER_PRIORITY,
+  metricSet, bitrateSince, sessionSet, transportSet, LostPackets, ANALYTICS_PUBLISHER_PRIORITY,
   collectorTokens, sameHostCollector, tokenBytes, reporterInfo, framesPerSecondSince, inboundMediaSet,
 } from './index.js';
 import type { AnalyticsPublishConnection, MetricReport } from './index.js';
@@ -312,7 +312,7 @@ describe('InboundTrackCounters', () => {
 
 describe('transport and session sets', () => {
   it('reports RTTs in seconds and leaves out what the stats lack', () => {
-    const t = transportSet('T1', 'S1', 9, { smoothedRtt: 31, minRtt: 20, rttVariation: 4, bytesReceived: 10, estimatedSendRate: 5e6 });
+    const t = transportSet('T1', 'S1', 9, { smoothedRtt: 31, minRtt: 20, rttVariation: 4, bytesReceived: 10, estimatedSendRate: 5e6 }, new LostPackets());
     expect(t).toEqual({
       type: 'transport', id: 'T1', timestamp: 9, sessionId: 'S1',
       bytesReceived: 10, minRtt: 0.02, smoothedRtt: 0.031, rttVar: 0.004, availableBitrate: 5e6,

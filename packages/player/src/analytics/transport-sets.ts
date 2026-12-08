@@ -13,17 +13,37 @@ export type FlatTransportStats = Readonly<Record<string, number>>;
 
 const ms = (v: number | undefined): number | undefined => (v === undefined ? undefined : v / 1000);
 
-/** A `transport` set from WebTransport connection stats; RTTs arrive in ms and are reported in seconds. */
+/** Packets declared lost. WebTransport's `packetsLost` goes down when such a packet arrives; this adds up its increases. */
+export class LostPackets {
+  private last = 0;
+  private total = 0;
+
+  /** The count after a `packetsLost` reading; undefined without one. */
+  update(packetsLost: number | undefined): number | undefined {
+    if (packetsLost === undefined) return undefined;
+    this.total += Math.max(0, packetsLost - this.last);
+    this.last = packetsLost;
+    return this.total;
+  }
+}
+
+/**
+ * A `transport` set from WebTransport connection stats; RTTs arrive in ms and are reported in
+ * seconds. `lost` belongs to the connection.
+ * @see draft-marzot-moq-analytics, WebTransport Statistics
+ */
 export function transportSet(
-  id: string, sessionId: string, timestamp: number, stats: FlatTransportStats,
+  id: string, sessionId: string, timestamp: number, stats: FlatTransportStats, lost: LostPackets,
 ): MetricSet {
+  const payload = stats['bytesSent'];
+  const overhead = stats['bytesSentOverhead'];
   return metricSet('transport', id, timestamp, {
     sessionId,
-    bytesSent: stats['bytesSent'],
+    bytesSent: payload !== undefined && overhead !== undefined ? payload + overhead : undefined,
     bytesReceived: stats['bytesReceived'],
     packetsSent: stats['packetsSent'],
     packetsReceived: stats['packetsReceived'],
-    packetsLost: stats['packetsLost'],
+    packetsLost: lost.update(stats['packetsLost']),
     latestRtt: ms(stats['latestRtt']),
     minRtt: ms(stats['minRtt']),
     smoothedRtt: ms(stats['smoothedRtt']),

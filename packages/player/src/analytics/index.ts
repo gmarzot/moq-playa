@@ -25,6 +25,10 @@ export { InboundTrackCounters, bitrateSince, framesPerSecondSince } from './inbo
 export { inboundMediaSet } from './media-sets.js';
 export type { InboundMediaInput } from './media-sets.js';
 export type { InboundTrackSnapshot } from './inbound-counters.js';
-export { transportSet, sessionSet } from './transport-sets.js';
+export { transportSet, sessionSet, LostPackets } from './transport-sets.js';
+export { EnvironmentMonitor } from './environment.js';
+export type { EnvironmentScope } from './environment.js';
+export { Histogram, RenderIntervals } from './histogram.js';
+export type { HistogramSnapshot } from './histogram.js';
 export { sameHostCollector, tokenBytes, collectorTokens } from './collector.js';
 export type { FlatTransportStats, SessionSetInput } from './transport-sets.js';

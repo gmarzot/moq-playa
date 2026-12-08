@@ -197,7 +197,7 @@ export {
   REPORTER_ID_PLACEHOLDER, DEFAULT_REPORT_INTERVAL_MS, MIN_REPORT_INTERVAL_MS, ANALYTICS_PUBLISHER_PRIORITY,
   AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters,
   findAnalyticsRequest, analyticsNamespace, metricSet, encodeReportJson, newReporterId, bitrateSince,
-  sessionSet, transportSet, sameHostCollector, tokenBytes, collectorTokens,
+  sessionSet, transportSet, LostPackets, sameHostCollector, tokenBytes, collectorTokens,
   reporterInfo, reporterLocationProblem, detectClient, DEVICE_TYPES,
 } from './analytics/index.js';
 /** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */

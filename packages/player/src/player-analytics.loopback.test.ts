@@ -269,6 +269,19 @@ describe('player analytics over the d18 loopback', () => {
         await player.destroy();
     });
 
+    it.each([
+        ['the catalog asks for it', [...ANALYTICS_ENTRY.metricSets, 'environment'], true],
+        ['the catalog names other sets', ANALYTICS_ENTRY.metricSets, false],
+        ['the catalog names no sets', undefined, false],
+    ])('environment set when %s: %s -> %s', async (_name, metricSets, expected) => {
+        const { metricSets: _default, ...entry } = ANALYTICS_ENTRY;
+        const { player, received, errors } = await startPlayer(catalog([{ ...entry, ...(metricSets ? { metricSets } : {}) }]));
+        await waitFor(() => reportsOf(received.objects).length >= 1, 3000);
+        expect(reportsOf(received.objects)[0]!.sets.some((s) => s.type === 'environment')).toBe(expected);
+        expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
     it('publishes nothing when analytics is off', async () => {
         const { player, received } = await startPlayer(catalog([ANALYTICS_ENTRY]), false);
         await sleep(700);
