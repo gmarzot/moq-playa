@@ -128,12 +128,12 @@ describe('SyncController — presentation schedule drift', () => {
     }
   });
 
-  it('stays at zero while a live-join offset is active', () => {
+  it('stays at zero during a live join', () => {
     const { sync, clock } = anchored();
-    // Force a join re-anchor, then present exactly on the resulting schedule.
+    // Join behind the audio clock, then present exactly on the resulting schedule.
     clock.set(2_000_000);
-    sync.onVideoJoin(BigInt(FRAME_US));
-    const timing = sync.computeVideoRenderTime(BigInt(FRAME_US))!;
+    sync.onVideoJoin();
+    const timing = sync.computeVideoRenderTime(BigInt(FRAME_US), CUSHION_US)!;
     const scheduledUs = timing.renderTimeUs + CUSHION_US;
     sync.reportPresentationTiming(scheduledUs, scheduledUs);
     expect(sync.currentDriftUs).toBe(0);
@@ -196,15 +196,15 @@ describe('PlaybackPipeline — suppression without a schedule', () => {
     expect(sync.currentDriftUs).toBe(driftAfterFirst);
   });
 
-  it('emits a real schedule miss DURING an active live-join offset', () => {
-    // The legacy metric suppressed drift while `videoJoinOffsetUs > 0`, because
-    // the offset itself showed up as drift. The exact queued schedule already
-    // contains that offset, so a miss of it during a join is real and must be
-    // reported — this is the case a `needsResync`-gated pipeline swallows.
+  it('emits a real schedule miss DURING a live join', () => {
+    // The legacy metric suppresses drift during a join, because the join's lag
+    // itself shows up as drift. A joining frame's queued schedule already
+    // allows for the lag, so a miss of it is real and must be reported — this
+    // is the case a `needsResync`-gated pipeline swallows.
     const { clock, sync, pipeline, events } = rig();
     clock.set(2_000_000);
-    sync.onVideoJoin(BigInt(FRAME_US));
-    expect(sync.videoJoinOffsetUs).toBeGreaterThan(0);
+    sync.onVideoJoin();
+    expect(sync.videoJoining).toBe(true);
 
     pipeline.handleFeedback({
       type: 'frame_rendered', mediaType: 'video',

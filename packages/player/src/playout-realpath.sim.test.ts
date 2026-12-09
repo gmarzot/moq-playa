@@ -12,7 +12,7 @@
  *
  *   real  PlaybackPipeline   — jitter buffer, adaptive input, gap detection,
  *                              backlog shedding, decoder commands
- *   real  SyncController     — PTS anchoring, onVideoJoin re-anchor
+ *   real  SyncController     — PTS anchoring, live-join catch-up
  *   real  CommandDispatcher  — decoder invocation, render-time recompute,
  *                              cushion application, queue-pressure feedback
  *   fake  decoder + renderer — the browser boundary ONLY, deterministic, on the
@@ -455,7 +455,7 @@ function runRealPath(
       const adaptiveUs = smoother.update(rawUs);
       const cushionUs = policy === 'adaptive' ? adaptiveUs : FLOOR_US;
       cushionSamples.push(cushionUs);
-      const timing = sync.computeVideoRenderTime(captureTimestampUs);
+      const timing = sync.computeVideoRenderTime(captureTimestampUs, cushionUs);
       if (!timing) return clock.now() + cushionUs;
       if (timing.shouldDrop && timing.renderTimeUs + cushionUs < clock.now()) return clock.now();
       return timing.renderTimeUs + cushionUs;
@@ -1454,10 +1454,8 @@ describe('real-class playout composition — delayed FIN control', () => {
     expect(count('partial_group_abandoned')).toBe(2);
     expect(count('skip_forward')).toBe(2);
     expect(count('recovery')).toBe(2);
-    // Pin the corrected drift count. Before the schedule-based metric this trace
-    // produced 590 `sync_drift` events purely from the playout cushion; the
-    // remaining two are real schedule misses.
-    expect(count('sync_drift')).toBe(2);
+    // Neither the playout cushion nor a join makes a frame miss its schedule.
+    expect(count('sync_drift')).toBe(0);
 
     // Settle the separate-tick question DIRECTLY from timestamped records
     // rather than inferring it from downstream behaviour.
