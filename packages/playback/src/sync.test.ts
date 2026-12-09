@@ -670,14 +670,14 @@ describe('SyncController', () => {
             const lagged = (clock: MockClock, lagUs: number) => BigInt(1_000_000_000 - 100_000 + clock.now() - lagUs);
             const run = (gainPerSec: number, delayPerSec: number) => {
                 const { clock, sync } = joined();
-                for (let t = 0; t <= 2_000_000 && sync.videoJoining; t += FRAME_US) {
+                for (let t = 0; t <= 4_000_000 && sync.videoJoining; t += FRAME_US) {
                     clock.set(600_000 + t);
                     sync.computeVideoRenderTime(
                         lagged(clock, 1_500_000 - Math.round(gainPerSec * t)), 500_000 + Math.round(delayPerSec * t));
                 }
                 return sync.videoJoining;
             };
-            expect(run(0.12, -0.025)).toBe(true);
+            expect(run(0.06, -0.025)).toBe(true);
             expect(run(0, 0.1)).toBe(false);
         });
 
@@ -691,10 +691,30 @@ describe('SyncController', () => {
             }
         });
 
+        it('goes on while the backlog shares the link with live frames and falls further behind', () => {
+            const { clock, sync } = joined();
+            // 2 s losing 0.4 s each, then the rest of the group is there at once.
+            for (let t = 0; t < 4_000_000; t += FRAME_US) {
+                clock.set(600_000 + t);
+                sync.computeVideoRenderTime(captureAtLag(clock, t < 2_000_000 ? 1_200_000 + Math.round(0.4 * t) : 800_000), DELAY_US);
+                expect(sync.videoJoining).toBe(true);
+            }
+        });
+
+        it('goes on through a second without gain', () => {
+            const { clock, sync } = joined();
+            for (let t = 0; t < 6_000_000; t += FRAME_US) {
+                clock.set(600_000 + t);
+                const gainUs = 0.15 * Math.min(t, 2_500_000) + 0.15 * Math.max(0, t - 3_500_000);
+                sync.computeVideoRenderTime(captureAtLag(clock, 1_500_000 - Math.round(gainUs)), DELAY_US);
+                expect(sync.videoJoining).toBe(true);
+            }
+        });
+
         it('ends when video stops gaining', () => {
             const { clock, sync } = joined();
             let endedUs: number | null = null;
-            for (let t = 0; t < 3_000_000 && endedUs === null; t += FRAME_US) {
+            for (let t = 0; t < 5_000_000 && endedUs === null; t += FRAME_US) {
                 clock.set(600_000 + t);
                 const capture = captureAtLag(clock, 800_000);
                 const timing = sync.computeVideoRenderTime(capture, DELAY_US)!;
@@ -703,8 +723,8 @@ describe('SyncController', () => {
                     expect(timing.offsetUs).toBe(-800_000 - DELAY_US);
                 }
             }
-            expect(endedUs).toBeGreaterThanOrEqual(1_000_000);
-            expect(endedUs).toBeLessThan(1_100_000);
+            expect(endedUs).toBeGreaterThanOrEqual(3_000_000);
+            expect(endedUs).toBeLessThan(3_100_000);
         });
 
         it('a join before the audio reference catches up once there is one', () => {

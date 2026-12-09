@@ -1206,7 +1206,7 @@ describe('createPipelines — LOC cushion cap by requested congestion control', 
     s.anchor();
     s.result.syncController.onVideoJoin();
     const cushion = s.schedule();
-    for (let t = 0; t < 6_000_000; t += 33_333) {
+    for (let t = 0; t < 8_000_000; t += 33_333) {
       s.at(100_000 + t);
       s.frame(1_000_000 - cushion - 600_000 + t);
     }

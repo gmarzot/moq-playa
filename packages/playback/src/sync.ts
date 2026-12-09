@@ -121,9 +121,9 @@ export class SyncController {
     /** Lowest lag of the current check window, the window before's, and when this one started. */
     private joinLag: { sinceUs: number; lowUs: number; beforeUs: number } | null = null;
 
-    /** How often a join must have gained on the audio clock, and by how much. */
-    private static readonly JOIN_CHECK_US = 1_000_000;
-    private static readonly JOIN_MIN_GAIN_US = 100_000;
+    /** How often a join must have gained on the audio clock, and by how much: long enough to ride out a short dip in delivery. */
+    private static readonly JOIN_CHECK_US = 3_000_000;
+    private static readonly JOIN_MIN_GAIN_US = 150_000;
 
     // ── Catch-up state ─────────────────────────────────────────
     private readonly wallClock: WallClockSource;
