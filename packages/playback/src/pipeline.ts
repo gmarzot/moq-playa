@@ -797,15 +797,19 @@ export class PlaybackPipeline {
     /**
      * Whether to wait for the frames missing before the buffered ones of `groupId`:
      * a FETCH or fill can deliver them after live frames of the same group. Ends at
-     * the gap timeout, when the buffer fills, and, with the head missing, once a
-     * later group can start.
+     * the gap timeout (at least the configured one for a join's first group, before
+     * any jitter is measured), when the buffer fills, and, with the head missing,
+     * once a later group can start.
      */
     private missingVideoMayArrive(groupId: bigint, headMissing: boolean): boolean {
         if (!this.isLive || this.buffer.size * 2 >= this.maxBufferDepth) return false;
         if (headMissing && this.lowestBufferedHead(groupId) !== null) return false;
         const now = this.clock.now();
         this.missingVideoSinceUs ??= now;
-        return now - this.missingVideoSinceUs < this.gapDetector.gapTimeoutUs;
+        const timeoutUs = this.resetPending
+            ? Math.max(this.gapDetector.gapTimeoutUs, this.configuredGapTimeoutUs)
+            : this.gapDetector.gapTimeoutUs;
+        return now - this.missingVideoSinceUs < timeoutUs;
     }
 
     /** Capture times of the first audio frame missing from the current group and of `next`; null when none is missing. */
