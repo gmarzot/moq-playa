@@ -2491,7 +2491,8 @@ async function main(): Promise<void> {
   // Periodic catalog refreshes repeat an unchanged catalog; logging each one
   // buries the stall lines. Log and redraw only on a real change.
   let lastCatalogKey = '';
-  const catalogKey = (cat: any): string => JSON.stringify({ ...cat, generatedAt: undefined });
+  // The version as sent too: draft-01 and draft-02 parse to the same catalog.
+  const catalogKey = (cat: any): string => JSON.stringify({ ...cat, generatedAt: undefined, receivedVersion });
   player.on('catalog_received', ({ catalog }) => {
     catalogArrived = true;
     lastCatalogKey = catalogKey(catalog);
