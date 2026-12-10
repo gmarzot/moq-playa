@@ -1720,7 +1720,8 @@ async function main(): Promise<void> {
     const prevDur = `previous dur ${ms(prev.end - prev.start)}ms`;
     if (start < prev.start) {
       traceJumpAtMs = nowMs;
-      const fate = e.trackName !== prev.track ? 'another rendition' : 'out of order, dropped';
+      // Arrival order only: the player reorders or drops it (the CMAF order counts say which).
+      const fate = e.trackName !== prev.track ? 'another rendition' : 'arrived out of order';
       traceLog(`trace video: ${where} starts ${ms(prev.start - start)}ms before the previous fragment (${fate}) · dur ${ms(end - start)}ms`);
     } else if (end <= maxEnd) {
       traceLog(`trace video: ${where} ends ${ms(maxEnd - end)}ms inside video already received (overlap, appended) · dur ${ms(end - start)}ms · ${prevDur}`);
@@ -2394,7 +2395,7 @@ async function main(): Promise<void> {
     targetLatencyMs = targetLatencyOverrideMs ?? catalogTargetLatencyMs;
     noteCatalogLatency(tracks);
     // Same header as the broadcaster's catalog panel.
-    catalogLabelText = catalogLabel(tracks.map((t) => t.packaging), cat?.version);
+    catalogLabelText = catalogLabel(tracks.map((t) => t.packaging), receivedVersion ?? cat?.version);
     renderCatalogStatus();
 
     // Display order only; the catalog keeps its published order.
@@ -2442,6 +2443,8 @@ async function main(): Promise<void> {
   // fields in display order; "parsed" shows the engine's catalog with deltas applied.
   let parsedCatalog: unknown = null;
   let receivedCatalog: string | null = null;
+  /** The last full catalog's `version` as sent; the parsed catalog holds the parser's number. */
+  let receivedVersion: unknown;
   let receivedBytes = 0;
   let deltasSinceReceived = 0;
   let showParsed = false;
@@ -2472,6 +2475,7 @@ async function main(): Promise<void> {
     const full = typeof obj === 'object' && obj !== null && !Array.isArray(obj)
       && 'version' in obj && (obj as { deltaUpdate?: unknown }).deltaUpdate !== true;
     if (full) {
+      receivedVersion = (obj as { version?: unknown }).version;
       receivedCatalog = JSON.stringify(orderCatalogForDisplay(obj), null, 2);
       receivedBytes = bytes;
       deltasSinceReceived = 0;
