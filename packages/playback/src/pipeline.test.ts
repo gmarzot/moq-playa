@@ -1821,10 +1821,10 @@ describe('PlaybackPipeline', () => {
 
     describe('video frames missing before live ones', () => {
         const CONFIG = new Uint8Array([0x01, 0x64]);
-        function setup(isLive = true) {
+        function setup(isLive = true, config?: PlaybackConfig) {
             const clock = new MockClock();
             clock.set(5_000_000);
-            const p = createPipeline({ mediaType: 'video', clock, isLive });
+            const p = createPipeline({ mediaType: 'video', clock, isLive, ...(config ? { config } : {}) });
             p.sync.setAudioReference(1_000_000_000n);
             const push = (group: number, ...objects: number[]) => {
                 for (const o of objects) {
@@ -1866,6 +1866,27 @@ describe('PlaybackPipeline', () => {
             tick();
             expect(decoded()).toEqual(['0:2', '0:3', '0:4', '0:5']);
             expect(commands.some((c) => c.type === 'reset')).toBe(false);
+        });
+
+        it('waits the configured gap timeout for the head of a join whose live frames come first', () => {
+            // On real paths live frames lead the fill or joining FETCH by 100-200 ms; the adaptive timeout is at its floor.
+            const { push, tick, decoded, count } = setup(true, { ...DEFAULT_CONFIG, gapTimeoutUs: 500_000, adaptiveTolerance: true });
+            push(0, 20, 21);
+            for (let o = 22; o < 28; o++) { tick(33_000); push(0, o); }
+            push(0, ...Array.from({ length: 20 }, (_, i) => i));
+            for (let i = 0; i < 60; i++) tick();
+            expect(decoded()).toEqual(Array.from({ length: 28 }, (_, i) => `0:${i}`));
+            expect(count('partial_group_abandoned')).toBe(0);
+        });
+
+        it('still starts a join at the next group at once when the head of the first never came', () => {
+            const { push, tick, decoded } = setup(true, { ...DEFAULT_CONFIG, gapTimeoutUs: 500_000, adaptiveTolerance: true });
+            push(0, 20, 21);
+            tick(33_000);
+            push(1, 0);
+            tick();
+            tick();
+            expect(decoded()).toEqual(['1:0']);
         });
 
         it('keeps a group whose missing frames came before a late tick', () => {
