@@ -998,6 +998,26 @@ describe('MediaPublisher — bounded backpressure', () => {
     expect(conn.sends.length).toBeLessThanOrEqual(15);
   });
 
+  it('video backlog runs from the chunk being sent to the newest one offered, and empties with the queue', async () => {
+    const conn = recordingConnection({ holdSends: true });
+    const pub = makePublisher(conn, { videoQueueMax: 3 });
+    pub.addVideoAlias(2n);
+    expect(pub.videoBacklog).toEqual({ ms: 0, bytes: 0 });
+
+    pub.publishVideo(new Uint8Array(100), kf(0));
+    await settle();
+    expect(pub.videoBacklog).toEqual({ ms: 0, bytes: 100 });
+    for (let i = 1; i <= 3; i++) pub.publishVideo(new Uint8Array(10), delta(i * 40_000));
+    expect(pub.videoBacklog).toEqual({ ms: 120, bytes: 130 });
+
+    // An overflow empties the queue; the chunk being sent still holds the line up.
+    pub.publishVideo(new Uint8Array(10), delta(160_000));
+    expect(pub.videoBacklog).toEqual({ ms: 160, bytes: 100 });
+
+    await conn.releaseAll();
+    expect(pub.videoBacklog).toEqual({ ms: 0, bytes: 0 });
+  });
+
   it('audio: sustained chunks far beyond the cap stay bounded, dropping the OLDEST', async () => {
     const conn = recordingConnection({ holdSends: true });
     const errors: string[] = [];

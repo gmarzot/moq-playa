@@ -41,6 +41,7 @@ const DEFAULT_BITRATE = 2_000_000;
  */
 export class WebCodecsVideoEncoder {
   private encoder: VideoEncoder | null = null;
+  private config: VideoEncoderConfig | null = null;
   private frameCount = 0;
   private keyframeInterval: number;
   private lastDescription: Uint8Array | null = null;
@@ -137,7 +138,15 @@ export class WebCodecsVideoEncoder {
       ...(options?.annexb && codec.startsWith('avc') ? { avc: { format: 'annexb' as const } } : {}),
     };
 
+    this.config = config;
     this.encoder.configure(config);
+  }
+
+  /** Change the target bitrate from the next frame on; the keyframe cadence is kept. */
+  setBitrate(bitrate: number): void {
+    if (!this.encoder || !this.config || this.encoder.state !== 'configured') return;
+    this.config = { ...this.config, bitrate };
+    this.encoder.configure(this.config);
   }
 
   /**

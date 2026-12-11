@@ -38,6 +38,7 @@ import type { DraftVersion } from '@openmoq/transport';
 import { isRequestStreamDraft } from '@openmoq/transport';
 import { buildChunk } from '../shared/browser/cmaf-mux.js';
 import { GroupBurstConnection, type GroupBurstOptions } from './group-burst.js';
+import type { VideoBacklog } from './upload-bitrate.js';
 import {
   LOCMAF_VERSION, LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, serializeLocmafObject, type LocmafVersion,
   type LocmafTrackContext,
@@ -371,6 +372,9 @@ export class MediaPublisher {
   private readonly audioQueue: QueuedAudio[] = [];
   private videoPump: Promise<void> = Promise.resolve();
   private videoPumping = false;
+  /** The chunk the video pump is sending, and the newest capture timestamp offered. */
+  private videoSending: QueuedVideo | null = null;
+  private videoNewestUs = 0;
   /** In-flight audio publications (bounded by {@link audioMaxInFlight}). */
   private readonly audioInFlight = new Set<Promise<void>>();
   /** Grouped audio is serial: a group's objects go in order on one subgroup. */
@@ -710,6 +714,15 @@ export class MediaPublisher {
   /** Enqueued but not yet sent, against videoQueueMax / audioQueueMax. */
   get videoQueueDepth(): number { return this.videoQueue.length; }
   get audioQueueDepth(): number { return this.audioQueue.length; }
+  /** Video offered but not yet sent, the chunk being sent included. */
+  get videoBacklog(): VideoBacklog {
+    const sending = this.videoSending;
+    if (sending === null) return { ms: 0, bytes: 0 };
+    return {
+      ms: Math.max(0, this.videoNewestUs - sending.meta.timestampUs) / 1000,
+      bytes: this.videoQueue.reduce((sum, { data }) => sum + data.byteLength, sending.data.byteLength),
+    };
+  }
   get queueLimits(): { video: number; audio: number } {
     return { video: this.videoQueueMax, audio: this.audioQueueMax };
   }
@@ -721,6 +734,7 @@ export class MediaPublisher {
    */
   publishVideo(data: Uint8Array, meta: VideoChunkMeta): void {
     if (this.stopped || !this.deliverable('video')) return;
+    this.videoNewestUs = meta.timestampUs;
     if (this.videoQueue.length >= this.videoQueueMax) {
       // Overflow: the queued dependents can never all be delivered in time —
       // continuity is lost. Invalidate the whole backlog and recover at the
@@ -843,6 +857,7 @@ export class MediaPublisher {
       try {
         while (this.videoQueue.length > 0 && !this.stopped) {
           const item = this.videoQueue.shift()!;
+          this.videoSending = item;
           try {
             await this.sendVideoChunk(item.data, item.meta);
           } catch (err) {
@@ -850,6 +865,7 @@ export class MediaPublisher {
           }
         }
       } finally {
+        this.videoSending = null;
         this.videoPumping = false;
       }
     })();
