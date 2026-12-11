@@ -42,6 +42,7 @@ export class UploadBitrate {
   /** Readings of the current slow spell, at most one window; empty when calm. */
   private slow: Sample[] = [];
   private calmSinceMs: number | null = null;
+  private lastSentBytes = 0;
   /** The last cut, until its backlog has cleared. */
   private clearing: {
     atMs: number; sentBytes: number; settleBps: number; checkedMs: number; checkedBytes: number;
@@ -54,10 +55,16 @@ export class UploadBitrate {
 
   /**
    * One reading, taken per encoded frame. `sentBytes` is the running total of
-   * video sent; a lower total than before is a new session. Returns the new
-   * bitrate when it changes, else null.
+   * video sent; a lower total than before is a new session, which keeps the
+   * bitrate but not its measurements. Returns the new bitrate when it changes,
+   * else null.
    */
   update(nowMs: number, backlog: VideoBacklog, sentBytes: number): number | null {
+    if (sentBytes < this.lastSentBytes) {
+      this.slow = [];
+      this.clearing = null;
+    }
+    this.lastSentBytes = sentBytes;
     if (backlog.ms <= SLOW_MS) {
       this.slow = [];
       if (this.calmSinceMs === null) {
@@ -67,7 +74,6 @@ export class UploadBitrate {
       return this.clearing ? this.settle(nowMs) : this.raise(nowMs);
     }
     this.calmSinceMs = null;
-    if (this.slow.length > 0 && sentBytes < this.slow[0]!.sentBytes) this.slow = [];
     this.slow.push({ atMs: nowMs, backlogBytes: backlog.bytes, sentBytes });
     while (this.slow.length > 1 && nowMs - this.slow[1]!.atMs >= WINDOW_MS) this.slow.shift();
     return this.lower(nowMs, backlog.bytes, sentBytes);

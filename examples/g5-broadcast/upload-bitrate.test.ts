@@ -90,10 +90,21 @@ describe('UploadBitrate', () => {
     expect(changes[1]![0]).toBeLessThan(9);
   });
 
-  it('starts its measurement again when the sent total restarts with a new session', () => {
+  it('a new session keeps the bitrate and drops what the old one measured', () => {
     const upload = new UploadBitrate(CHOSEN);
     for (let t = 0; t <= 900; t += 100) upload.update(t, { ms: 500, bytes: 1_000 }, 5_000_000);
     expect(upload.update(1_000, { ms: 500, bytes: 1_000 }, 0)).toBeNull();
     expect(upload.currentBps).toBe(CHOSEN);
+
+    for (let t = 1_100; t <= 2_000; t += 100) upload.update(t, { ms: 500, bytes: 1_000 }, 250_000);
+    const cut = upload.currentBps;
+    expect(cut).toBeLessThan(CHOSEN);
+    // Calm on the new session: no settling on the old one's send rate, the next change is a raise.
+    const changes: number[] = [];
+    for (let t = 3_000; t <= 8_000; t += 100) {
+      const next = upload.update(t, { ms: 0, bytes: 0 }, t - 3_000);
+      if (next !== null) changes.push(t, next);
+    }
+    expect(changes).toEqual([8_000, cut + CHOSEN / 10]);
   });
 });
