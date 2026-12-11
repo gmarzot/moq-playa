@@ -9604,8 +9604,7 @@ describe('MoqtPlayer', () => {
       simulateRenderedFrames(10);
       const subsBefore = (adapter.subscribe as any).mock.calls.length;
 
-      advanceClock(16_000_000);
-      player.tick();
+      feedGroups(16, 8);
 
       expect(hasSubscribeTo('video-0', subsBefore)).toBe(true);
       await player.destroy();
@@ -9619,8 +9618,7 @@ describe('MoqtPlayer', () => {
       feedGroups(8);
       simulateRenderedFrames(10);
       const subsBefore = (adapter.subscribe as any).mock.calls.length;
-      advanceClock(16_000_000);
-      player.tick();
+      feedGroups(16, 8);
       expect(hasSubscribeTo('video-0', subsBefore)).toBe(false);
 
       (player as any).applyCatalogUpdate(full);
@@ -10521,9 +10519,47 @@ describe('MoqtPlayer', () => {
 
     it('an emergency steps to the rung the received rate carries, past rungs above it', async () => {
       const ms = createMockMediaSource(0);
-      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
+      let nowUs = 0;
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0, clock: { now: () => nowUs } });
       // 600 kbps received: 0.7 of it is under every lower rung, so the lowest.
-      for (let i = 0; i <= 6; i++) (player as any).bandwidthEstimator.recordGroup(75_000, i * 1_000_000);
+      for (let i = 0; i <= 6; i++) {
+        nowUs = i * 1_000_000;
+        (player as any).observeVideoPayload('video-0', 75_000);
+      }
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-2');
+      expect(subscribedSince(adapter, before)).not.toContain('video-1');
+      await player.destroy();
+    });
+
+    it('an emergency right after a capacity drop steps to the rung the last window carries', async () => {
+      const ms = createMockMediaSource(0);
+      let nowUs = 0;
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0, clock: { now: () => nowUs } });
+      // 4 Mbps, then a 1 Mbps window: the smoothed rate still carries video-1, the last window only video-2.
+      for (let i = 0; i <= 6; i++) {
+        nowUs = i * 1_000_000;
+        (player as any).observeVideoPayload('video-0', 500_000);
+      }
+      nowUs = 7_000_000;
+      (player as any).observeVideoPayload('video-0', 125_000);
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-2');
+      expect(subscribedSince(adapter, before)).not.toContain('video-1');
+      await player.destroy();
+    });
+
+    it('an emergency after a window with nothing received steps to the lowest rung', async () => {
+      const ms = createMockMediaSource(0);
+      let nowUs = 0;
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0, clock: { now: () => nowUs } });
+      for (let i = 0; i <= 6; i++) {
+        nowUs = i * 1_000_000;
+        (player as any).observeVideoPayload('video-0', 500_000);
+      }
+      nowUs = 7_000_000;
       const before = (adapter.subscribe as any).mock.calls.length;
       for (let i = 0; i < 5; i++) player.tick();
       expect(subscribedSince(adapter, before)).toContain('video-2');
@@ -10533,9 +10569,13 @@ describe('MoqtPlayer', () => {
 
     it('an emergency passes over a rung that does not decode', async () => {
       const ms = createMockMediaSource(0);
-      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
+      let nowUs = 0;
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0, clock: { now: () => nowUs } });
       (player as any).undecodableVideoTracks.add('video-2');
-      for (let i = 0; i <= 6; i++) (player as any).bandwidthEstimator.recordGroup(75_000, i * 1_000_000);
+      for (let i = 0; i <= 6; i++) {
+        nowUs = i * 1_000_000;
+        (player as any).observeVideoPayload('video-0', 75_000);
+      }
       const before = (adapter.subscribe as any).mock.calls.length;
       for (let i = 0; i < 5; i++) player.tick();
       expect(subscribedSince(adapter, before)).toContain('video-1');
@@ -10546,8 +10586,14 @@ describe('MoqtPlayer', () => {
     it('an emergency retries past a rung canDecodeVideo rejects', async () => {
       const ms = createMockMediaSource(0);
       const canDecodeVideo = vi.fn(async (t: { name: string }) => t.name !== 'video-2');
-      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0, canDecodeVideo } as Partial<MoqtPlayerConfig>);
-      for (let i = 0; i <= 6; i++) (player as any).bandwidthEstimator.recordGroup(75_000, i * 1_000_000);
+      let nowUs = 0;
+      const { adapter, player } = await loadCmafAbr(ms, {
+        startLevel: 0, canDecodeVideo, clock: { now: () => nowUs },
+      } as Partial<MoqtPlayerConfig>);
+      for (let i = 0; i <= 6; i++) {
+        nowUs = i * 1_000_000;
+        (player as any).observeVideoPayload('video-0', 75_000);
+      }
       const before = (adapter.subscribe as any).mock.calls.length;
       player.tick();
       await new Promise(r => setTimeout(r, 0));
@@ -10994,14 +11040,35 @@ describe('MoqtPlayer', () => {
         await player.destroy();
       });
 
+      it('counts the playing rung only, and restarts the received rate when a switch commits', async () => {
+        const { player } = await loadLive(400_000);
+        for (let i = 0; i <= 6; i++) {
+          clockUs = i * S;
+          (player as any).observeVideoPayload('video-1', 200_000);
+          (player as any).observeVideoPayload('video-2', 1_000_000);
+        }
+        expect((player as any).videoReceivedKbps()).toBeCloseTo(1600, 0);
+        (player as any).flushCmafStagedBuffer({
+          oldTrackName: 'video-1', newTrackName: 'video-2', reason: 'bandwidth', abrAction: 'downshift',
+        });
+        expect((player as any).videoReceivedKbps()).toBe(0);
+        for (let i = 7; i <= 13; i++) {
+          clockUs = i * S;
+          (player as any).observeVideoPayload('video-2', 50_000);
+        }
+        expect((player as any).videoReceivedKbps()).toBeCloseTo(400, 0);
+        await player.destroy();
+      });
+
       it('an arrival rate near the current bitrate does not step down a live stream', async () => {
         const { player, subscribedTo } = await loadLive(400_000);
-        const est = (player as any).bandwidthEstimator;
-        // 1.6 Mbps arrival on the 1.5 Mbps level: the publisher's pace, not the link's limit.
-        for (let i = 0; i < 8; i++) est.recordGroup(20_000, (i + 1) * 100_000);
-        clockUs = 1 * S;
+        // 1.6 Mbps received on the 1.5 Mbps level: the publisher's pace, not the link's limit.
+        for (let i = 0; i <= 6; i++) {
+          clockUs = i * S;
+          (player as any).observeVideoPayload('video-1', 200_000);
+        }
         player.tick();
-        expect(est.getEstimateKbps()).toBeGreaterThan(0);
+        expect((player as any).videoReceivedKbps()).toBeGreaterThan(0);
         expect(subscribedTo('video-2')).toBe(false);
         await player.destroy();
       });
@@ -11018,11 +11085,52 @@ describe('MoqtPlayer', () => {
         await player.destroy();
       });
 
-      it('holds inside the hysteresis band: room to stay, not to climb', async () => {
-        // 5 Mbps: above 1.5x the 1.5 Mbps level, below 2.25x the 3 Mbps one.
+      describe('after a switch commits', () => {
+        const commitSwitch = (player: MoqtPlayer) => (player as any).flushCmafStagedBuffer({
+          oldTrackName: 'video-0', newTrackName: 'video-1', reason: 'bandwidth', abrAction: 'downshift',
+        });
+
+        it('an empty buffer does not step down until the splice has settled', async () => {
+          const { player, subscribedTo } = await loadLive(0);
+          clockUs = 10 * S;
+          commitSwitch(player);
+          player.tick();
+          clockUs = 11.9 * S;
+          player.tick();
+          expect(subscribedTo('video-2')).toBe(false);
+          clockUs = 12 * S;
+          player.tick();
+          expect(subscribedTo('video-2')).toBe(true);
+          await player.destroy();
+        });
+
+        it('a stall still steps down while the splice settles', async () => {
+          const { player, subscribedTo, ms } = await loadLive(0);
+          clockUs = 10 * S;
+          commitSwitch(player);
+          (ms as any).onStall(1_500);
+          expect(subscribedTo('video-2')).toBe(true);
+          await player.destroy();
+        });
+      });
+
+      it('climbs at 1.5x the target on a measured link rate', async () => {
         const { player, subscribedTo } = await loadLive(400_000);
         clockUs = 10 * S;
-        timeObjects(player, 5_000);
+        timeObjects(player, 4_400);
+        for (let i = 0; i < 3; i++) player.tick();
+        expect(subscribedTo('video-0')).toBe(false);
+        timeObjects(player, 4_600, 16);
+        player.tick();
+        expect(subscribedTo('video-0')).toBe(true);
+        await player.destroy();
+      });
+
+      it('holds inside the hysteresis band: room to stay, not to climb', async () => {
+        // 4 Mbps: above 1.5x the 1.5 Mbps level, below 1.5x the 3 Mbps one.
+        const { player, subscribedTo } = await loadLive(400_000);
+        clockUs = 10 * S;
+        timeObjects(player, 4_000);
         for (let i = 0; i < 3; i++) player.tick();
         expect(subscribedTo('video-0')).toBe(false);
         expect(subscribedTo('video-2')).toBe(false);
@@ -11063,11 +11171,11 @@ describe('MoqtPlayer', () => {
           await player.destroy();
         });
 
-        it('does not climb onto a late rung the link cannot carry', async () => {
+        it('does not climb onto a late rung without link headroom', async () => {
           const { player, adapter, subscribedTo } = await loadLive(500_000, ladderWithout(['video-0', 'video-2']));
           clockUs = 10 * S;
           await deliverCatalog(adapter, 1, ladderWithout(['video-2']));
-          timeObjects(player, 5_000);
+          timeObjects(player, 4_000);
           player.tick();
           expect(subscribedTo('video-0')).toBe(false);
           await player.destroy();
@@ -11351,30 +11459,48 @@ describe('MoqtPlayer', () => {
         await player.destroy();
       });
 
-      it('dropping over 5% of frames on a rung steps down', async () => {
+      it('dropping over 15% of frames on a rung steps down', async () => {
         const { player, subscribedTo, ms } = await loadLive(500_000);
         let q = { totalFrames: 1000, droppedFrames: 0 };
         ms.getPlaybackQuality = vi.fn(() => q);
         clockUs = 1 * S;
         player.tick();
-        q = { totalFrames: 1300, droppedFrames: 30 };
-        clockUs = 7 * S;
+        q = { totalFrames: 1400, droppedFrames: 80 };
+        clockUs = 14 * S;
         player.tick();
         expect(subscribedTo('video-2')).toBe(true);
-        expect((player as any).decodeCap).toEqual({ kbps: 1500, untilUs: 7 * S + 300 * S });
+        expect((player as any).decodeCap).toEqual({ kbps: 1500, untilUs: 14 * S + 300 * S });
         await player.destroy();
       });
 
-      it('a few dropped frames do not step down', async () => {
+      it('dropping under 15% of frames does not step down', async () => {
         const { player, subscribedTo, ms } = await loadLive(500_000);
         let q = { totalFrames: 1000, droppedFrames: 0 };
         ms.getPlaybackQuality = vi.fn(() => q);
         clockUs = 1 * S;
         player.tick();
-        q = { totalFrames: 1300, droppedFrames: 10 };
-        clockUs = 7 * S;
+        q = { totalFrames: 1400, droppedFrames: 40 };
+        clockUs = 14 * S;
         player.tick();
         expect(subscribedTo('video-2')).toBe(false);
+        await player.destroy();
+      });
+
+      it('frames dropped at a switch splice do not step down', async () => {
+        const { player, subscribedTo, ms } = await loadLive(500_000);
+        let q = { totalFrames: 1000, droppedFrames: 0 };
+        ms.getPlaybackQuality = vi.fn(() => q);
+        clockUs = 1 * S;
+        player.tick();
+        q = { totalFrames: 1150, droppedFrames: 10 };     // a burst, short of a window
+        clockUs = 6 * S;
+        player.tick();
+        expect((player as any).decodeCap).toBeNull();
+        q = { totalFrames: 1400, droppedFrames: 10 };
+        clockUs = 14 * S;
+        player.tick();
+        expect(subscribedTo('video-2')).toBe(false);
+        expect((player as any).decodeCap).toBeNull();
         await player.destroy();
       });
 
@@ -11387,8 +11513,8 @@ describe('MoqtPlayer', () => {
         q = { totalFrames: 1060, droppedFrames: 60 };     // no new frame presented
         clockUs = 1.6 * S;
         player.tick();
-        q = { totalFrames: 1300, droppedFrames: 150 };
-        clockUs = 7 * S;
+        q = { totalFrames: 1400, droppedFrames: 150 };
+        clockUs = 14 * S;
         player.tick();
         expect(subscribedTo('video-2')).toBe(false);
         expect((player as any).decodeCap).toBeNull();
@@ -11403,8 +11529,8 @@ describe('MoqtPlayer', () => {
         player.tick();
         clockUs = 3 * S;
         ms.onStall?.(300, 'media-gap');
-        q = { totalFrames: 1300, droppedFrames: 30 };
-        clockUs = 7 * S;
+        q = { totalFrames: 1400, droppedFrames: 80 };
+        clockUs = 14 * S;
         player.tick();
         expect(subscribedTo('video-2')).toBe(false);
         expect((player as any).decodeCap).toBeNull();

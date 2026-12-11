@@ -35,6 +35,7 @@ import type { MoqtObject, ObjectDatagram, SubgroupHeader } from '@openmoq/transp
 import type { MoqtObjectData } from '@openmoq/transport';
 import { getSubgroupIdMode, SubgroupIdMode } from '@openmoq/transport';
 import { PlaybackPipeline, SyncController, BandwidthEstimator, DeliveryLagDetector, isKeyframePayload } from '@openmoq/playback';
+import { ReceivedPayloadRate } from './received-payload-rate.js';
 import { BufferBasedController } from '@openmoq/playback';
 import type { ClockSource, DecoderCommand, PlaybackEvent, RecoveryAction, RecoveryController, DecoderFeedback } from '@openmoq/playback';
 import type { AltGroup, CatalogState, CatalogTrack } from '@openmoq/msf';
@@ -485,8 +486,10 @@ export class MoqtPlayer {
   private qualityController: QualityController | null = null;
   private bandwidthEstimator: BandwidthEstimator | null = null;
   private bufferAbrController: BufferBasedController | null = null;
-  private bwEstimatorGroupId: bigint = -1n;
-  private bwEstimatorGroupBytes = 0;
+  /** Received payload rate of the playing video track; a committed switch starts a new one. */
+  private videoReceivedRate: { track: string; rate: ReceivedPayloadRate } | null = null;
+  /** When the last video switch committed (µs). */
+  private lastVideoSwitchCommitUs = Number.NEGATIVE_INFINITY;
   /** Estimated GOP duration in µs, computed from first two group arrivals. */
   private estimatedGopDurationUs = 2_000_000; // default 2s
   private subscriptionManager: SubscriptionManager | null = null;
@@ -2292,9 +2295,7 @@ export class MoqtPlayer {
       if (mediaType === 'video' || mediaType === 'audio') {
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
       }
-      if (mediaType === 'video' && bytes > 0) {
-        this.bandwidthEstimator?.recordGroup(bytes, this.clock.now());
-      }
+      if (mediaType === 'video' && bytes > 0) this.observeVideoPayload(trackName, bytes);
     } else {
       this._stats.recordGapObject();
     }
@@ -3611,6 +3612,7 @@ export class MoqtPlayer {
     }
     this.pendingVideoSwitch = null;
     this.switchInProgress = false;
+    this.lastVideoSwitchCommitUs = this.clock.now();
 
     // Switch is now committed — commit controllers, record stat, fire event.
     // All mutation is deferred to this point. ABR/recovery initiation paths
@@ -3781,6 +3783,7 @@ export class MoqtPlayer {
     });
     this.subscriptionManager = new SubscriptionManager();
     this.bandwidthEstimator = new BandwidthEstimator();
+    this.videoReceivedRate = null;
     this.resetVideoLag();
 
     // Set draft version for version-aware KVP encoding
@@ -3861,20 +3864,7 @@ export class MoqtPlayer {
         this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
         this.recordDeliverySpans(obj);
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
-        if (mediaType === 'video' && bytes > 0) {
-          const gid = BigInt(obj.groupId);
-          if (gid !== this.bwEstimatorGroupId) {
-            if (this.bwEstimatorGroupBytes > 0) {
-              this.bandwidthEstimator?.recordGroup(
-                this.bwEstimatorGroupBytes, this.clock.now(),
-              );
-            }
-            this.bwEstimatorGroupId = gid;
-            this.bwEstimatorGroupBytes = bytes;
-          } else {
-            this.bwEstimatorGroupBytes += bytes;
-          }
-        }
+        if (mediaType === 'video' && bytes > 0) this.observeVideoPayload(trackName, bytes);
       } else {
         this._stats.recordGapObject();
       }
@@ -3947,10 +3937,7 @@ export class MoqtPlayer {
         if (mediaType === 'video' || mediaType === 'audio') {
           this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
         }
-        // CMAF: one moof+mdat per group — each object IS a group
-        if (mediaType === 'video' && bytes > 0) {
-          this.bandwidthEstimator?.recordGroup(bytes, this.clock.now());
-        }
+        if (mediaType === 'video' && bytes > 0) this.observeVideoPayload(trackName, bytes);
       } else {
         this._stats.recordGapObject();
       }
@@ -7446,9 +7433,9 @@ export class MoqtPlayer {
   /** A stall this soon after an ABR upshift fails it: a rung the device cannot keep up with can take that long to stall. */
   private static readonly ABR_UPSHIFT_STALL_TRIAL_US = 120_000_000;
   /** MSE: a rung whose dropped share of video frames tops this over a window is beyond the device's decoder. */
-  private static readonly DECODE_DROP_SHARE = 0.05;
-  private static readonly DECODE_WINDOW_US = 5_000_000;
-  private static readonly DECODE_MIN_FRAMES = 60;
+  private static readonly DECODE_DROP_SHARE = 0.15;
+  /** Video frames per decode window. */
+  private static readonly DECODE_WINDOW_FRAMES = 375;
   /** How long Auto stays below a rung the device could not decode. */
   private static readonly DECODE_CAP_US = 300_000_000;
   /** No new frame presented for this long: the picture is frozen, and frames dropped meanwhile are not judged. */
@@ -7481,15 +7468,46 @@ export class MoqtPlayer {
   private static readonly ABR_LINK_LAG_MEMORY_US = 30_000_000;
   /** An emergency step-down picks a rung at most this share of the received rate. */
   private static readonly ABR_EMERGENCY_GOODPUT_SHARE = 0.7;
+  /** Live: an upshift needs the measured link rate at this multiple of the target rung. */
+  private static readonly ABR_LINK_UPSHIFT_MULTIPLE = 1.5;
+  /** MSE: buffer depth this soon after a switch commits reads the splice, not the link. */
+  private static readonly ABR_SWITCH_SETTLE_US = 2_000_000;
   /** MSE: a gap this short just ahead of the playhead is a switch's, not starvation. */
   private static readonly MSE_SHORT_HOLE_SEC = 2;
 
-  /** Emergency step-down target: the highest lower rung the received rate carries, at least one rung down. */
+  /** Counts payload of the playing video track only: a switch's overlap belongs to neither. */
+  private observeVideoPayload(trackName: string, bytes: number): void {
+    if (trackName !== this.qualityController?.currentVideoTrack?.name) return;
+    if (this.videoReceivedRate?.track !== trackName) {
+      this.videoReceivedRate = { track: trackName, rate: new ReceivedPayloadRate() };
+    }
+    this.videoReceivedRate.rate.observe(bytes, this.clock.now());
+  }
+
+  /** Received rate of the playing video track in kbps; 0 while it warms up. */
+  private videoReceivedKbps(): number {
+    const r = this.videoReceivedRate;
+    if (!r || r.track !== this.qualityController?.currentVideoTrack?.name) return 0;
+    return r.rate.read(this.clock.now()) ?? 0;
+  }
+
+  /** Received rate for an emergency: the lower of the smoothed rate, which lags a capacity drop, and the last window. Null while warming up. */
+  private videoEmergencyKbps(): number | null {
+    const r = this.videoReceivedRate;
+    if (!r || r.track !== this.qualityController?.currentVideoTrack?.name) return null;
+    const now = this.clock.now();
+    const smoothed = r.rate.read(now);
+    const latest = r.rate.readLatest(now);
+    return smoothed === null || latest === null ? smoothed : Math.min(smoothed, latest);
+  }
+
+  /** Emergency step-down target: the highest lower rung the recent received rate carries, at least one rung down. */
   private emergencyDownTarget(): CatalogTrack | null {
     const qc = this.qualityController;
     if (!qc) return null;
-    const goodputKbps = (this.bandwidthEstimator?.getEstimateKbps() ?? 0) * MoqtPlayer.ABR_EMERGENCY_GOODPUT_SHARE;
-    return qc.peekVideoQualityAtMost(goodputKbps > 0 ? goodputKbps : Number.POSITIVE_INFINITY, this.undecodableVideoTracks);
+    const kbps = this.videoEmergencyKbps();
+    const goodputKbps = kbps === null ? Number.POSITIVE_INFINITY : kbps * MoqtPlayer.ABR_EMERGENCY_GOODPUT_SHARE;
+    return qc.peekVideoQualityAtMost(goodputKbps, this.undecodableVideoTracks);
   }
 
   /** MSE: the playhead sits in a short gap between buffered ranges. */
@@ -7574,11 +7592,11 @@ export class MoqtPlayer {
       this.decodeWindow = { atUs: now, total: q.totalFrames, dropped: q.droppedFrames, track };
       return false;
     }
-    if (now - w.atUs < MoqtPlayer.DECODE_WINDOW_US) return false;
     const frames = q.totalFrames - w.total;
+    if (frames < MoqtPlayer.DECODE_WINDOW_FRAMES) return false;
     const dropped = q.droppedFrames - w.dropped;
     this.decodeWindow = { atUs: now, total: q.totalFrames, dropped: q.droppedFrames, track };
-    return frames >= MoqtPlayer.DECODE_MIN_FRAMES && dropped / frames > MoqtPlayer.DECODE_DROP_SHARE;
+    return dropped / frames > MoqtPlayer.DECODE_DROP_SHARE;
   }
 
   private noteAbrDownshift(now: number, stall = false): void {
@@ -7661,7 +7679,7 @@ export class MoqtPlayer {
     const now = this.clock.now();
     const live = this.qualityController.currentVideoTrack?.isLive === true;
     const upshiftWaitUs = this.abrUpshiftWaitUs(live, now);
-    const arrivalKbps = this.bandwidthEstimator?.getEstimateKbps() ?? 0;
+    const arrivalKbps = this.videoReceivedKbps();
     const linkKbps = live ? (this.bandwidthEstimator?.getBurstKbps(now) ?? 0) : 0;
     // On live the arrival rate is the publisher's pace; the link rate shows the headroom.
     const bandwidthKbps = Math.max(arrivalKbps, linkKbps);
@@ -7714,6 +7732,8 @@ export class MoqtPlayer {
         effectiveBufferUs = 0;
       } else if (bufferUs === null) {
         return; // no trustworthy signal yet — hold
+      } else if (now - this.lastVideoSwitchCommitUs < MoqtPlayer.ABR_SWITCH_SETTLE_US) {
+        return; // stalls still step down through the MSE stall handler
       } else if (bufferUs === 0 && this.mediaBufferedPastShortHole(this.mediaSource)) {
         // A switch's gap ahead of the playhead: thin, not empty; a lower rung would not fill it.
         effectiveBufferUs = this.bufferAbrController.lowThresholdUs;
@@ -7740,6 +7760,7 @@ export class MoqtPlayer {
     let decision = this.bufferAbrController.evaluate({
       bufferDepthUs: effectiveBufferUs,
       bandwidthEstimateKbps: bandwidthKbps,
+      ...(linkKbps > 0 ? { upshiftBandwidthMultiple: MoqtPlayer.ABR_LINK_UPSHIFT_MULTIPLE } : {}),
     });
     // Live without link-rate samples: arrival is the publisher's pace, so the headroom is
     // unknown. Try one rung up on trial, once the previous upshift has had its trial.
