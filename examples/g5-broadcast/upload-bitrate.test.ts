@@ -11,6 +11,7 @@ const FRAME_MS = 1000 / 24;
 function run(upload: UploadBitrate, seconds: number, linkBps: (sec: number) => number, startSec = 0) {
   const queue: Array<{ atMs: number; bytes: number; left: number }> = [];
   const changes: Array<[number, number]> = [];
+  upload.newSession();
   let sent = 0;
   let peakMs = 0;
   for (let i = 0; i < seconds * 24; i++) {
@@ -90,19 +91,20 @@ describe('UploadBitrate', () => {
     expect(changes[1]![0]).toBeLessThan(9);
   });
 
-  it('a new session keeps the bitrate and drops what the old one measured', () => {
+  it.each([['sent video', 250_000], ['sent nothing', 0]])('a new session keeps the bitrate and drops what the old one measured (%s)', (_, sent) => {
     const upload = new UploadBitrate(CHOSEN);
-    for (let t = 0; t <= 900; t += 100) upload.update(t, { ms: 500, bytes: 1_000 }, 5_000_000);
+    for (let t = 0; t <= 900; t += 100) upload.update(t, { ms: 500, bytes: 1_000 }, sent);
+    upload.newSession();
     expect(upload.update(1_000, { ms: 500, bytes: 1_000 }, 0)).toBeNull();
-    expect(upload.currentBps).toBe(CHOSEN);
 
-    for (let t = 1_100; t <= 2_000; t += 100) upload.update(t, { ms: 500, bytes: 1_000 }, 250_000);
+    for (let t = 1_100; t <= 2_000; t += 100) upload.update(t, { ms: 500, bytes: 1_000 }, sent);
     const cut = upload.currentBps;
     expect(cut).toBeLessThan(CHOSEN);
+    upload.newSession();
     // Calm on the new session: no settling on the old one's send rate, the next change is a raise.
     const changes: number[] = [];
     for (let t = 3_000; t <= 8_000; t += 100) {
-      const next = upload.update(t, { ms: 0, bytes: 0 }, t - 3_000);
+      const next = upload.update(t, { ms: 0, bytes: 0 }, 0);
       if (next !== null) changes.push(t, next);
     }
     expect(changes).toEqual([8_000, cut + CHOSEN / 10]);

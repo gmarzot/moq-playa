@@ -1703,6 +1703,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
     wirePublication: (session) => {
       const mediaPublisher = session.publisher;
       currentPublisher = mediaPublisher;
+      uploadBitrate?.newSession();
       currentSession = session;
       const ve = videoEncoder!;
       ve.onChunk = (data, isKeyframe, timestamp, duration, description) => {
