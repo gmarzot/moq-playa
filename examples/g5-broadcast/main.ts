@@ -30,6 +30,7 @@ import {
 import type { AnalyticsOptions } from './analytics.js';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
 import type { MediaPublisher, MediaPublisherOptions } from './media-publisher.js';
+import { UploadBitrate } from './upload-bitrate.js';
 import {
   CMAF_AUDIO_TRACK_ID, CMAF_VIDEO_TRACK_ID, DEFAULT_AUDIO_FRAMES_PER_GROUP, parseAudioFramesPerGroup,
 } from './media-publisher.js';
@@ -671,6 +672,8 @@ function setState(label: string, cls: BroadcastState): void {
 // here, never its counters: a superseded attempt must not write into its
 // replacement's UI, so resetBroadcastUi clears it.
 let currentPublisher: MediaPublisher | null = null;
+/** The bitrate the upload carries; kept across reconnects of one broadcast. */
+let uploadBitrate: UploadBitrate | null = null;
 let currentConnection: MoqtConnection | null = null;
 let currentTransport: { close(): void } | null = null;
 let currentSession: BroadcastSession | null = null;
@@ -781,7 +784,7 @@ function renderStatusBadges(): void {
 
 /** Metrics-row hover text. */
 const CELL_TIPS: Record<string, string> = {
-  'bitrate a/v': 'Sent kbps, audio/video.',
+  'bitrate a/v': 'Sent kbps, audio/video. Small: the video target while the upload is slow.',
   'fps enc': 'Video frames encoded per second.',
   'target': 'Target latency in the catalog.',
   'objects a/v': 'Objects sent, audio/video.',
@@ -842,6 +845,10 @@ function renderStatusStats(): void {
   encodeMsCount = 0;
 }
 
+/** The video target while it is below the chosen bitrate. */
+const loweredTarget = (): string => (uploadBitrate && uploadBitrate.currentBps < uploadBitrate.chosenBps
+  ? ` · target ${Math.round(uploadBitrate.currentBps / 1000)}` : '');
+
 function renderMetrics(): void {
   const p = currentPublisher;
   const now = performance.now();
@@ -867,7 +874,7 @@ function renderMetrics(): void {
 
   // Measurements only; relay, namespace and draft are on the title line.
   diagGrid.innerHTML = [
-    cell('bitrate a/v', p ? `${aKbps.toFixed(0)}/${vKbps.toFixed(0)}${u('kbps')}` : '—', p ? 'num' : 'idle'),
+    cell('bitrate a/v', p ? `${aKbps.toFixed(0)}/${vKbps.toFixed(0)}${u(`kbps${loweredTarget()}`)}` : '—', p ? 'num' : 'idle'),
     cell('fps enc', p ? fpsEnc.toFixed(0) : '—', p ? 'num' : 'idle'),
     // A setting published in the catalog, so it reads the same live or idle.
     cell('target', `${targetLatencyMs}${u('ms')}`, 'num'),
@@ -1244,6 +1251,19 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
     }, delayMs);
   }
 
+  /** Give the encoder the bitrate the upload carries; logs when that leaves the chosen one and when it is back. */
+  const followUpload = (ve: WebCodecsVideoEncoder, publisher: MediaPublisher): void => {
+    const upload = uploadBitrate!;
+    const fromBps = upload.currentBps;
+    const toBps = upload.update(performance.now(), publisher.videoBacklog, publisher.videoByteCount);
+    if (toBps === null) return;
+    ve.setBitrate(toBps);
+    const change = `${Math.round(fromBps / 1000)} → ${Math.round(toBps / 1000)} kbps`;
+    if (toBps === upload.chosenBps) log(`Upload recovered: video bitrate ${change}`);
+    else if (fromBps === upload.chosenBps) log(`Upload slow: video bitrate ${change}, following the upload`);
+    else if (debug) log(`Upload: video bitrate ${change}`);
+  };
+
   const attempt: BroadcastAttempt = new BroadcastAttempt({
     // 1. Start capture — audio settings are ATTEMPT-LOCAL, derived from the
     // actual tracks (a screen capture without audio yields none).
@@ -1315,6 +1335,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // encoded while the session drains.
       ctx.onCancel(() => { try { ve.destroy(); } catch { /* already destroyed */ } });
       videoEncoder = ve;
+      uploadBitrate = new UploadBitrate(videoBitrate);
       ve.configure(activeVideoCodec, width, height, {
         bitrate: videoBitrate,
         framerate: fps,
@@ -1682,6 +1703,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
     wirePublication: (session) => {
       const mediaPublisher = session.publisher;
       currentPublisher = mediaPublisher;
+      uploadBitrate?.newSession();
       currentSession = session;
       const ve = videoEncoder!;
       ve.onChunk = (data, isKeyframe, timestamp, duration, description) => {
@@ -1694,6 +1716,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           ...(videoConfig ? { videoConfig } : {}),
           ...(duration > 0 ? { durationUs: duration } : {}),
         });
+        followUpload(ve, mediaPublisher);
       };
       ve.onError = (err) => log(`[VideoEncoder ERROR] ${err.message}`);
       capture!.onError = (err) => log(`[Capture ERROR] ${err.message}`);
