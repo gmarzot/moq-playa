@@ -16,9 +16,9 @@ const SLOW_MS = 250;
 const WINDOW_MS = 1_000;
 /** Share of the measured send rate to settle at. */
 const HEADROOM = 0.8;
-/** Until the backlog has cleared the bitrate is lower still, for it to clear in this time. */
-const CLEAR_MS = 4_000;
-const CLEAR_FLOOR = 0.5;
+/** After a cut the backlog must shrink to this share in this time, or the bitrate is cut again. */
+const CLEARING = 0.8;
+const CLEARING_MS = 2_000;
 /** Shortest clearing that gives a send rate. */
 const CLEAR_MEASURE_MS = 500;
 /** Lowest share of the chosen bitrate. */
@@ -43,7 +43,9 @@ export class UploadBitrate {
   private slow: Sample[] = [];
   private calmSinceMs: number | null = null;
   /** The last cut, until its backlog has cleared. */
-  private clearing: { atMs: number; sentBytes: number; settleBps: number } | null = null;
+  private clearing: {
+    atMs: number; sentBytes: number; settleBps: number; checkedMs: number; checkedBytes: number;
+  } | null = null;
 
   /** @param chosenBps the broadcaster's setting, never exceeded */
   constructor(readonly chosenBps: number) { this.bps = chosenBps; }
@@ -74,20 +76,28 @@ export class UploadBitrate {
   private lower(nowMs: number, backlogBytes: number, sentBytes: number): number | null {
     const first = this.slow[0]!;
     const spanMs = nowMs - first.atMs;
-    if (spanMs < WINDOW_MS || backlogBytes < first.backlogBytes) return null;
+    if (spanMs < WINDOW_MS) return null;
+    const cut = this.clearing;
+    if (cut === null) {
+      if (backlogBytes < first.backlogBytes) return null;
+    } else {
+      if (nowMs - cut.checkedMs < CLEARING_MS) return null;
+      const clears = backlogBytes < cut.checkedBytes * CLEARING;
+      cut.checkedMs = nowMs;
+      cut.checkedBytes = backlogBytes;
+      if (clears) return null;
+    }
     const sentBps = bitsPerSecond(sentBytes - first.sentBytes, spanMs);
     // At most halved at once: a short stop sends nothing and says little about the rate.
     const least = Math.max(this.bps / 2, this.chosenBps * FLOOR);
-    const settleBps = Math.round(Math.max(sentBps * HEADROOM, least));
-    if (settleBps >= this.bps) return null;
+    const next = Math.round(Math.max(sentBps * HEADROOM, least));
+    if (next >= this.bps) return null;
     this.retryAfterMs = this.raisedLast ? Math.min(this.retryAfterMs * 2, RETRY_AFTER_MAX_MS) : RETRY_AFTER_MS;
     this.raisedLast = false;
     this.failedBps = this.bps;
-    this.clearing = { atMs: nowMs, sentBytes, settleBps };
-    this.slow = [];
-    this.bps = Math.round(Math.max(
-      Math.min(settleBps, sentBps - bitsPerSecond(backlogBytes, CLEAR_MS)), sentBps * CLEAR_FLOOR, least));
-    return this.bps;
+    this.clearing = { atMs: nowMs, sentBytes, settleBps: next, checkedMs: nowMs, checkedBytes: backlogBytes };
+    this.bps = next;
+    return next;
   }
 
   /** The upload was busy until the backlog cleared, which measures it better than the cut did. */

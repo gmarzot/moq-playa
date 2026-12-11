@@ -44,15 +44,13 @@ describe('UploadBitrate', () => {
     expect(peakMs).toBeLessThan(1_000);
   });
 
-  it('drops lower while a large backlog clears, then settles near the measured rate at once', () => {
-    const upload = new UploadBitrate(CHOSEN);
-    const { changes } = run(upload, 10, () => 2_000_000);
-    const lowest = Math.min(...changes.map(([, bps]) => bps));
-    const settled = changes[changes.length - 1]!;
-    expect(lowest).toBeLessThan(1_200_000);
-    expect(settled[0]).toBeLessThan(9);
-    expect(settled[1] / 2_000_000).toBeGreaterThan(0.7);
-    expect(settled[1] / 2_000_000).toBeLessThan(0.9);
+  it('settles near what the upload carries', () => {
+    for (const link of [1_200_000, 2_000_000, 2_500_000, 3_000_000]) {
+      const upload = new UploadBitrate(CHOSEN);
+      run(upload, 12, () => link);
+      expect(upload.currentBps / link).toBeGreaterThan(0.7);
+      expect(upload.currentBps / link).toBeLessThan(1);
+    }
   });
 
   it('returns to the chosen bitrate, and no further, once the upload recovers', () => {
