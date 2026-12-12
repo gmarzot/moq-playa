@@ -1,9 +1,9 @@
 /**
  * CmafAssembler video decode order: a group's late tail is placed before the
  * next group's keyframe, a gap another subgroup can fill is held, a skip
- * inside one subgroup is not, video that starts
- * before what was emitted is dropped rather than appended, and in-order video
- * that ends early is kept.
+ * inside one subgroup is not, nothing passes an earlier held frame, video that
+ * starts before what was emitted is dropped rather than appended, and in-order
+ * video that ends early is kept.
  */
 import { describe, it, expect, vi } from 'vitest';
 import { CmafAssembler } from './cmaf-assembler.js';
@@ -177,6 +177,37 @@ describe('CmafAssembler — video decode order', () => {
       push(2, 0);            // starts before frame 3: appending it would cost the group
       expect(emitted()).toEqual([0, 1, 3]);
       expect(assembler.videoOrderStats).toMatchObject({ restored: 0, missing: 1, late: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases a held group past its skipped frame in decode order', () => {
+    vi.useFakeTimers();
+    try {
+      const { assembler, push, emitted } = setup(() => 200);
+      push(0, 0); push(1, 0);
+      push(3, 1); push(4, 1); push(6, 1); push(7, 1);   // frame 5 skipped by the encoder
+      vi.advanceTimersByTime(301);
+      expect(emitted()).toEqual([0, 1, 3, 4, 6, 7]);
+      push(8, 1);
+      expect(emitted()).toEqual([0, 1, 3, 4, 6, 7, 8]);
+      expect(assembler.videoOrderStats).toMatchObject({ missing: 1, late: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('holds a frame that would pass an earlier held frame', () => {
+    vi.useFakeTimers();
+    try {
+      const { push, emitted } = setup(() => 200);
+      push(0, 0, 0);
+      push(2, 0, 2);         // held for subgroup 1
+      push(4, 0, 0);         // a skip in its own subgroup, but frame 2 is held
+      expect(emitted()).toEqual([0]);
+      push(1, 0, 1); push(3, 0, 3);
+      expect(emitted()).toEqual([0, 1, 2, 3, 4]);
     } finally {
       vi.useRealTimers();
     }
