@@ -1,0 +1,120 @@
+/**
+ * Periodic Metric Reports on an analytics track: collect the host's metric sets every interval,
+ * keep the requested types, and publish one report per tick.
+ *
+ * @see draft-marzot-moq-analytics, Metric Reports and Catalog-Directed Delivery
+ * @module
+ */
+
+import { analyticsNamespace } from './catalog.js';
+import type { AnalyticsRequest } from './catalog.js';
+import { ANALYTICS_REPORT_VERSION, newReporterId, reporterInfo } from './report.js';
+import type { MetricReport, MetricSet, ReporterInfo, ReporterRole } from './report.js';
+import { AnalyticsTrackPublisher } from './track-publisher.js';
+import type { AnalyticsLog, AnalyticsPublishConnection } from './track-publisher.js';
+import type { ControlMessage } from '@openmoq/transport';
+
+export interface AnalyticsSessionOptions {
+  readonly role: ReporterRole;
+  /** The host's metric sets at time `now` (ms since the epoch). */
+  readonly collect: (now: number) => MetricSet[] | Promise<MetricSet[]>;
+  /** Track alias for the PUBLISH; must not collide with the host's other published tracks. */
+  readonly trackAlias: bigint;
+  readonly reporterId?: string;
+  /** userId, client and location for every report; a promise is awaited before the first. */
+  readonly reporter?: ReporterInfo | Promise<ReporterInfo>;
+  readonly log?: AnalyticsLog;
+  /** Wall clock, ms since the epoch. */
+  readonly now?: () => number;
+}
+
+/** One reporter publishing on one session. */
+export class AnalyticsSession {
+  readonly reporterId: string;
+  readonly namespace: readonly string[];
+  private readonly publisher: AnalyticsTrackPublisher;
+  private readonly now: () => number;
+  private readonly info: Promise<ReporterInfo>;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private sequence = 0;
+  private stopped = false;
+
+  constructor(
+    conn: AnalyticsPublishConnection,
+    readonly request: AnalyticsRequest,
+    private readonly opts: AnalyticsSessionOptions,
+  ) {
+    this.reporterId = opts.reporterId ?? newReporterId();
+    this.namespace = analyticsNamespace(request.namespace, this.reporterId);
+    this.now = opts.now ?? Date.now;
+    this.info = Promise.resolve(opts.reporter).then(reporterInfo, (err: unknown) => {
+      opts.log?.warn('Analytics: reporter info unavailable: %s', (err as Error)?.message ?? String(err));
+      return {};
+    });
+    this.publisher = new AnalyticsTrackPublisher(conn, this.namespace, request.trackName, opts.trackAlias, opts.log);
+  }
+
+  get state(): AnalyticsTrackPublisher['state'] { return this.publisher.state; }
+
+  /** PUBLISH the track and report every interval until stopped. */
+  async start(): Promise<void> {
+    if (this.stopped || this.timer !== null) return;
+    this.timer = setInterval(() => { void this.tick(); }, this.request.intervalMs);
+    await this.publisher.start();
+    if (this.publisherStopped()) this.clearTimer();
+  }
+
+  /** Route a control message; true when it was this track's. */
+  onControlMessage(msg: ControlMessage): boolean {
+    const mine = this.publisher.onControlMessage(msg);
+    if (mine && this.publisherStopped()) this.clearTimer();
+    return mine;
+  }
+
+  /** The track's Largest Location for a peer's REQUEST_UPDATE on `requestId`, or null. */
+  largestLocation(requestId: bigint): { group: bigint; object: bigint } | null {
+    return this.publisher.largestLocation(requestId);
+  }
+
+  /** Collect and send one report now. */
+  async tick(): Promise<boolean> {
+    if (this.stopped || this.publisher.state !== 'active') return false;
+    const now = this.now();
+    let sets: MetricSet[];
+    try {
+      sets = await this.opts.collect(now);
+    } catch (err) {
+      this.opts.log?.warn('Analytics: collecting metric sets failed: %s', (err as Error)?.message ?? String(err));
+      return false;
+    }
+    const wanted = this.request.metricSets;
+    const info = await this.info;
+    const report: MetricReport = {
+      version: ANALYTICS_REPORT_VERSION,
+      reporter: { id: this.reporterId, role: this.opts.role, ...info },
+      generatedAt: now,
+      sequence: this.sequence,
+      sets: wanted ? sets.filter((s) => wanted.includes(s.type)) : sets,
+    };
+    const sent = await this.publisher.send(report);
+    if (sent) this.sequence++;
+    if (this.publisherStopped()) this.clearTimer();
+    return sent;
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.clearTimer();
+    await this.publisher.stop();
+  }
+
+  private publisherStopped(): boolean {
+    return this.publisher.state === 'stopped';
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) clearInterval(this.timer);
+    this.timer = null;
+  }
+}

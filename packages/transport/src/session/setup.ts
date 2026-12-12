@@ -11,7 +11,7 @@
 
 import { varint, type Varint } from '../primitives/varint.js';
 import type { ControlMessage, ClientSetup, ServerSetup, Parameters, Setup, SetupOptionMap } from '../control/messages.js';
-import { SetupParam } from '../control/parameters.js';
+import { SESSION_UID_OPTION, SetupParam } from '../control/parameters.js';
 import { SetupOption18, SetupOption22 } from '../control/codes-18.js';
 import type { DraftVersion } from '../control/codec.js';
 import { EndpointRole, type EndpointRoleValue, SessionState, type SessionStateValue } from './types.js';
@@ -60,12 +60,20 @@ export interface SetupResult {
   readonly peerMaxAuthTokenCacheSize?: bigint;
   /** draft-22 §9.1.7 MAX_REQUEST_UPDATES from the peer's SETUP (absent = 0, no limit). */
   readonly peerMaxRequestUpdates?: bigint;
+  /** SESSION_UID from the server (client only): 16 bytes. */
+  readonly sessionUid?: Uint8Array;
   /**
    * Parsed AUTHORIZATION_TOKEN parameters from the peer's setup message.
    * These are the raw parsed tokens — caller must process through AuthTokenCache.
    * @see draft-ietf-moq-transport-16 §9.3.1.5
    */
   readonly authTokens?: AuthorizationToken[];
+}
+
+/** The one 16-byte SESSION_UID value; anything else counts as none. */
+function readSessionUid(values: readonly unknown[] | undefined): Uint8Array | undefined {
+  const value = values?.length === 1 ? values[0] : undefined;
+  return value instanceof Uint8Array && value.length === 16 ? value.slice() : undefined;
 }
 
 /**
@@ -318,6 +326,8 @@ export class SetupGate {
         // Unknown Setup Options are ignored (§10.3).
       }
     }
+    const sessionUid = this.role === EndpointRole.CLIENT
+      ? readSessionUid(options.get(SESSION_UID_OPTION)) : undefined;
     // draft-18 has no MAX_REQUEST_ID; request flow control is QUIC stream limits.
     return {
       peerMaxRequestId: varint(0n),
@@ -327,6 +337,7 @@ export class SetupGate {
       ...(peerMaxAuthTokenCacheSize !== undefined ? { peerMaxAuthTokenCacheSize } : {}),
       ...(authTokens !== undefined ? { authTokens } : {}),
       ...(peerMaxRequestUpdates !== undefined ? { peerMaxRequestUpdates } : {}),
+      ...(sessionUid !== undefined ? { sessionUid } : {}),
     };
   }
 
@@ -487,7 +498,11 @@ export class SetupGate {
       throw new SetupError('Server sent AUTHORITY parameter', 'INVALID_AUTHORITY');
     }
 
-    const result = this.extractSetupParams(msg.parameters, false);
+    const sessionUid = readSessionUid(msg.parameters.get(SESSION_UID_OPTION));
+    const result: SetupResult = {
+      ...this.extractSetupParams(msg.parameters, false),
+      ...(sessionUid !== undefined ? { sessionUid } : {}),
+    };
     this.setupResult = result;
     this.state = SessionState.ESTABLISHED;
 

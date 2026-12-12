@@ -1,0 +1,355 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import type { CatalogTrack } from '@openmoq/msf';
+import type { ControlMessage, DraftVersion } from '@openmoq/transport';
+import {
+  AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, analyticsNamespace, findAnalyticsRequest,
+  metricSet, bitrateSince, sessionSet, transportSet, LostPackets, ANALYTICS_PUBLISHER_PRIORITY,
+  collectorTokens, sameHostCollector, tokenBytes, reporterInfo, framesPerSecondSince, inboundMediaSet,
+} from './index.js';
+import type { AnalyticsPublishConnection, MetricReport } from './index.js';
+
+const entry: CatalogTrack = {
+  name: 'qoe', namespace: 'live/x/analytics/%reporterId%', packaging: 'moqanalytics', isLive: true,
+  role: 'metrics', mimeType: 'application/moq-analytics+json', metricSets: ['playback'], reportInterval: 1000,
+};
+
+function fakeConnection(draftVersion: DraftVersion = 18) {
+  const calls: Array<{ op: string; args: unknown[] }> = [];
+  let nextStream = 100n;
+  const conn: AnalyticsPublishConnection & { calls: typeof calls; failSend?: boolean } = {
+    draftVersion,
+    calls,
+    async publish(...args) { calls.push({ op: 'publish', args }); return 7n; },
+    async openSubgroup(...args) { calls.push({ op: 'openSubgroup', args }); return nextStream++; },
+    async sendObject(...args) {
+      calls.push({ op: 'sendObject', args });
+      if (conn.failSend) throw new Error('stream reset');
+    },
+    async closeSubgroup(...args) { calls.push({ op: 'closeSubgroup', args }); },
+    async publishDone(...args) { calls.push({ op: 'publishDone', args }); },
+  };
+  return conn;
+}
+
+const ok = (requestId: bigint, type = 'REQUEST_OK'): ControlMessage => ({ type, requestId } as unknown as ControlMessage);
+const report = (generatedAt: number): MetricReport => ({
+  version: 'draft-00', reporter: { id: 'r', role: 'subscriber' }, generatedAt, sets: [],
+});
+const decode = (b: unknown): MetricReport => JSON.parse(new TextDecoder().decode(b as Uint8Array)) as MetricReport;
+
+describe('metricSet', () => {
+  it('omits unmeasured members instead of reporting zero', () => {
+    expect(metricSet('playback', 'P1', 5, { a: 1, b: undefined, c: null, d: Number.NaN, e: Infinity, f: 0, g: 'x' }))
+      .toEqual({ type: 'playback', id: 'P1', timestamp: 5, a: 1, f: 0, g: 'x' });
+  });
+});
+
+describe('findAnalyticsRequest', () => {
+  it('reads the namespace, track, sets and interval', () => {
+    expect(findAnalyticsRequest([entry])).toEqual({
+      namespace: 'live/x/analytics/%reporterId%', trackName: 'qoe', metricSets: ['playback'], intervalMs: 1000,
+    });
+  });
+
+  it('skips entries it cannot publish', () => {
+    expect(findAnalyticsRequest([{ ...entry, packaging: 'moqmetrics' as CatalogTrack['packaging'] }])).toBeNull();
+    expect(findAnalyticsRequest([{ ...entry, role: 'log' }])).toBeNull();
+    expect(findAnalyticsRequest([{ ...entry, mimeType: 'application/moq-analytics+cbor' }])).toBeNull();
+    expect(findAnalyticsRequest(undefined)).toBeNull();
+  });
+
+  it('carries a collector and its authorization', () => {
+    expect(findAnalyticsRequest([{ ...entry, connectionURI: 'https://c.example/moq', authInfo: { cat: 't' } }]))
+      .toMatchObject({ connectionURI: 'https://c.example/moq', authInfo: { cat: 't' } });
+  });
+
+  it('defaults and bounds the interval, and inherits the catalog namespace', () => {
+    const { reportInterval: _r, namespace: _n, ...bare } = entry;
+    expect(findAnalyticsRequest([bare], 'live/x')).toMatchObject({ namespace: 'live/x', intervalMs: 2000 });
+    expect(findAnalyticsRequest([{ ...entry, reportInterval: 10 }])?.intervalMs).toBe(500);
+  });
+
+  it('fills the reporter id into the namespace tuple', () => {
+    expect(analyticsNamespace('live/x/analytics/%reporterId%', 'abc')).toEqual(['live', 'x', 'analytics', 'abc']);
+  });
+});
+
+describe('AnalyticsTrackPublisher', () => {
+  it('publishes, waits for acceptance, then sends one report per group', async () => {
+    const conn = fakeConnection(18);
+    const pub = new AnalyticsTrackPublisher(conn, ['live', 'x', 'analytics', 'r'], 'qoe', 9n);
+    await pub.start();
+    const [ns, name, alias] = conn.calls[0]!.args as [Uint8Array[], Uint8Array, bigint];
+    expect(ns.map((p) => new TextDecoder().decode(p))).toEqual(['live', 'x', 'analytics', 'r']);
+    expect(new TextDecoder().decode(name)).toBe('qoe');
+    expect(alias).toBe(9n);
+    expect(await pub.send(report(1000))).toBe(false);
+
+    expect(pub.onControlMessage(ok(3n))).toBe(false);
+    expect(pub.onControlMessage(ok(7n))).toBe(true);
+    expect(pub.state).toBe('active');
+    expect(await pub.send(report(1000))).toBe(true);
+    expect(await pub.send(report(1000))).toBe(true);
+    const opens = conn.calls.filter((c) => c.op === 'openSubgroup').map((c) => c.args);
+    expect(opens).toEqual([
+      [9n, 1000n, 0n, { publisherPriority: ANALYTICS_PUBLISHER_PRIORITY, endOfGroup: true, firstObject: true }],
+      [9n, 1001n, 0n, { publisherPriority: ANALYTICS_PUBLISHER_PRIORITY, endOfGroup: true, firstObject: true }],
+    ]);
+    const sent = conn.calls.find((c) => c.op === 'sendObject')!.args;
+    expect(sent[1]).toBe(0n);
+    expect(decode(sent[2]).generatedAt).toBe(1000);
+    expect(conn.calls.filter((c) => c.op === 'closeSubgroup')).toHaveLength(2);
+  });
+
+  it('accepts a response that arrives before publish() returns', async () => {
+    const conn = fakeConnection();
+    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'qoe', 1n);
+    conn.publish = async () => { expect(pub.onControlMessage(ok(7n))).toBe(false); return 7n; };
+    await pub.start();
+    expect(pub.state).toBe('active');
+  });
+
+  it('accepts PUBLISH_OK and leaves FIRST_OBJECT off before draft 18', async () => {
+    const conn = fakeConnection(16);
+    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'qoe', 1n);
+    await pub.start();
+    pub.onControlMessage(ok(7n, 'PUBLISH_OK'));
+    await pub.send(report(5));
+    expect(conn.calls.find((c) => c.op === 'openSubgroup')!.args[3]).toEqual({
+      publisherPriority: ANALYTICS_PUBLISHER_PRIORITY, endOfGroup: true,
+    });
+  });
+
+  it('stops on rejection and on a failed send', async () => {
+    const refused = fakeConnection();
+    const a = new AnalyticsTrackPublisher(refused, ['a'], 'qoe', 1n);
+    await a.start();
+    expect(a.onControlMessage(ok(7n, 'REQUEST_ERROR'))).toBe(true);
+    expect(a.state).toBe('stopped');
+    expect(await a.send(report(1))).toBe(false);
+
+    const broken = fakeConnection();
+    broken.failSend = true;
+    const b = new AnalyticsTrackPublisher(broken, ['a'], 'qoe', 1n);
+    await b.start();
+    b.onControlMessage(ok(7n));
+    expect(await b.send(report(1))).toBe(false);
+    expect(b.state).toBe('stopped');
+    expect(broken.calls.filter((c) => c.op === 'closeSubgroup')).toHaveLength(1);
+  });
+
+  it('holds reports while the peer pauses the track, and resumes', async () => {
+    const conn = fakeConnection();
+    let forward = false;
+    conn.getPublishForwardState = () => forward;
+    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'qoe', 1n);
+    await pub.start();
+    pub.onControlMessage(ok(7n));
+    expect(await pub.send(report(1))).toBe(false);
+    expect(pub.state).toBe('active');
+    expect(conn.calls.some((c) => c.op === 'openSubgroup')).toBe(false);
+    forward = true;
+    expect(await pub.send(report(2))).toBe(true);
+    expect(pub.largestLocation(7n)).toEqual({ group: 2n, object: 0n });
+    expect(pub.largestLocation(8n)).toBeNull();
+  });
+
+  it('ends an accepted track with PUBLISH_DONE and an unaccepted one silently', async () => {
+    const conn = fakeConnection();
+    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'qoe', 1n);
+    await pub.start();
+    pub.onControlMessage(ok(7n));
+    await pub.stop();
+    expect(conn.calls.find((c) => c.op === 'publishDone')!.args.slice(0, 1)).toEqual([7n]);
+
+    const pending = fakeConnection();
+    const p2 = new AnalyticsTrackPublisher(pending, ['a'], 'qoe', 1n);
+    await p2.start();
+    await p2.stop();
+    expect(pending.calls.some((c) => c.op === 'publishDone')).toBe(false);
+  });
+});
+
+describe('AnalyticsSession', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('reports the requested sets every interval with an increasing sequence', async () => {
+    vi.useFakeTimers();
+    const conn = fakeConnection();
+    let now = 1_700_000_000_000;
+    const request = findAnalyticsRequest([entry])!;
+    const session = new AnalyticsSession(conn, request, {
+      role: 'subscriber', trackAlias: 3n, reporterId: 'abc', now: () => now,
+      collect: (t) => [metricSet('playback', 'P1', t, { bufferLevel: 1.5 }), metricSet('transport', 'T1', t, {})],
+    });
+    expect(session.namespace).toEqual(['live', 'x', 'analytics', 'abc']);
+    await session.start();
+    session.onControlMessage(ok(7n));
+    now += 1000;
+    await vi.advanceTimersByTimeAsync(1000);
+    now += 1000;
+    await vi.advanceTimersByTimeAsync(1000);
+    const reports = conn.calls.filter((c) => c.op === 'sendObject').map((c) => decode(c.args[2]));
+    expect(reports.map((r) => r.sequence)).toEqual([0, 1]);
+    expect(reports[0]!.reporter).toEqual({ id: 'abc', role: 'subscriber' });
+    expect(reports[0]!.sets.map((s) => s.type)).toEqual(['playback']);
+    await session.stop();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(conn.calls.filter((c) => c.op === 'sendObject')).toHaveLength(2);
+  });
+});
+
+describe('AnalyticsSession reporter info', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  async function firstReport(reporter?: Parameters<typeof reporterInfo>[0] | Promise<Parameters<typeof reporterInfo>[0]>) {
+    vi.useFakeTimers();
+    const conn = fakeConnection();
+    const session = new AnalyticsSession(conn, findAnalyticsRequest([entry])!, {
+      role: 'subscriber', trackAlias: 3n, reporterId: 'abc', collect: () => [],
+      ...(reporter !== undefined ? { reporter: reporter as never } : {}),
+    });
+    await session.start();
+    session.onControlMessage(ok(7n));
+    await vi.advanceTimersByTimeAsync(1000);
+    await session.stop();
+    return decode(conn.calls.find((c) => c.op === 'sendObject')!.args[2]);
+  }
+
+  it('carries userId, client and location when supplied, awaiting a promise', async () => {
+    const r = await firstReport(Promise.resolve({
+      userId: 'u-1', client: { appName: 'G5 Player', browserName: 'Google Chrome', deviceType: 'desktop' },
+      location: { country: 'US', region: 'US-AZ' },
+    }));
+    expect(r.reporter).toEqual({
+      id: 'abc', role: 'subscriber', userId: 'u-1',
+      client: { appName: 'G5 Player', browserName: 'Google Chrome', deviceType: 'desktop' },
+      location: { country: 'US', region: 'US-AZ' },
+    });
+  });
+
+  it('carries only id and role without them, or when the promise fails', async () => {
+    expect((await firstReport()).reporter).toEqual({ id: 'abc', role: 'subscriber' });
+    expect((await firstReport(Promise.reject(new Error('no hints')))).reporter).toEqual({ id: 'abc', role: 'subscriber' });
+  });
+});
+
+describe('reporterInfo', () => {
+  it('leaves out blank and placeholder strings, unknown device types and empty maps', () => {
+    expect(reporterInfo({
+      userId: ' ', client: { appName: 'unknown', browserName: 'Firefox', osName: '', deviceType: 'laptop' as never },
+    })).toEqual({ client: { browserName: 'Firefox' } });
+    expect(reporterInfo({ client: { osVersion: 'Unknown' } })).toEqual({});
+    expect(reporterInfo(undefined)).toEqual({});
+  });
+
+  it('keeps a valid country, upper-cases it, and drops a region that is malformed or foreign', () => {
+    expect(reporterInfo({ location: { country: 'us', region: 'us-az' } })).toEqual({ location: { country: 'US', region: 'US-AZ' } });
+    expect(reporterInfo({ location: { country: 'US', region: 'CA-ON' } })).toEqual({ location: { country: 'US' } });
+    expect(reporterInfo({ location: { country: 'US', region: 'Arizona' } })).toEqual({ location: { country: 'US' } });
+    expect(reporterInfo({ location: { country: 'USA', region: 'US-AZ' } })).toEqual({});
+  });
+});
+
+describe('inbound-media members', () => {
+  const base = { name: 'video', kind: 'video' as const, objectsReceived: 120, framesDecoded: 118, framesDropped: 2,
+    keyFramesDecoded: 2, framesPerSecond: 29.5, jitterMs: 4, width: 1280, height: 720, codec: 'avc1.42001f', bitrate: 900_000 };
+
+  it('LOC video reports every frame member', () => {
+    expect(inboundMediaSet({ ...base, mse: false }, 1)).toEqual({
+      type: 'inbound-media', id: 'IM:video', timestamp: 1, trackId: 'IT:video', kind: 'video', codec: 'avc1.42001f',
+      bitrate: 900_000, framesReceived: 120, framesDecoded: 118, keyFramesDecoded: 2, framesDropped: 2,
+      framesPerSecond: 29.5, jitter: 0.004, width: 1280, height: 720,
+    });
+  });
+
+  it('MSE video leaves out framesReceived, keyFramesDecoded and jitter', () => {
+    const set = inboundMediaSet({ ...base, mse: true }, 1);
+    for (const key of ['framesReceived', 'keyFramesDecoded', 'jitter']) expect(set).not.toHaveProperty(key);
+    expect(set).toMatchObject({ framesDecoded: 118, framesPerSecond: 29.5 });
+  });
+
+  it('audio reports frames received and jitter on LOC, and no video counters', () => {
+    const loc = inboundMediaSet({ ...base, name: 'audio', kind: 'audio', mse: false }, 1);
+    expect(loc).toMatchObject({ framesReceived: 120, jitter: 0.004 });
+    for (const key of ['framesDecoded', 'keyFramesDecoded', 'framesDropped', 'framesPerSecond', 'width', 'height']) {
+      expect(loc).not.toHaveProperty(key);
+    }
+  });
+
+  it('leaves out jitter and frames per second until measured', () => {
+    const set = inboundMediaSet({ ...base, mse: false, jitterMs: null, framesPerSecond: undefined }, 1);
+    expect(set).not.toHaveProperty('jitter');
+    expect(set).not.toHaveProperty('framesPerSecond');
+  });
+
+  it('derives frames per second between reports', () => {
+    expect(framesPerSecondSince(undefined, 30, 1000)).toBeUndefined();
+    expect(framesPerSecondSince({ frames: 30, atMs: 1000 }, 90, 3000)).toBe(30);
+    expect(framesPerSecondSince({ frames: 30, atMs: 1000 }, null, 3000)).toBeUndefined();
+    expect(framesPerSecondSince({ frames: 90, atMs: 1000 }, 30, 3000)).toBeUndefined();
+  });
+});
+
+describe('InboundTrackCounters', () => {
+  it('counts objects, bytes and distinct groups, and keeps the largest location', () => {
+    const c = new InboundTrackCounters();
+    c.record('video', 5n, 0n, 100);
+    c.record('video', 5n, 1n, 50);
+    c.record('video', 6n, 0n, 10);
+    c.record('video', 5n, 2n, 5);
+    expect(c.snapshot('video')).toEqual({
+      objectsReceived: 4, bytesReceived: 165, groupsReceived: 2, largestLocation: { group: 6, object: 0 },
+    });
+    expect(c.snapshot('audio')).toBeUndefined();
+  });
+
+  it('derives a received bitrate between snapshots', () => {
+    expect(bitrateSince(undefined, 1000, 1000)).toBeUndefined();
+    expect(bitrateSince({ bytes: 0, atMs: 0 }, 1000, 2000)).toBe(4000);
+  });
+});
+
+describe('transport and session sets', () => {
+  it('reports RTTs in seconds and leaves out what the stats lack', () => {
+    const t = transportSet('T1', 'S1', 9, { smoothedRtt: 31, minRtt: 20, rttVariation: 4, bytesReceived: 10, estimatedSendRate: 5e6 }, new LostPackets());
+    expect(t).toEqual({
+      type: 'transport', id: 'T1', timestamp: 9, sessionId: 'S1',
+      bytesReceived: 10, minRtt: 0.02, smoothedRtt: 0.031, rttVar: 0.004, availableBitrate: 5e6,
+    });
+    expect(sessionSet('S1', 9, { draftVersion: 18, binding: 'webtransport', state: 'established', setupTimeMs: 250 }))
+      .toEqual({ type: 'session', id: 'S1', timestamp: 9, version: 'draft-18', binding: 'webtransport', state: 'established', setupTime: 0.25 });
+  });
+
+  it('reports the relay\'s session ID as 32 lowercase hex digits', () => {
+    const sessionUid = Uint8Array.from({ length: 16 }, (_, i) => i * 17);
+    expect(sessionSet('S1', 9, { sessionUid })).toEqual({
+      type: 'session', id: 'S1', timestamp: 9, sessionUid: '00112233445566778899aabbccddeeff',
+    });
+    expect(sessionSet('S1', 9, { sessionUid: undefined })).not.toHaveProperty('sessionUid');
+  });
+});
+
+describe('collector helpers', () => {
+  it('allows only the relay host by default', () => {
+    expect(sameHostCollector('https://relay.example:4444/collect', 'https://relay.example/moq')).toBe(true);
+    expect(sameHostCollector('https://other.example/moq', 'https://relay.example/moq')).toBe(false);
+    expect(sameHostCollector('not a url', 'https://relay.example/moq')).toBe(false);
+  });
+
+  it('decodes token text: base64: and hex: prefixes, else UTF-8', () => {
+    expect([...tokenBytes('hex:00ff10')]).toEqual([0, 255, 16]);
+    expect([...tokenBytes('base64:AP8Q')]).toEqual([0, 255, 16]);
+    expect(new TextDecoder().decode(tokenBytes('eyJ.a.b'))).toBe('eyJ.a.b');
+    expect(() => tokenBytes('hex:0g')).toThrow(/bad hex/);
+  });
+
+  it('makes CAT tokens from authInfo.cat', () => {
+    expect(collectorTokens(undefined)).toEqual([]);
+    expect(collectorTokens({ 'privacy-pass': {} })).toEqual([]);
+    const [t] = collectorTokens({ cat: 'hex:01' });
+    expect(t!.tokenType).toBe(1n);
+    expect([...t!.value]).toEqual([1]);
+    expect(collectorTokens({ cat: ['a', 'b', 3] })).toHaveLength(2);
+  });
+});

@@ -2,9 +2,11 @@
  * A chunk's effective values: the meaning of a LOCMAF chunk after deltas,
  * deletions and derivations, shared by the reconstructor and the encoder.
  *
- * @see draft-einarsson-moq-locmaf-01 section 15.1 (effective values), section 11.1
+ * @see draft-einarsson-moq-locmaf-02 section 15.1 (effective values), section 11.1
  * @module
  */
+
+import type { LocmafTrackContext } from './track-context.js';
 
 /** ISO sample_flags bit sample_is_non_sync_sample. */
 export const SAMPLE_IS_NON_SYNC = 0x00010000;
@@ -27,6 +29,8 @@ export interface LocmafCencSamples {
 export interface LocmafEffectiveSamples {
     /** tfdt.baseMediaDecodeTime (absolute, or derived for a delta chunk). */
     readonly baseMediaDecodeTime: bigint;
+    /** mfhd.sequence_number (32-bit); always 0 under version 0.3 (section 15.3). */
+    readonly sequenceNumber: number;
     readonly sampleDescriptionIndex: number;
     /** Per-sample durations (32-bit). The array length is the sample count. */
     readonly durations: readonly number[];
@@ -62,6 +66,18 @@ export function equalExceptFirst(values: readonly number[]): boolean {
         if (values[i] !== values[1]) return false;
     }
     return values[0] !== values[1];
+}
+
+/**
+ * Version of the canonical trun (section 15.6): 1 when an offset is negative;
+ * under version 0.4 also for every chunk of a video track without an edit list.
+ */
+export function canonicalTrunVersion(
+    compositionTimeOffsets: readonly number[],
+    context: Pick<LocmafTrackContext, 'version' | 'handlerType' | 'hasEditList'>,
+): 0 | 1 {
+    if (compositionTimeOffsets.some((c) => c < 0)) return 1;
+    return context.version !== '0.3' && context.handlerType === 'vide' && !context.hasEditList ? 1 : 0;
 }
 
 /** Whether a sample_flags value marks a sync sample (sample_is_non_sync_sample clear). */

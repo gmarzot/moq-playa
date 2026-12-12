@@ -173,6 +173,7 @@ export class AdaptiveToleranceController {
   private _jitterVar = 0;
   private _lastTransitMs = 0;
   private _hasLastTransit = false;
+  private _jitterSamples = 0;
   private readonly _slidingMax: SlidingMax;
 
   // ── Phase state ──
@@ -210,6 +211,8 @@ export class AdaptiveToleranceController {
   get phase(): RecoveryPhaseValue { return this._phase; }
   get jitterEmaMs(): number { return this._jitterEma; }
   get jitterVarMs(): number { return this._jitterVar; }
+  /** Transit differences behind {@link jitterEmaMs}; 0 means it is not measured yet. */
+  get jitterSamples(): number { return this._jitterSamples; }
   get slidingMaxMs(): number { return this._slidingMax.max; }
   get stallCount(): number { return this._stallCount; }
   get shouldReduceQuality(): boolean { return this._shouldReduceQuality; }
@@ -272,6 +275,7 @@ export class AdaptiveToleranceController {
       const emaErr = absD - this._jitterEma;
       this._jitterEma += this.cfg.emaAlpha * emaErr;
       this._jitterVar += this.cfg.varianceAlpha * (absD - this._jitterVar);
+      this._jitterSamples++;
 
       // Sliding window max
       this._slidingMax.push(absD);
@@ -424,6 +428,7 @@ export class AdaptiveToleranceController {
     this._jitterVar = 0;
     this._lastTransitMs = 0;
     this._hasLastTransit = false;
+    this._jitterSamples = 0;
     this._slidingMax.reset();
 
     this._phase = RecoveryPhase.Normal;

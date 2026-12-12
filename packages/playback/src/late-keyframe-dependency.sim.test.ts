@@ -100,7 +100,11 @@ function makeRig(): Rig {
     mediaType: 'video', config: CONFIG, clock, sync,
     videoOnly: true, isLive: true,
     recovery: new DefaultRecoveryController(),
-    onCommand: (c) => commands.push(c),
+    onCommand: (c) => {
+      commands.push(c);
+      // The decoder outputs at once.
+      if (c.type === 'decode_video' && c.captureTimestampUs !== undefined) sync.computeVideoRenderTime(c.captureTimestampUs);
+    },
     onEvent: (e) => events.push(e),
   });
   pipeline.setCodec('avc1.42c01f');

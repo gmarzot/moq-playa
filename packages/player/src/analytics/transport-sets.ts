@@ -1,0 +1,78 @@
+/**
+ * `session` and `transport` metric sets from a connection.
+ *
+ * @see draft-marzot-moq-analytics, session and transport
+ * @module
+ */
+
+import { metricSet } from './report.js';
+import type { MetricSet } from './report.js';
+
+/** WebTransport `getStats()` flattened one level deep, as MoqtConnection.getTransportStats returns it. */
+export type FlatTransportStats = Readonly<Record<string, number>>;
+
+const ms = (v: number | undefined): number | undefined => (v === undefined ? undefined : v / 1000);
+
+/** Packets declared lost. WebTransport's `packetsLost` goes down when such a packet arrives; this adds up its increases. */
+export class LostPackets {
+  private last = 0;
+  private total = 0;
+
+  /** The count after a `packetsLost` reading; undefined without one. */
+  update(packetsLost: number | undefined): number | undefined {
+    if (packetsLost === undefined) return undefined;
+    this.total += Math.max(0, packetsLost - this.last);
+    this.last = packetsLost;
+    return this.total;
+  }
+}
+
+/**
+ * A `transport` set from WebTransport connection stats; RTTs arrive in ms and are reported in
+ * seconds. `lost` belongs to the connection.
+ * @see draft-marzot-moq-analytics, WebTransport Statistics
+ */
+export function transportSet(
+  id: string, sessionId: string, timestamp: number, stats: FlatTransportStats, lost: LostPackets,
+): MetricSet {
+  const payload = stats['bytesSent'];
+  const overhead = stats['bytesSentOverhead'];
+  return metricSet('transport', id, timestamp, {
+    sessionId,
+    bytesSent: payload !== undefined && overhead !== undefined ? payload + overhead : undefined,
+    bytesReceived: stats['bytesReceived'],
+    packetsSent: stats['packetsSent'],
+    packetsReceived: stats['packetsReceived'],
+    packetsLost: lost.update(stats['packetsLost']),
+    latestRtt: ms(stats['latestRtt']),
+    minRtt: ms(stats['minRtt']),
+    smoothedRtt: ms(stats['smoothedRtt']),
+    rttVar: ms(stats['rttVariation']),
+    availableBitrate: stats['estimatedSendRate'],
+    datagramsLost: stats['datagrams.lostOutgoing'],
+  });
+}
+
+export interface SessionSetInput {
+  readonly transportId?: string;
+  readonly draftVersion?: number;
+  readonly binding?: 'quic' | 'webtransport';
+  readonly state?: 'connecting' | 'established' | 'draining' | 'closed';
+  /** ms from connection start to MoQT setup complete. */
+  readonly setupTimeMs?: number | null;
+  /** The ID the relay gave the reported session. */
+  readonly sessionUid?: Uint8Array | undefined;
+}
+
+const hex = (bytes: Uint8Array): string => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+export function sessionSet(id: string, timestamp: number, input: SessionSetInput): MetricSet {
+  return metricSet('session', id, timestamp, {
+    transportId: input.transportId,
+    version: input.draftVersion !== undefined ? `draft-${input.draftVersion}` : undefined,
+    binding: input.binding,
+    state: input.state,
+    setupTime: input.setupTimeMs != null ? input.setupTimeMs / 1000 : undefined,
+    sessionUid: input.sessionUid !== undefined ? hex(input.sessionUid) : undefined,
+  });
+}

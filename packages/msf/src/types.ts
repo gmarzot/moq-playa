@@ -13,8 +13,10 @@
  * @see draft-ietf-moq-msf-00 §5.1.12 Table 3
  * @see draft-ietf-moq-cmsf-00 §3.5.1 (adds 'cmaf')
  * @see draft-einarsson-moq-locmaf-01 §5 (adds 'locmaf'; CMSF catalogs only)
+ * @see draft-ietf-moq-msf-02 §5.2.4 (adds 'catalog')
+ * @see draft-marzot-moq-analytics (adds 'moqanalytics', a publish track for Metric Reports)
  */
-export type Packaging = 'loc' | 'mediatimeline' | 'eventtimeline' | 'cmaf' | 'locmaf';
+export type Packaging = 'loc' | 'mediatimeline' | 'eventtimeline' | 'cmaf' | 'locmaf' | 'catalog' | 'moqanalytics';
 
 /**
  * MSF-01 media-timeline template (§5.2.15 / §7.4): the inline fixed-duration
@@ -96,6 +98,9 @@ export type TrackRole =
     | 'caption'
     | 'subtitle'
     | 'signlanguage'
+    | 'log'
+    | 'metrics'
+    | 'data'
     | (string & {});
 
 /**
@@ -149,6 +154,14 @@ export interface CatalogTrack {
     readonly initTrack?: string;
     /** @see draft-ietf-moq-msf-00 §5.1.21 — array of track names this track depends on */
     readonly depends?: string[];
+    /**
+     * MSF-02 §5.2.15: renderGroup numbers named in `depends`. {@link depends} then holds the
+     * effective track names, with each group expanded into the other tracks that carry it.
+     * @see draft-ietf-moq-msf-02 §5.2.15, §7.2
+     */
+    readonly dependsRenderGroups?: number[];
+    /** The track names written in `depends` before renderGroup expansion; present with {@link dependsRenderGroups}. */
+    readonly dependsDeclared?: string[];
     /** @see draft-ietf-moq-msf-00 §5.1.22 — temporal layer (0 = base) */
     readonly temporalId?: number;
     /** @see draft-ietf-moq-msf-00 §5.1.23 — spatial layer (0 = base) */
@@ -174,9 +187,10 @@ export interface CatalogTrack {
     // ─── LOCMAF extension (draft-einarsson-moq-locmaf-01 §5) ─────
 
     /**
-     * LOCMAF packaging version of the track. MUST be present iff
-     * packaging="locmaf". A receiver MUST NOT subscribe to a version it does
-     * not support — see {@link SUPPORTED_LOCMAF_VERSIONS}.
+     * LOCMAF-01 form of a locmaf track's packaging version (0.3). LOCMAF-02
+     * signals the version as the `packagingMetadata` key `version` instead;
+     * read either with `locmafVersionOf`. MUST NOT be present unless
+     * packaging="locmaf".
      * @see draft-einarsson-moq-locmaf-01 §5
      */
     readonly locmafVersion?: string;
@@ -189,14 +203,48 @@ export interface CatalogTrack {
     readonly template?: MsfMediaTemplate;
     /** @see draft-ietf-moq-cmsf-01 §4.1.2 — content-protection refIDs applying to this track */
     readonly contentProtectionRefIDs?: readonly string[];
+
+    // ─── MSF-02 track fields ─────────────────────────────────────
+
+    /** @see draft-ietf-moq-msf-02 §5.2.5 — `key=value;…` parameters for the packaging; see {@link parsePackagingMetadata} */
+    readonly packagingMetadata?: string;
+    /** @see draft-ietf-moq-msf-02 §5.2.45 — ms behind the live edge that content stays available */
+    readonly accessibleWindowTime?: number;
+    /** @see draft-ietf-moq-msf-02 §5.2.46 — objects per keyframe interval */
+    readonly keyframeSpacing?: number;
+    /** @see draft-ietf-moq-msf-02 §5.2.37 — endpoint for a publish track; absent = the catalog's session (MSF-01 `connectionUri` is read too) */
+    readonly connectionURI?: string;
+    /** @see draft-ietf-moq-msf-02 §5.2.42 — authorization scheme id → scheme-specific configuration */
+    readonly authInfo?: Readonly<Record<string, unknown>>;
+    /** @see draft-ietf-moq-msf-02 §5.2.38 */
+    readonly encryptionScheme?: string;
+    /** @see draft-ietf-moq-msf-02 §5.2.39 */
+    readonly cipherSuite?: string;
+    /** @see draft-ietf-moq-msf-02 §5.2.40 */
+    readonly keyId?: string;
+    /** @see draft-ietf-moq-msf-02 §5.2.41 — base64 */
+    readonly trackBaseKey?: string;
+
+    // ─── moqanalytics publish track fields (draft-marzot-moq-analytics) ──
+
+    /** Metric set types the subscriber is asked to report. */
+    readonly metricSets?: readonly string[];
+    /** Requested time between reports, in ms. */
+    readonly reportInterval?: number;
 }
 
 /**
  * Independent (non-delta) catalog.
  * @see draft-ietf-moq-msf-00 §5.1
  */
+/** A track left out of a parsed catalog because its packaging is not one the parser knows. */
+export interface IgnoredTrack {
+    readonly name: string;
+    readonly packaging: string;
+}
+
 export interface Catalog {
-    /** @see draft-ietf-moq-msf-00 §5.1.1 — Required; normalized to 1 (accepts "1"/"draft-01") */
+    /** @see draft-ietf-moq-msf-00 §5.1.1 — Required; normalized to 1 (accepts "1", "draft-01", "draft-02") */
     readonly version: number;
     /** @see draft-ietf-moq-msf-00 §5.1.8 — Required */
     readonly tracks: readonly CatalogTrack[];
@@ -213,6 +261,8 @@ export interface Catalog {
     readonly contentProtections?: readonly CmsfContentProtection[];
     /** @see draft-ietf-moq-msf-01 §5.1.5 — publish (reverse-direction) track objects */
     readonly publishTracks?: readonly CatalogTrack[];
+    /** Tracks with an unknown packaging; the other tracks stay playable. */
+    readonly ignoredTracks?: readonly IgnoredTrack[];
 }
 
 /**
@@ -254,7 +304,7 @@ export interface CatalogDelta {
  * parse-layer projection — no base-catalog application is performed.
  * @see draft-ietf-moq-msf-01 §5.3
  */
-export type Msf01DeltaOpKind = 'add' | 'remove' | 'clone';
+export type Msf01DeltaOpKind = 'add' | 'remove' | 'clone' | 'update';
 export interface Msf01DeltaOp {
     readonly op: Msf01DeltaOpKind;
     readonly tracks: readonly Partial<CatalogTrack>[];
@@ -298,6 +348,8 @@ export interface CatalogState {
     readonly contentProtections?: readonly CmsfContentProtection[];
     /** @see draft-ietf-moq-msf-01 §5.1.5 — publish (reverse-direction) track objects */
     readonly publishTracks?: readonly CatalogTrack[];
+    /** Tracks with an unknown packaging; the other tracks stay playable. */
+    readonly ignoredTracks?: readonly IgnoredTrack[];
 }
 
 // ─── Selection types ──────────────────────────────────────────────────
@@ -404,17 +456,18 @@ export interface SapTimelineEntry {
 export const MSF_VERSION = 1;
 
 /**
- * LOCMAF packaging version specified by draft-einarsson-moq-locmaf-01.
- * @see draft-einarsson-moq-locmaf-01 §5
+ * LOCMAF packaging version specified by draft-einarsson-moq-locmaf-02.
+ * @see draft-einarsson-moq-locmaf-02 §5
  */
-export const LOCMAF_VERSION = '0.3';
+export const LOCMAF_VERSION = '0.4';
 
 /**
- * locmafVersion values this implementation can consume. A locmaf track whose
- * locmafVersion is not listed MUST NOT be subscribed (the catalog still parses).
- * @see draft-einarsson-moq-locmaf-01 §5
+ * LOCMAF versions this implementation can consume: 0.3 (draft-einarsson-moq-locmaf-01)
+ * and 0.4. A locmaf track with any other version MUST NOT be subscribed (the
+ * catalog still parses).
+ * @see draft-einarsson-moq-locmaf-02 §5
  */
-export const SUPPORTED_LOCMAF_VERSIONS: readonly string[] = [LOCMAF_VERSION];
+export const SUPPORTED_LOCMAF_VERSIONS: readonly string[] = ['0.3', LOCMAF_VERSION];
 
 /**
  * The fixed catalog track name.
