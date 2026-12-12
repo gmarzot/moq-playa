@@ -9037,12 +9037,14 @@ describe('MoqtPlayer', () => {
         changeType: vi.fn(() => Promise.resolve()),
       };
       const selectCmafTrack = vi.fn();
+      const pushes: Array<[string, bigint, bigint | undefined]> = [];
       const cmafAssemblerFactory = (
         options: { onSegment: (mediaType: 'video' | 'audio', segment: Uint8Array, trackName: string) => void },
       ) => {
         const pending = new Map<string, Uint8Array>();
         return {
-          push(mediaType: 'video' | 'audio', trackName: string, groupId: bigint, payload: Uint8Array) {
+          push(mediaType: 'video' | 'audio', trackName: string, groupId: bigint, payload: Uint8Array, subgroupId?: bigint) {
+            pushes.push([trackName, groupId, subgroupId]);
             const key = `${mediaType}:${trackName}:${groupId}`;
             const type = payload.length >= 8
               ? String.fromCharCode(payload[4]!, payload[5]!, payload[6]!, payload[7]!)
@@ -9120,7 +9122,7 @@ describe('MoqtPlayer', () => {
         kind: 'data',
         trackAlias: varint(newAlias),
         groupId: varint(1),
-        subgroupId: varint(0),
+        subgroupId: varint(3),
         objectId: varint(0),
         payload: fakeMoof,
       } as MoqtObject);
@@ -9137,6 +9139,8 @@ describe('MoqtPlayer', () => {
       expect(ctInit).toBeInstanceOf(Uint8Array);
       expect(Array.from(ctInit as Uint8Array)).toEqual([0x10, 0x11, 0x12, 0x13]);
       expect(selectCmafTrack).toHaveBeenCalledWith('video', 'video_hevc');
+      // The staged keyframe replays with its subgroup.
+      expect(pushes).toContainEqual(['video_hevc', 1n, 3n]);
 
       // Commit-time event fired exactly once with the right payload.
       expect(switchedFn).toHaveBeenCalledTimes(1);

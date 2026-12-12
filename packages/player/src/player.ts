@@ -1058,6 +1058,7 @@ export class MoqtPlayer {
     trackName: string;
     mediaType: 'video' | 'audio';
     groupId: bigint;
+    subgroupId: bigint | undefined;
     payload: Uint8Array;
   }> = [];
 
@@ -2371,7 +2372,8 @@ export class MoqtPlayer {
     // Make-before-break: stage the new track's chunks until a sync chunk, as for CMAF.
     if (this.pendingVideoSwitch && mediaType === 'video'
         && trackName === this.pendingVideoSwitch.newTrackName) {
-      this.cmafSwitchStagingBuffer.push({ trackName, mediaType, groupId, payload: decoded.bytes });
+      this.cmafSwitchStagingBuffer.push({ trackName, mediaType, groupId,
+        subgroupId: obj.subgroupId === undefined ? undefined : BigInt(obj.subgroupId), payload: decoded.bytes });
       if (this.switchStagingTimeout === null) {
         const stagingFor = this.pendingVideoSwitch;
         this.switchStagingTimeout = setTimeout(() => {
@@ -3602,8 +3604,8 @@ export class MoqtPlayer {
     this.locmafHealth.delete(sw.oldTrackName);
     const cmafStaged = this.cmafSwitchStagingBuffer;
     this.cmafSwitchStagingBuffer = [];
-    for (const { trackName: stagedTrack, mediaType: stagedMt, groupId, payload } of cmafStaged) {
-      this.cmafAssembler?.push(stagedMt, stagedTrack, groupId, payload);
+    for (const { trackName: stagedTrack, mediaType: stagedMt, groupId, subgroupId, payload } of cmafStaged) {
+      this.cmafAssembler?.push(stagedMt, stagedTrack, groupId, payload, subgroupId);
     }
     if (cmafStaged.length > 0) {
       this.log.info('[SWITCH] CMAF flush: "%s" → "%s" (staged=%d)',
@@ -4037,6 +4039,7 @@ export class MoqtPlayer {
           trackName,
           mediaType,
           groupId: BigInt(obj.groupId),
+          subgroupId: obj.subgroupId === undefined ? undefined : BigInt(obj.subgroupId),
           payload: obj.payload,
         });
 
