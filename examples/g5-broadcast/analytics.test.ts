@@ -15,7 +15,7 @@ describe('broadcaster analytics catalog entry', () => {
   it('asks viewers to report on their own session when analytics is on', () => {
     const catalog = parseCatalog(buildCatalogPayload({ ...PARAMS, analytics: { namespace: 'g5/abc' } }));
     expect(findAnalyticsRequest(catalog.publishTracks)).toEqual({
-      namespace: 'g5/abc/analytics/%reporterId%', trackName: 'qoe', metricSets: VIEWER_METRIC_SETS, intervalMs: 2000,
+      namespace: 'g5/abc/analytics/%reporterId%', trackName: 'analytics', metricSets: VIEWER_METRIC_SETS, intervalMs: 2000,
     });
     expect(catalog.tracks.map((t) => t.name)).toEqual(['video', 'audio']);
   });
@@ -30,7 +30,7 @@ describe('broadcaster analytics catalog entry', () => {
   });
 
   it('reports its own sets on the same track layout', () => {
-    expect(broadcasterRequest('g5/abc')).toEqual({ namespace: 'g5/abc/analytics/%reporterId%', trackName: 'qoe', intervalMs: 2000 });
+    expect(broadcasterRequest('g5/abc')).toEqual({ namespace: 'g5/abc/analytics/%reporterId%', trackName: 'analytics', intervalMs: 2000 });
   });
 });
 
