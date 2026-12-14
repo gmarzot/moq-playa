@@ -25,7 +25,7 @@ import type {
   QlogStreamType,
 } from './types.js';
 import { varint } from '../primitives/varint.js';
-import { SESSION_UID_OPTION } from '../control/parameters.js';
+import { SESSION_UID_BYTES_OPTION, SESSION_UID_OPTION } from '../control/parameters.js';
 import type {
   ControlMessage,
   ParameterValue,
@@ -889,13 +889,17 @@ describe('control message serialization (-06)', () => {
     expect(data.setup_parameters).toEqual([{ name: 'authority', value: 'relay.example' }]);
   });
 
-  it('records a SESSION_UID by its length only', () => {
+  it('records a SESSION_UID without its value', () => {
     const data = messageData({
       type: 'SETUP',
-      setupOptions: new Map<bigint, SetupOptionValue[]>([[SESSION_UID_OPTION, [new Uint8Array(16).fill(0x61)]]]),
+      setupOptions: new Map<bigint, SetupOptionValue[]>([
+        [SESSION_UID_OPTION, [0xa1b2c3d4e5f60718n]],
+        [SESSION_UID_BYTES_OPTION, [new Uint8Array(16).fill(0x61)]],
+      ]),
     });
     expect(data.setup_parameters).toEqual([
-      { name: 'unknown', name_bytes: Number(SESSION_UID_OPTION), value_bytes: { length: 16, payload_length: 16 } },
+      { name: 'unknown', name_bytes: Number(SESSION_UID_OPTION) },
+      { name: 'unknown', name_bytes: Number(SESSION_UID_BYTES_OPTION), value_bytes: { length: 16, payload_length: 16 } },
     ]);
   });
 

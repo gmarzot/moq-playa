@@ -26,11 +26,14 @@ export const SetupParam = {
 } as const;
 
 /**
- * SESSION_UID: the ID a relay gives a session, 16 bytes, from server to client. A
- * Setup Option, or a Setup Parameter on draft 16. Provisional type.
+ * SESSION_UID: the ID a relay gives a session, from server to client. A Setup Option
+ * holding one 64-bit integer, on draft 18 and later. Provisional type.
  * @see draft-marzot-moq-analytics
  */
-export const SESSION_UID_OPTION = varint(0xa11c1d);
+export const SESSION_UID_OPTION = varint(0xa11c1c);
+
+/** SESSION_UID as 16 bytes, read when {@link SESSION_UID_OPTION} is absent. */
+export const SESSION_UID_BYTES_OPTION = varint(0xa11c1d);
 
 /**
  * Message parameter type codes (version-specific).

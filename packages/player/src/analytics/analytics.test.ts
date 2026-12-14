@@ -321,8 +321,11 @@ describe('transport and session sets', () => {
       .toEqual({ type: 'session', id: 'S1', timestamp: 9, version: 'draft-18', binding: 'webtransport', state: 'established', setupTime: 0.25 });
   });
 
-  it('reports the relay\'s session ID as 32 lowercase hex digits', () => {
+  it('reports the relay\'s session ID as lowercase hex: 16 digits for 8 bytes, 32 for 16', () => {
     const sessionUid = Uint8Array.from({ length: 16 }, (_, i) => i * 17);
+    expect(sessionSet('S1', 9, { sessionUid: sessionUid.subarray(8) })).toEqual({
+      type: 'session', id: 'S1', timestamp: 9, sessionUid: '8899aabbccddeeff',
+    });
     expect(sessionSet('S1', 9, { sessionUid })).toEqual({
       type: 'session', id: 'S1', timestamp: 9, sessionUid: '00112233445566778899aabbccddeeff',
     });

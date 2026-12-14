@@ -20,6 +20,7 @@ import type {
   TrackProperties,
 } from '../control/messages.js';
 import type { Location } from '../primitives/location.js';
+import { SESSION_UID_OPTION } from '../control/parameters.js';
 import type { QlogEvent, QlogExtensionHeader } from './types.js';
 import { serializeSeq, toContainedFile } from './file.js';
 import type { QlogEventRecord, QlogFileContained, QlogTraceSpec } from './file.js';
@@ -488,7 +489,8 @@ function isLocation(v: ParameterValue): v is Location {
 function unknownParameter(type: bigint, value: ParameterValue): Record<string, unknown> {
   const out: Record<string, unknown> = { name: 'unknown', name_bytes: qlogUint64(type) };
   if (typeof value === 'bigint') {
-    out.value = qlogUint64(value);
+    // A session ID stays out of traces.
+    if (type !== SESSION_UID_OPTION) out.value = qlogUint64(value);
   } else if (value instanceof Uint8Array) {
     out.value_bytes = rawInfo(value.length);
   } else if (isLocation(value)) {

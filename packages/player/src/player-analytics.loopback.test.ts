@@ -10,7 +10,7 @@ import { MoqtPlayer } from './player.js';
 import type { MoqtPlayerConfig } from './config.js';
 import type { MoqtConnection, IncomingPublish } from '@openmoq/webtransport';
 import { ForwardState } from '@openmoq/transport';
-import { SESSION_UID_OPTION } from '../../transport/src/control/parameters.js';
+import { SESSION_UID_BYTES_OPTION, SESSION_UID_OPTION } from '../../transport/src/control/parameters.js';
 import type { MoqtObject } from '@openmoq/transport';
 import type { MetricReport, MetricSet } from './analytics/index.js';
 
@@ -115,15 +115,16 @@ const reportsOf = (objects: MoqtObject[]): MetricReport[] => objects.filter((o) 
 const sessionUids = (objects: MoqtObject[]): unknown[] => reportsOf(objects)
     .map((r) => r.sets.find((s) => s.type === 'session')?.['sessionUid']);
 
-/** A relay endpoint whose SETUP carries SESSION_UID with every byte `fill`. */
-function relayEndpoint(fill: number, doc: unknown) {
+/** A relay endpoint whose SETUP carries SESSION_UID with every byte `fill`: 8 as an integer, else 16 bytes. */
+function relayEndpoint(fill: number, doc: unknown, integer = false) {
     const { a, b } = createLoopback({}, {});
     const server = new Connection(18, { role: 'server' });
     const gate = (server.session as unknown as { setupGate: { createSetup18(o: unknown): { setupOptions: Map<bigint, unknown[]> } } }).setupGate;
     const createSetup18 = gate.createSetup18.bind(gate);
     gate.createSetup18 = (o) => {
         const setup = createSetup18(o);
-        setup.setupOptions.set(SESSION_UID_OPTION, [new Uint8Array(16).fill(fill)]);
+        if (integer) setup.setupOptions.set(SESSION_UID_OPTION, [BigInt(`0x${fill.toString(16).repeat(8)}`)]);
+        else setup.setupOptions.set(SESSION_UID_BYTES_OPTION, [new Uint8Array(16).fill(fill)]);
         return setup;
     };
     const received = wireServer(server as unknown as MoqtConnection, doc);
@@ -165,7 +166,7 @@ describe('player analytics over the d18 loopback', () => {
     });
 
     it('reports each session\'s ID from the relay, across a migration and never in the log', async () => {
-        const relays = [relayEndpoint(0xa1, catalog([ANALYTICS_ENTRY])), relayEndpoint(0xb2, catalog([ANALYTICS_ENTRY]))];
+        const relays = [relayEndpoint(0xa1, catalog([ANALYTICS_ENTRY]), true), relayEndpoint(0xb2, catalog([ANALYTICS_ENTRY]))];
         const dial = relays.map((r) => r.a);
         const lines: string[] = [];
         const log = (msg: string, ...args: unknown[]) => { lines.push([msg, ...args.map((v) => (v instanceof Uint8Array ? `${v}` : String(v)))].join(' ')); };
@@ -182,10 +183,11 @@ describe('player analytics over the d18 loopback', () => {
         await waitFor(() => sessionUids(relays[0]!.received.objects).length >= 1, 3000);
         await player.migrate(new Connection(18) as unknown as MoqtConnection);
         await waitFor(() => sessionUids(relays[1]!.received.objects).length >= 1, 3000);
-        expect(new Set(sessionUids(relays[0]!.received.objects))).toEqual(new Set(['a1'.repeat(16)]));
+        expect(new Set(sessionUids(relays[0]!.received.objects))).toEqual(new Set(['a1'.repeat(8)]));
         expect(new Set(sessionUids(relays[1]!.received.objects))).toEqual(new Set(['b2'.repeat(16)]));
         expect(lines.length).toBeGreaterThan(0);
-        expect(lines.filter((l) => /(a1){4}|(b2){4}|(161,){4}|(178,){4}/i.test(l))).toEqual([]);
+        const decimal = BigInt(`0x${'a1'.repeat(8)}`).toString();
+        expect(lines.filter((l) => /(a1){4}|(b2){4}|(161,){4}|(178,){4}/i.test(l) || l.includes(decimal))).toEqual([]);
         await player.destroy();
     });
 
