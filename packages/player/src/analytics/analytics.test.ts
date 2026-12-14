@@ -9,7 +9,7 @@ import {
 import type { AnalyticsPublishConnection, MetricReport } from './index.js';
 
 const entry: CatalogTrack = {
-  name: 'qoe', namespace: 'live/x/analytics/%reporterId%', packaging: 'moqanalytics', isLive: true,
+  name: 'analytics', namespace: 'live/x/analytics/%reporterId%', packaging: 'moqanalytics', isLive: true,
   role: 'metrics', mimeType: 'application/moq-analytics+json', metricSets: ['playback'], reportInterval: 1000,
 };
 
@@ -47,7 +47,7 @@ describe('metricSet', () => {
 describe('findAnalyticsRequest', () => {
   it('reads the namespace, track, sets and interval', () => {
     expect(findAnalyticsRequest([entry])).toEqual({
-      namespace: 'live/x/analytics/%reporterId%', trackName: 'qoe', metricSets: ['playback'], intervalMs: 1000,
+      namespace: 'live/x/analytics/%reporterId%', trackName: 'analytics', metricSets: ['playback'], intervalMs: 1000,
     });
   });
 
@@ -77,11 +77,11 @@ describe('findAnalyticsRequest', () => {
 describe('AnalyticsTrackPublisher', () => {
   it('publishes, waits for acceptance, then sends one report per group', async () => {
     const conn = fakeConnection(18);
-    const pub = new AnalyticsTrackPublisher(conn, ['live', 'x', 'analytics', 'r'], 'qoe', 9n);
+    const pub = new AnalyticsTrackPublisher(conn, ['live', 'x', 'analytics', 'r'], 'analytics', 9n);
     await pub.start();
     const [ns, name, alias] = conn.calls[0]!.args as [Uint8Array[], Uint8Array, bigint];
     expect(ns.map((p) => new TextDecoder().decode(p))).toEqual(['live', 'x', 'analytics', 'r']);
-    expect(new TextDecoder().decode(name)).toBe('qoe');
+    expect(new TextDecoder().decode(name)).toBe('analytics');
     expect(alias).toBe(9n);
     expect(await pub.send(report(1000))).toBe(false);
 
@@ -103,7 +103,7 @@ describe('AnalyticsTrackPublisher', () => {
 
   it('accepts a response that arrives before publish() returns', async () => {
     const conn = fakeConnection();
-    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'qoe', 1n);
+    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'analytics', 1n);
     conn.publish = async () => { expect(pub.onControlMessage(ok(7n))).toBe(false); return 7n; };
     await pub.start();
     expect(pub.state).toBe('active');
@@ -111,7 +111,7 @@ describe('AnalyticsTrackPublisher', () => {
 
   it('accepts PUBLISH_OK and leaves FIRST_OBJECT off before draft 18', async () => {
     const conn = fakeConnection(16);
-    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'qoe', 1n);
+    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'analytics', 1n);
     await pub.start();
     pub.onControlMessage(ok(7n, 'PUBLISH_OK'));
     await pub.send(report(5));
@@ -122,7 +122,7 @@ describe('AnalyticsTrackPublisher', () => {
 
   it('stops on rejection and on a failed send', async () => {
     const refused = fakeConnection();
-    const a = new AnalyticsTrackPublisher(refused, ['a'], 'qoe', 1n);
+    const a = new AnalyticsTrackPublisher(refused, ['a'], 'analytics', 1n);
     await a.start();
     expect(a.onControlMessage(ok(7n, 'REQUEST_ERROR'))).toBe(true);
     expect(a.state).toBe('stopped');
@@ -130,7 +130,7 @@ describe('AnalyticsTrackPublisher', () => {
 
     const broken = fakeConnection();
     broken.failSend = true;
-    const b = new AnalyticsTrackPublisher(broken, ['a'], 'qoe', 1n);
+    const b = new AnalyticsTrackPublisher(broken, ['a'], 'analytics', 1n);
     await b.start();
     b.onControlMessage(ok(7n));
     expect(await b.send(report(1))).toBe(false);
@@ -142,7 +142,7 @@ describe('AnalyticsTrackPublisher', () => {
     const conn = fakeConnection();
     let forward = false;
     conn.getPublishForwardState = () => forward;
-    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'qoe', 1n);
+    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'analytics', 1n);
     await pub.start();
     pub.onControlMessage(ok(7n));
     expect(await pub.send(report(1))).toBe(false);
@@ -156,14 +156,14 @@ describe('AnalyticsTrackPublisher', () => {
 
   it('ends an accepted track with PUBLISH_DONE and an unaccepted one silently', async () => {
     const conn = fakeConnection();
-    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'qoe', 1n);
+    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'analytics', 1n);
     await pub.start();
     pub.onControlMessage(ok(7n));
     await pub.stop();
     expect(conn.calls.find((c) => c.op === 'publishDone')!.args.slice(0, 1)).toEqual([7n]);
 
     const pending = fakeConnection();
-    const p2 = new AnalyticsTrackPublisher(pending, ['a'], 'qoe', 1n);
+    const p2 = new AnalyticsTrackPublisher(pending, ['a'], 'analytics', 1n);
     await p2.start();
     await p2.stop();
     expect(pending.calls.some((c) => c.op === 'publishDone')).toBe(false);

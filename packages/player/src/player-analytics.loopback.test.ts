@@ -21,7 +21,7 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const ANALYTICS_ENTRY = {
-    namespace: 'live/broadcast/analytics/%reporterId%', name: 'qoe', packaging: 'moqanalytics', isLive: true,
+    namespace: 'live/broadcast/analytics/%reporterId%', name: 'analytics', packaging: 'moqanalytics', isLive: true,
     role: 'metrics', mimeType: 'application/moq-analytics+json',
     metricSets: ['session', 'transport', 'inbound-track', 'playback'], reportInterval: 500,
 };
@@ -141,7 +141,7 @@ describe('player analytics over the d18 loopback', () => {
         const ns = received.publishes[0]!.trackNamespace.map((p) => td.decode(p));
         expect(ns.slice(0, 3)).toEqual(['live', 'broadcast', 'analytics']);
         expect(ns[3]).toMatch(/^[0-9a-f]{16}$/);
-        expect(td.decode(received.publishes[0]!.trackName)).toBe('qoe');
+        expect(td.decode(received.publishes[0]!.trackName)).toBe('analytics');
 
         const data = received.objects.filter((o) => o.kind === 'data');
         expect(data.length).toBeGreaterThanOrEqual(2);
@@ -341,7 +341,7 @@ describe('player analytics over the d18 loopback', () => {
             await waitFor(() => collector.objects.some((o) => o.kind === 'data'), 3000);
             expect(dialed).toEqual(['https://relay.example:4444/collect']);
             expect(collector.publishes).toHaveLength(1);
-            expect(td.decode(collector.publishes[0]!.trackName)).toBe('qoe');
+            expect(td.decode(collector.publishes[0]!.trackName)).toBe('analytics');
             const report = JSON.parse(td.decode((collector.objects.find((o) => o.kind === 'data') as { payload: Uint8Array }).payload)) as MetricReport;
             expect(report.reporter.role).toBe('subscriber');
             expect(media.publishes).toEqual([]);
