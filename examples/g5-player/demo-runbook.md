@@ -56,7 +56,7 @@ URL only: `msf=draft-01` publishes an MSF-01 catalog, for players that do not re
 each (1-100, default 10; `1` gives every frame its own group). Datagram audio stays one frame
 per group, and LOCMAF audio groups follow video. `analytics=1` asks viewers for analytics (draft-marzot-moq-analytics): each G5
 player publishes a JSON Metric Report every 2 s on `<ns>/analytics/<reporter id>`, track
-`qoe`, over its own session, and the broadcaster reports its own sets on the same layout.
+`analytics`, over its own session, and the broadcaster reports its own sets on the same layout.
 With `analyticsCollector=URL` as well, the catalog names that collector (`connectionURI`):
 players and the broadcaster report to it on a session of their own. A player dials only a
 collector on its relay's host. More options, all with `analytics=1`, which also lay out the
@@ -65,7 +65,7 @@ broadcaster's own reports:
 | Parameter | Effect | Default |
 |---|---|---|
 | `analyticsNs=TEMPLATE` | report namespace; `{ns}` is the broadcast namespace, `%reporterId%` is required (e.g. `analytics/{ns}/%reporterId%` for one shared root) | `{ns}/analytics/%reporterId%` |
-| `analyticsTrack=NAME` | report track name | `qoe` |
+| `analyticsTrack=NAME` | report track name | `analytics` |
 | `analyticsInterval=MS` | report interval, at least 500 | 2000 |
 | `analyticsSets=LIST` | sets viewers are asked for, comma-separated: `session`, `transport`, `inbound-track`, `inbound-media`, `playback` | all five |
 

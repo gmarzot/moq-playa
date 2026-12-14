@@ -8,7 +8,7 @@ import {
 } from '@openmoq/player';
 import type { AnalyticsLog, AnalyticsRequest, FlatTransportStats, MetricSet } from '@openmoq/player';
 
-export const ANALYTICS_TRACK_NAME = 'qoe';
+export const ANALYTICS_TRACK_NAME = 'analytics';
 export const ANALYTICS_INTERVAL_MS = 2000;
 /** The sets viewers are asked for by default: all a G5 player measures except `environment`. */
 export const VIEWER_METRIC_SETS: readonly string[] = ['session', 'transport', 'inbound-track', 'inbound-media', 'playback'];
