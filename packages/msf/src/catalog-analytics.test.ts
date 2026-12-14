@@ -8,7 +8,7 @@ import { isTrackPackagingSupported } from './selection.js';
 
 const media = [{ name: 'video', packaging: 'loc' as const, isLive: true, role: 'video', codec: 'avc1.42001f' }];
 const analytics = {
-    namespace: 'live/x/analytics/%reporterId%', name: 'qoe', packaging: 'moqanalytics', isLive: true,
+    namespace: 'live/x/analytics/%reporterId%', name: 'analytics', packaging: 'moqanalytics', isLive: true,
     role: 'metrics', mimeType: 'application/moq-analytics+json',
     metricSets: ['session', 'playback'], reportInterval: 2000,
 };
@@ -33,7 +33,7 @@ describe('moqanalytics publish tracks', () => {
         const catalog = parseMsfCatalog(doc);
         expect(catalog.tracks.map((t) => t.name)).toEqual(['video']);
         expect(catalog.publishTracks).toEqual([]);
-        expect(catalog.ignoredTracks).toEqual([{ name: 'qoe', packaging: 'moqanalytics' }]);
+        expect(catalog.ignoredTracks).toEqual([{ name: 'analytics', packaging: 'moqanalytics' }]);
     });
 
     it('a media track without isLive still fails the catalog', () => {
