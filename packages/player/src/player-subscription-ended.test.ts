@@ -207,6 +207,78 @@ describe('the relay ends video as too far behind', () => {
   });
 });
 
+describe('a step-down the link cannot carry beside the old track', () => {
+  async function steppingDown() {
+    const t = await boot(LADDER);
+    const old = await t.ok('hi');
+    await t.player.selectVideoTrack('lo', 'bandwidth', 'downshift');
+    const id = await t.ok('lo');
+    const names = (): string[] => [...(t.player as any).activeSubscriptions.values()]
+      .filter((s: any) => s.mediaType === 'video').map((s: any) => s.trackName);
+    return { ...t, old, id, names };
+  }
+
+  it('drops the old track after 2 s, then plays the new one', async () => {
+    const t = await steppingDown();
+    const switched = vi.fn();
+    t.player.on('quality_switched', switched);
+    await tick(1_900);
+    expect(t.names()).toEqual(['hi', 'lo']);
+    await tick(200);
+    expect(t.names()).toEqual(['lo']);
+    expect(t.adapter.unsubscribe.mock.calls.map((c: unknown[]) => BigInt(c[0] as bigint))).toEqual([t.old]);
+    t.object(t.id + 100n, 50n);
+    await tick(20);
+    expect(switched).toHaveBeenCalledTimes(1);
+    await t.player.destroy();
+  });
+
+  it('keeps both while the new one is arriving', async () => {
+    const t = await steppingDown();
+    (t.player as any).switchStagingBuffer.push({});
+    await tick(2_100);
+    expect(t.names()).toEqual(['hi', 'lo']);
+    (t.player as any).switchStagingBuffer = [];
+    await t.player.destroy();
+  });
+
+  it('an upshift keeps the old track', async () => {
+    const t = await boot(LADDER, { startLevel: 2 });
+    await t.ok('lo');
+    await t.player.selectVideoTrack('mid', 'bandwidth', 'upshift');
+    await t.ok('mid');
+    await tick(5_000);
+    expect(t.adapter.unsubscribe).not.toHaveBeenCalled();
+    await t.player.destroy();
+  });
+
+  it('video comes back when the relay ended the old track and the switch then fails', async () => {
+    const t = await steppingDown();
+    await t.done('hi', TOO_FAR);
+    expect(t.names()).toEqual(['lo']);
+    await tick(10_000);
+    await tick(1_000);
+    expect(t.names()).toEqual(['hi']);
+    expect(t.subs().at(-1)!.name).toBe('hi');
+    await t.player.destroy();
+  });
+});
+
+describe('where a live quality switch starts', () => {
+  it.each([
+    ['a downshift at the next live group', 'downshift', undefined, { type: 'NextGroupStart' }],
+    ['an upshift after the group playing', 'upshift', undefined, { type: 'AbsoluteStart', startGroup: 8n }],
+    ['an upshift under a delivery timeout at the next live group', 'upshift', 1300, { type: 'NextGroupStart' }],
+  ] as const)('%s', async (_name, action, deliveryTimeoutMs, start) => {
+    const t = await boot(LADDER, deliveryTimeoutMs ? { deliveryTimeoutMs } : {});
+    await t.ok('hi');
+    vi.spyOn((t.player as any).videoPipeline, 'currentGroupId', 'get').mockReturnValue(7n);
+    await t.player.selectVideoTrack('mid', 'bandwidth', action);
+    expect(t.subs().at(-1)!.options.subscriptionFilter).toMatchObject(start);
+    await t.player.destroy();
+  });
+});
+
 describe('groups the relay dropped as too late', () => {
   const shortReason = (t: Awaited<ReturnType<typeof boot>>): string | null =>
     (t.player as any).linkShortReason((t.player as any).clock.now(), 0);

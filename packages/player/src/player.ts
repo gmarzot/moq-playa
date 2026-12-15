@@ -142,6 +142,11 @@ const SWITCH_STAGING_TIMEOUT_MS = 3_000;
  * encoder down), which would otherwise block every later switch.
  */
 const SWITCH_NO_DATA_TIMEOUT_MS = 10_000;
+/**
+ * How long a live step-down runs beside the old track. With nothing of the new one by
+ * then, the old track's backlog fills the link: the old track goes.
+ */
+const STEP_DOWN_OVERLAP_MS = 2_000;
 
 /** Pipeline drain cadence (~60fps), for both the timer and the arrival pump. */
 const TICK_INTERVAL_MS = 16;
@@ -1011,7 +1016,7 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-msf-00 §4.2 (clean switch at group boundaries)
    */
   private pendingVideoSwitch: {
-    /** Null when the old subscription had already ended. */
+    /** Null once the old subscription has ended. */
     oldRequestId: bigint | null;
     oldTrackName: string;
     newTrackName: string;
@@ -1074,6 +1079,8 @@ export class MoqtPlayer {
   private switchStagingTimeout: ReturnType<typeof setTimeout> | null = null;
   /** No-data guard of the pending video switch (see SWITCH_NO_DATA_TIMEOUT_MS). */
   private switchNoDataTimeout: ReturnType<typeof setTimeout> | null = null;
+  /** See STEP_DOWN_OVERLAP_MS. */
+  private stepDownTimer: ReturnType<typeof setTimeout> | null = null;
 
   /**
    * True from the moment `completePendingVideoSwitch` starts until its
@@ -3161,7 +3168,7 @@ export class MoqtPlayer {
         this.qualityController?.lockManual();
         return;
       }
-      if (sw?.oldRequestId === null) ended = sw.oldTrackName;
+      if (sw && !(sw.oldRequestId !== null && this.activeSubscriptions.has(sw.oldRequestId))) ended = sw.oldTrackName;
       if (sw) this.abortPendingVideoSwitch(sw, new Error(`superseded by a manual pick of "${trackName}"`), { quiet: true });
     }
     await this.switchVideoTrack(trackName, reason, abrAction, ended);
@@ -3342,12 +3349,14 @@ export class MoqtPlayer {
     // Using AbsoluteStart at currentGroup+1 avoids replaying the current
     // group (which was already rendered in the old resolution), preventing
     // visual backtrack and A/V desync from past-timestamp bursts.
-    // Across views the group IDs are numbered independently, so a live view
-    // switch joins at the new track's next group boundary instead, and so does
-    // one that replaces an ended subscription: the groups after the playing one are old.
+    // A live switch joins at the next live group instead across views, whose group
+    // IDs are numbered independently, and where the groups after the playing one
+    // are old: after an ended subscription, on a link too slow for the old track
+    // (which would also starve them), and under a delivery timeout, which drops them.
     const currentGroup = this.videoPipeline?.currentGroupId ?? -1n;
     const isLive = targetTrack?.isLive === true;
-    const atLive = isLive && (viewChange !== undefined || currentVideoRequestId === null);
+    const atLive = isLive && (viewChange !== undefined || currentVideoRequestId === null
+      || abrAction === 'downshift' || this.config.deliveryTimeoutMs !== undefined);
     const nextGroup = currentGroup >= 0n && !atLive ? currentGroup + 1n : undefined;
     const subscribeOptions = nextGroup !== undefined
       ? {
@@ -3400,6 +3409,16 @@ export class MoqtPlayer {
         this.log.warn('[SWITCH] "%s" delivered nothing in %dms — abandoning the switch', trackName, SWITCH_NO_DATA_TIMEOUT_MS);
         this.abortPendingVideoSwitch(sw, new Error(`no media from "${trackName}" within ${SWITCH_NO_DATA_TIMEOUT_MS} ms`));
       }, SWITCH_NO_DATA_TIMEOUT_MS);
+      if (isLive && abrAction === 'downshift' && sw.oldRequestId !== null) {
+        this.stepDownTimer = setTimeout(() => {
+          this.stepDownTimer = null;
+          if (this.pendingVideoSwitch !== sw || this.switchInProgress
+              || this.switchStagingBuffer.length > 0 || this.cmafSwitchStagingBuffer.length > 0) return;
+          this.log.warn('[SWITCH] nothing of "%s" in %d ms: dropping "%s" to free the link', trackName, STEP_DOWN_OVERLAP_MS, sw.oldTrackName);
+          this.unsubscribeOldVideoTrack(sw);
+          sw.oldRequestId = null;
+        }, STEP_DOWN_OVERLAP_MS);
+      }
     }
 
     // Emit "intent" event up-front so the UI can render a transitional
@@ -3723,8 +3742,10 @@ export class MoqtPlayer {
       ));
     }
     if (sw.programLeg) this.settleProgramLeg('video', false);
-    // Nothing else is playing: go back to the track whose subscription had ended.
-    if (sw.oldRequestId === null && !quiet && !this._destroyed) this.scheduleResubscribe(sw.oldTrackName, 'too_far_behind');
+    // The old subscription may have ended meanwhile: subscribe to its track again.
+    if (!quiet && !this._destroyed && this.activeTrackName('video') === undefined) {
+      this.scheduleResubscribe(sw.oldTrackName, 'too_far_behind');
+    }
   }
 
   /** Clear the staging and no-data timeouts of the pending video switch. */
@@ -3733,6 +3754,8 @@ export class MoqtPlayer {
     this.switchStagingTimeout = null;
     if (this.switchNoDataTimeout !== null) clearTimeout(this.switchNoDataTimeout);
     this.switchNoDataTimeout = null;
+    if (this.stepDownTimer !== null) clearTimeout(this.stepDownTimer);
+    this.stepDownTimer = null;
   }
 
   // ─── Event API ──────────────────────────────────────────
