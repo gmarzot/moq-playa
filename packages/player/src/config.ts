@@ -305,9 +305,11 @@ export interface PlaybackTuningConfig {
   readonly maxBufferDepth?: number;
 
   /**
-   * Delivery timeout in milliseconds to request from the publisher.
-   * If set, included as DELIVERY_TIMEOUT parameter in SUBSCRIBE.
-   * @see draft-ietf-moq-transport-16 §9.2.2.2 (DELIVERY_TIMEOUT)
+   * Delivery timeout in milliseconds for the media tracks: how long a publisher or
+   * relay may hold an object before it gives up on it and the rest of its subgroup.
+   * Sent in SUBSCRIBE, or in REQUEST_UPDATE after a draft-22 fill and when
+   * `updatePlayback` changes it.
+   * @see draft-ietf-moq-transport-22 §5.2 (OBJECT_DELIVERY_TIMEOUT)
    */
   readonly deliveryTimeoutMs?: number;
 

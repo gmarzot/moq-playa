@@ -78,6 +78,36 @@ export function playbackLatency(s: LatencySettings, catalogTargetMs?: number): P
   };
 }
 
+/**
+ * How long past the target a relay may hold LOC media before dropping it. A dropped
+ * object costs the rest of its group, so a short hold-up gets this long to catch up.
+ */
+export const DELIVERY_PADDING_MS = 1000;
+
+/** `deliveryTimeout=MS` in the link: 0 sends none; absent or invalid follows the settings. */
+export function parseDeliveryTimeout(p: URLSearchParams): number | undefined {
+  return p.get('deliveryTimeout') === '0' ? 0 : positiveMs(p.get('deliveryTimeout'));
+}
+
+/**
+ * The delivery timeout the player asks for, or undefined for none: Low latency on LOC, the
+ * target plus DELIVERY_PADDING_MS. Without one a relay keeps everything for a viewer that
+ * falls behind, until it ends the subscription.
+ */
+export function deliveryTimeoutMs(
+  s: LatencySettings, catalogTargetMs: number | undefined, loc: boolean, override?: number,
+): number | undefined {
+  if (override !== undefined) return override > 0 ? Math.round(override) : undefined;
+  if (s.congestionControl !== 'low-latency' || !loc) return undefined;
+  return Math.round(s.targetLatencyMs ?? catalogTargetMs ?? 0) + DELIVERY_PADDING_MS;
+}
+
+/** Whether every media track of the catalog is LOC. */
+export function locOnly(tracks: ReadonlyArray<{ readonly role?: string; readonly name?: string; readonly packaging?: string }>): boolean {
+  const media = tracks.filter((t) => ['video', 'audio'].includes(t.role ?? t.name ?? ''));
+  return media.length > 0 && media.every((t) => t.packaging === 'loc');
+}
+
 export function postureLabel(cc: CongestionControl | undefined): string {
   return cc === 'throughput' ? 'Smooth' : cc === 'low-latency' ? 'Low latency' : 'Browser default';
 }

@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
-  SMOOTH_CEILING_MS, catalogIsLive, ccLabel, migrateLatencyQuery, nextLiveState, overlayLine,
-  parseLatencySettings, playbackLatency, postureLabel, reportedLiveLatencyMs, targetText,
+  DELIVERY_PADDING_MS, SMOOTH_CEILING_MS, catalogIsLive, ccLabel, deliveryTimeoutMs, locOnly, migrateLatencyQuery,
+  nextLiveState, overlayLine, parseDeliveryTimeout, parseLatencySettings, playbackLatency, postureLabel, reportedLiveLatencyMs, targetText,
 } from './latency-settings.js';
 
 const q = (s: string): URLSearchParams => new URLSearchParams(s);
@@ -53,6 +53,32 @@ describe('settings to player options', () => {
   });
   it('a target above the bound lifts the ceiling to it', () => {
     expect(fromUrl('congestionControl=throughput&targetLatency=5000').smoothCeilingMs).toBe(5000);
+  });
+});
+
+describe('delivery timeout', () => {
+  const timeout = (url: string, catalogMs: number | undefined, loc = true) =>
+    deliveryTimeoutMs(parseLatencySettings(q(url)), catalogMs, loc, parseDeliveryTimeout(q(url)));
+  it('Low latency on LOC asks for the target plus the padding', () => {
+    expect(timeout('congestionControl=low-latency', 300)).toBe(300 + DELIVERY_PADDING_MS);
+    expect(timeout('congestionControl=low-latency&targetLatency=800', 300)).toBe(800 + DELIVERY_PADDING_MS);
+    expect(timeout('congestionControl=low-latency', undefined)).toBe(DELIVERY_PADDING_MS);
+  });
+  it('the other postures and packagings ask for none', () => {
+    expect(timeout('', 300)).toBeUndefined();
+    expect(timeout('congestionControl=throughput', 300)).toBeUndefined();
+    expect(timeout('congestionControl=low-latency', 300, false)).toBeUndefined();
+  });
+  it('deliveryTimeout= in the link overrides both; 0 is none', () => {
+    expect(timeout('deliveryTimeout=2500', 300, false)).toBe(2500);
+    expect(timeout('congestionControl=low-latency&deliveryTimeout=0', 300)).toBeUndefined();
+    expect(timeout('congestionControl=low-latency&deliveryTimeout=-5', 300)).toBe(300 + DELIVERY_PADDING_MS);
+  });
+  it('a catalog with any other media packaging is not LOC only', () => {
+    const t = (role: string, packaging: string) => ({ role, packaging });
+    expect(locOnly([t('video', 'loc'), t('audio', 'loc'), t('timeline', 'eventtimeline')])).toBe(true);
+    expect(locOnly([t('video', 'loc'), t('audio', 'cmaf')])).toBe(false);
+    expect(locOnly([])).toBe(false);
   });
 });
 
