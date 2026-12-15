@@ -64,9 +64,14 @@ describe('delivery timeout', () => {
     expect(timeout('congestionControl=low-latency&targetLatency=800', 300)).toBe(800 + DELIVERY_PADDING_MS);
     expect(timeout('congestionControl=low-latency', undefined)).toBe(DELIVERY_PADDING_MS);
   });
-  it('the other postures and packagings ask for none', () => {
-    expect(timeout('', 300)).toBeUndefined();
-    expect(timeout('congestionControl=throughput', 300)).toBeUndefined();
+  it('Browser default and Smooth ask for the buffer bound plus the padding, on any packaging', () => {
+    for (const url of ['', 'congestionControl=throughput']) {
+      expect(timeout(url, 300)).toBe(SMOOTH_CEILING_MS + DELIVERY_PADDING_MS);
+      expect(timeout(url, undefined, false)).toBe(SMOOTH_CEILING_MS + DELIVERY_PADDING_MS);
+    }
+    expect(timeout('targetLatency=6000', 300)).toBe(6000 + DELIVERY_PADDING_MS);
+  });
+  it('Low latency on CMAF asks for none', () => {
     expect(timeout('congestionControl=low-latency', 300, false)).toBeUndefined();
   });
   it('deliveryTimeout= in the link overrides both; 0 is none', () => {

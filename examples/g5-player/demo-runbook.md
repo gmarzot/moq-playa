@@ -130,7 +130,7 @@ load to `targetLatency=X`; `latency=` and `latencyMax=` are dropped. The page lo
 | `v=` | draft 16, 18 or 22 | auto: offers 22 and 18, then 16 if both are refused |
 | `targetLatency=` | Target latency (ms); see below | Catalog: the catalog's `targetLatency` |
 | `cushion=` / `cushionMax=` | URL only: LOC render-cushion floor / cap (ms) | 200 (50 under 5 ms RTT) / min(target, 750) |
-| `deliveryTimeout=` | URL only: how long the relay may hold media before dropping it (ms), 0 for no limit; see below | Low latency on LOC: target + 1000 |
+| `deliveryTimeout=` | URL only: how long the relay may hold media before dropping it (ms), 0 for no limit; see below | from `congestionControl` |
 | `catchUp=` | URL only: LOC max playback rate chasing the target | 1.0 (off) |
 | `catalogBootstrap=` | auto, joining-fetch, strict, subscribe, fetch | auto |
 | `warmStart=0` | off: LOC no longer fetches the current group, CMAF/LOCMAF no longer ask for a new one | on |
@@ -168,16 +168,15 @@ a reload.
   back toward the target after 30 s with nothing late; Smooth also sends the
   throughput hint. TARGET shows the buffer in force and the log records each
   raise and step-down. Changing it reloads.
-- **Low latency** on LOC also asks the relay for a delivery timeout of the
-  target plus 1000 ms. The relay counts it for each object from when that
-  object reached the relay, so on a slow link it drops the rest of a late
-  group and the picture waits for the next one instead of falling further
-  behind. Without a timeout aiomoqt-relay sends everything until the viewer is
-  5 s behind by the same count, then ends the track (TOO_FAR_BEHIND).
+- The same choice sets the delivery timeout the player asks the relay for: how
+  long the relay may keep a piece of media, counted from when it reached the
+  relay, before dropping it and the rest of its group. **Low latency** asks for
+  the target plus 1000 ms (LOC only; CMAF asks for none). **Browser default**
+  and **Smooth** ask for the buffer's 3 s bound plus 1000 ms. Without one,
+  aiomoqt-relay sends everything until the viewer is 5 s behind by the same
+  count, then ends the track (TOO_FAR_BEHIND).
 - When a relay ends a track that way the player subscribes again at the live
-  edge. On Auto it comes back at the quality the received rate carries, and
-  two video groups dropped as too late within 10 s step Auto down as well. The
-  log says what the relay gave as the reason.
+  edge. The log says what the relay gave as the reason.
 - The badge (`status=1`) reads LIVE while the catalog's `isLive` is true,
   ENDED once it turns false (logged), VOD when it was false from the start,
   then measured latency and the target: `LIVE 1.0 s · target 205 ms (catalog)`.

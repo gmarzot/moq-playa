@@ -142,11 +142,6 @@ const SWITCH_STAGING_TIMEOUT_MS = 3_000;
  * encoder down), which would otherwise block every later switch.
  */
 const SWITCH_NO_DATA_TIMEOUT_MS = 10_000;
-/**
- * How long a live step-down runs beside the old track. With nothing of the new one by
- * then, the old track's backlog fills the link: the old track goes.
- */
-const STEP_DOWN_OVERLAP_MS = 2_000;
 
 /** Pipeline drain cadence (~60fps), for both the timer and the arrival pump. */
 const TICK_INTERVAL_MS = 16;
@@ -969,10 +964,6 @@ export class MoqtPlayer {
     StreamResetCode18.TOO_FAR_BEHIND, StreamResetCode18.EXCESSIVE_LOAD,
   ].map(BigInt));
 
-  /** Those that say the group was too late for this subscriber. */
-  private static readonly TOO_LATE_RESET_CODES: ReadonlySet<bigint> = new Set(
-    [StreamResetCode18.DELIVERY_TIMEOUT, StreamResetCode18.TOO_FAR_BEHIND].map(BigInt));
-
   /** A first resubscribe waits up to this long, so viewers ended together don't return together. */
   private static readonly RESUBSCRIBE_SPREAD_MS = 1_000;
 
@@ -1016,8 +1007,7 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-msf-00 §4.2 (clean switch at group boundaries)
    */
   private pendingVideoSwitch: {
-    /** Null once the old subscription has ended. */
-    oldRequestId: bigint | null;
+    oldRequestId: bigint;
     oldTrackName: string;
     newTrackName: string;
     newRequestId: bigint;
@@ -1079,8 +1069,6 @@ export class MoqtPlayer {
   private switchStagingTimeout: ReturnType<typeof setTimeout> | null = null;
   /** No-data guard of the pending video switch (see SWITCH_NO_DATA_TIMEOUT_MS). */
   private switchNoDataTimeout: ReturnType<typeof setTimeout> | null = null;
-  /** See STEP_DOWN_OVERLAP_MS. */
-  private stepDownTimer: ReturnType<typeof setTimeout> | null = null;
 
   /**
    * True from the moment `completePendingVideoSwitch` starts until its
@@ -3144,7 +3132,6 @@ export class MoqtPlayer {
   ): Promise<void> {
     // A recovery switch fails an upshift on trial; a stall step-down does over the longer stall window.
     if (reason === 'recovery') this.noteAbrDownshift(this.clock.now(), abrAction === 'downshift');
-    let ended: string | undefined;
     // One video switch at a time: a second one (ABR, recovery, view, program,
     // manual) racing the first through its awaits would overwrite the pending
     // switch and orphan a subscription.
@@ -3168,21 +3155,12 @@ export class MoqtPlayer {
         this.qualityController?.lockManual();
         return;
       }
-      if (sw && !(sw.oldRequestId !== null && this.activeSubscriptions.has(sw.oldRequestId))) ended = sw.oldTrackName;
       if (sw) this.abortPendingVideoSwitch(sw, new Error(`superseded by a manual pick of "${trackName}"`), { quiet: true });
     }
-    await this.switchVideoTrack(trackName, reason, abrAction, ended);
-  }
-
-  /** Start the one video switch; `ended` names the playing track when its subscription has just ended. */
-  private async switchVideoTrack(
-    trackName: string, reason: string, abrAction?: 'downshift' | 'upshift', ended?: string,
-  ): Promise<void> {
-    if (ended !== undefined) this.noteAbrDownshift(this.clock.now(), true);
     this.videoSwitchStarting = true;
     this.videoSwitchStartingTarget = trackName;
     this.videoSwitchStartingReason = reason;
-    const start = this.startVideoSwitch(trackName, reason, abrAction, ended);
+    const start = this.startVideoSwitch(trackName, reason, abrAction);
     this.videoSwitchStart = start.then(() => undefined, () => undefined);
     try {
       await start;
@@ -3215,7 +3193,6 @@ export class MoqtPlayer {
     trackName: string,
     reason: string,
     abrAction?: 'downshift' | 'upshift',
-    ended?: string,
   ): Promise<void> {
     if (!this._catalogState || !this.connection || !this.subscriptionManager) {
       throw new Error('Cannot switch track: player not loaded');
@@ -3252,7 +3229,6 @@ export class MoqtPlayer {
         break;
       }
     }
-    if (currentVideoRequestId === null && ended !== undefined) currentVideoTrackName = ended;
 
     const removed = this.qualityController?.currentVideoTrack;
     const currentTrack = this._catalogState.tracks.find(t => t.role === 'video' && t.name === currentVideoTrackName)
@@ -3349,15 +3325,11 @@ export class MoqtPlayer {
     // Using AbsoluteStart at currentGroup+1 avoids replaying the current
     // group (which was already rendered in the old resolution), preventing
     // visual backtrack and A/V desync from past-timestamp bursts.
-    // A live switch joins at the next live group instead across views, whose group
-    // IDs are numbered independently, and where the groups after the playing one
-    // are old: after an ended subscription, on a link too slow for the old track
-    // (which would also starve them), and under a delivery timeout, which drops them.
+    // Across views the group IDs are numbered independently, so a live view
+    // switch joins at the new track's next group boundary instead.
     const currentGroup = this.videoPipeline?.currentGroupId ?? -1n;
     const isLive = targetTrack?.isLive === true;
-    const atLive = isLive && (viewChange !== undefined || currentVideoRequestId === null
-      || abrAction === 'downshift' || this.config.deliveryTimeoutMs !== undefined);
-    const nextGroup = currentGroup >= 0n && !atLive ? currentGroup + 1n : undefined;
+    const nextGroup = currentGroup >= 0n && !(viewChange && isLive) ? currentGroup + 1n : undefined;
     const subscribeOptions = nextGroup !== undefined
       ? {
           ...this.mediaSubscribeOptions(isLive),
@@ -3388,7 +3360,7 @@ export class MoqtPlayer {
     // first object — both tracks run concurrently during the overlap.
     // §4.2: "an MSF receiver SHOULD be able to cleanly switch between
     // time-aligned media tracks at group boundaries."
-    if (currentVideoRequestId !== null || ended !== undefined) {
+    if (currentVideoRequestId !== null) {
       this.pendingVideoSwitch = {
         oldRequestId: currentVideoRequestId,
         oldTrackName: currentVideoTrackName ?? '',
@@ -3409,16 +3381,6 @@ export class MoqtPlayer {
         this.log.warn('[SWITCH] "%s" delivered nothing in %dms — abandoning the switch', trackName, SWITCH_NO_DATA_TIMEOUT_MS);
         this.abortPendingVideoSwitch(sw, new Error(`no media from "${trackName}" within ${SWITCH_NO_DATA_TIMEOUT_MS} ms`));
       }, SWITCH_NO_DATA_TIMEOUT_MS);
-      if (isLive && abrAction === 'downshift' && sw.oldRequestId !== null) {
-        this.stepDownTimer = setTimeout(() => {
-          this.stepDownTimer = null;
-          if (this.pendingVideoSwitch !== sw || this.switchInProgress
-              || this.switchStagingBuffer.length > 0 || this.cmafSwitchStagingBuffer.length > 0) return;
-          this.log.warn('[SWITCH] nothing of "%s" in %d ms: dropping "%s" to free the link', trackName, STEP_DOWN_OVERLAP_MS, sw.oldTrackName);
-          this.unsubscribeOldVideoTrack(sw);
-          sw.oldRequestId = null;
-        }, STEP_DOWN_OVERLAP_MS);
-      }
     }
 
     // Emit "intent" event up-front so the UI can render a transitional
@@ -3626,7 +3588,7 @@ export class MoqtPlayer {
    */
   private unsubscribeOldVideoTrack(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): void {
     this.stopRecoveringTrack('video', sw.oldTrackName);
-    if (!this.connection || !this.subscriptionManager || sw.oldRequestId === null) return;
+    if (!this.connection || !this.subscriptionManager) return;
     this.retireMediaSubscription(sw.oldRequestId, this.connection);
     void this.connection.unsubscribe(varint(sw.oldRequestId)).catch(() => { /* already gone */ });
   }
@@ -3743,7 +3705,7 @@ export class MoqtPlayer {
     }
     if (sw.programLeg) this.settleProgramLeg('video', false);
     // The old subscription may have ended meanwhile: subscribe to its track again.
-    if (!quiet && !this._destroyed && this.activeTrackName('video') === undefined) {
+    if (!this._destroyed && this.activeTrackName('video') === undefined) {
       this.scheduleResubscribe(sw.oldTrackName, 'too_far_behind');
     }
   }
@@ -3754,8 +3716,6 @@ export class MoqtPlayer {
     this.switchStagingTimeout = null;
     if (this.switchNoDataTimeout !== null) clearTimeout(this.switchNoDataTimeout);
     this.switchNoDataTimeout = null;
-    if (this.stepDownTimer !== null) clearTimeout(this.stepDownTimer);
-    this.stepDownTimer = null;
   }
 
   // ─── Event API ──────────────────────────────────────────
@@ -7570,10 +7530,6 @@ export class MoqtPlayer {
   /** Live: a link rate under the rung's bitrate this long, with video lag ABR_LINK_SHORT_LAG_US above its floor, steps down. */
   private static readonly ABR_LINK_SHORT_US = 3_000_000;
   private static readonly ABR_LINK_SHORT_LAG_US = 100_000;
-  /** Video groups the relay cut short as too late: this many within the window mean the link is too slow for the rung. */
-  private relayCuts: Array<{ readonly track: string; readonly group: bigint; readonly atUs: number }> = [];
-  private static readonly RELAY_CUTS_SHORT = 2;
-  private static readonly RELAY_CUT_WINDOW_US = 10_000_000;
   /** Delivery lag of the playing video track: LOC capture times, CMAF media times. */
   private readonly videoDeliveryLag = new DeliveryLagDetector();
   /** Track the lag evidence belongs to. */
@@ -7713,15 +7669,6 @@ export class MoqtPlayer {
     return true;
   }
 
-  private noteRelayCut(trackAlias: bigint, group: bigint): void {
-    for (const sub of this.activeSubscriptions.values()) {
-      if (sub.mediaType !== 'video' || sub.trackAlias !== trackAlias) continue;
-      if (this.relayCuts.some((c) => c.track === sub.trackName && c.group === group)) return;
-      this.relayCuts.push({ track: sub.trackName, group, atUs: this.clock.now() });
-      return;
-    }
-  }
-
   private recordVideoLag(track: string, captureUs: number, arrivalUs: number): void {
     if (track !== this.videoLagTrack) {
       this.videoDeliveryLag.reset();
@@ -7743,13 +7690,6 @@ export class MoqtPlayer {
   private linkShortReason(now: number, linkKbps: number): string | null {
     const track = this.bufferAbrController?.currentTrack;
     if (!track) return null;
-    this.relayCuts = this.relayCuts.filter((c) => c.track === track.name && now - c.atUs < MoqtPlayer.RELAY_CUT_WINDOW_US);
-    if (this.relayCuts.length >= MoqtPlayer.RELAY_CUTS_SHORT) {
-      const cuts = this.relayCuts.length;
-      this.relayCuts = [];
-      this.lastLinkLagUs = now;
-      return `relay dropped ${cuts} video groups as too late`;
-    }
     if (linkKbps > 0 && linkKbps < track.bitrateKbps) {
       if (this.linkShort?.track !== track.name) this.linkShort = { track: track.name, sinceUs: now };
     } else {
@@ -8788,9 +8728,6 @@ export class MoqtPlayer {
           if (terminal === 'reset') {
             if (error !== undefined && MoqtPlayer.SKIP_RESET_CODES.has(BigInt(error))) {
               this.abandonedMediaGroup.set(subgroup.trackAlias, subgroup.groupId);
-            }
-            if (error !== undefined && MoqtPlayer.TOO_LATE_RESET_CODES.has(BigInt(error))) {
-              this.noteRelayCut(subgroup.trackAlias, subgroup.groupId);
             }
             this.livenessMonitor?.noteStreamReset(subgroup.trackAlias, performance.now());
             this.subscriptionManager?.invalidateLocmafGroup(subgroup.trackAlias, subgroup.groupId, conn);
@@ -11860,34 +11797,13 @@ export class MoqtPlayer {
   }
 
   /**
-   * The relay ended a media subscription, not the track: subscribe again at the live
-   * edge. Too far behind on video with Auto on, a lower quality takes its place.
+   * The relay ended a media subscription, not the track: subscribe to it again, at the
+   * live edge when live.
    */
   private onSubscriptionEnded(trackName: string, trigger: ResubscribeTrigger, reason: string): void {
-    const ended: EndedSubscription = { trigger, ...(reason ? { reason } : {}) };
     this.log.warn('Relay ended "%s": %s%s', trackName, trigger, reason ? ` (${reason})` : '');
-    const track = this._catalogState?.tracks.find((t: CatalogTrack) => t.name === trackName);
-    const playing = this.qualityController?.currentVideoTrack?.name === trackName;
-    const free = !this.pendingVideoSwitch && !this.switchInProgress && !this.videoSwitchStarting;
-    const lower = trigger === 'too_far_behind' && track?.isLive === true && playing && free
-      && this.bufferAbrController ? this.emergencyDownTarget() : null;
-    const again = (): void => {
-      this.scheduleResubscribe(trackName, trigger === 'too_far_behind' ? trigger : 'publish_done', ended);
-    };
-    if (!lower) {
-      again();
-      return;
-    }
-    this.log.warn('"%s" is too much for the link: rejoining live at "%s"', trackName, lower.name);
-    this.switchVideoTrack(lower.name, 'recovery', 'downshift', trackName).then(() => {
-      this.emitter.emit('recovery_action', {
-        type: 'recovery_action',
-        action: { type: 'track_resubscribe', ...ended, trackName: lower.name, mediaType: 'video', fromTrackName: trackName },
-      });
-    }, (err: unknown) => {
-      this.log.warn('Rejoining at "%s" failed: %s', lower.name, err instanceof Error ? err.message : String(err));
-      if (!this._destroyed && this.activeTrackName('video') === undefined) again();
-    });
+    this.scheduleResubscribe(trackName, trigger === 'too_far_behind' ? trigger : 'publish_done',
+      { trigger, ...(reason ? { reason } : {}) });
   }
 
   /**

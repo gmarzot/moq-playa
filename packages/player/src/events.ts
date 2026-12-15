@@ -324,11 +324,8 @@ export type PlayerRecoveryAction =
     readonly trigger: 'too_far_behind' | 'internal_error' | 'excessive_load' | 'update_failed' | 'expired';
     /** The publisher's Error Reason, when it gave one. */
     readonly reason?: string;
-    /** The track subscribed now. */
     readonly trackName: string;
     readonly mediaType: 'video' | 'audio';
-    /** The track that ended, when a lower quality took its place. */
-    readonly fromTrackName?: string;
   };
 
 /**

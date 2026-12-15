@@ -79,8 +79,8 @@ export function playbackLatency(s: LatencySettings, catalogTargetMs?: number): P
 }
 
 /**
- * How long past the target a relay may hold LOC media before dropping it. A dropped
- * object costs the rest of its group, so a short hold-up gets this long to catch up.
+ * How long past the delay the player can hold a relay may keep media before dropping it. A
+ * dropped object costs the rest of its group, so a short hold-up gets this long to catch up.
  */
 export const DELIVERY_PADDING_MS = 1000;
 
@@ -90,16 +90,19 @@ export function parseDeliveryTimeout(p: URLSearchParams): number | undefined {
 }
 
 /**
- * The delivery timeout the player asks for, or undefined for none: Low latency on LOC, the
- * target plus DELIVERY_PADDING_MS. Without one a relay keeps everything for a viewer that
- * falls behind, until it ends the subscription.
+ * The delivery timeout the player asks for, or undefined for none: the longest delay the
+ * posture plays at plus DELIVERY_PADDING_MS. That is the target in Low latency and the
+ * buffer's bound in the others. Without one a relay keeps everything for a viewer that
+ * falls behind, until it ends the subscription. Low latency asks for none on CMAF, which
+ * waits at the hole a dropped group leaves.
  */
 export function deliveryTimeoutMs(
   s: LatencySettings, catalogTargetMs: number | undefined, loc: boolean, override?: number,
 ): number | undefined {
   if (override !== undefined) return override > 0 ? Math.round(override) : undefined;
-  if (s.congestionControl !== 'low-latency' || !loc) return undefined;
-  return Math.round(s.targetLatencyMs ?? catalogTargetMs ?? 0) + DELIVERY_PADDING_MS;
+  const { smoothCeilingMs } = playbackLatency(s, catalogTargetMs);
+  if (smoothCeilingMs !== undefined) return Math.round(smoothCeilingMs) + DELIVERY_PADDING_MS;
+  return loc ? Math.round(s.targetLatencyMs ?? catalogTargetMs ?? 0) + DELIVERY_PADDING_MS : undefined;
 }
 
 /** Whether every media track of the catalog is LOC. */

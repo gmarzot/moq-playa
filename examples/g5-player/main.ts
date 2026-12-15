@@ -1810,9 +1810,7 @@ async function main(): Promise<void> {
   (player as any).engine?.on('recovery_action', ({ action }: any) => {
     if (action.type !== 'track_resubscribe') return;
     const why = `${String(action.trigger).replaceAll('_', ' ')}${action.reason ? ` ("${action.reason}")` : ''}`;
-    log(action.fromTrackName
-      ? `Relay ended "${action.fromTrackName}": ${why}; rejoining live at lower quality "${action.trackName}"`
-      : `Relay ended "${action.trackName}": ${why}; subscribed again`);
+    log(`Relay ended "${action.trackName}": ${why}; subscribed again`);
   });
   (player as any).engine?.on('track_subscribed', (e: any) => {
     rebaseSeqs(objSeq, { dropPending: true, track: e.mediaType });
