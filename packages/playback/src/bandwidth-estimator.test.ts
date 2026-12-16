@@ -31,6 +31,14 @@ describe('BandwidthEstimator link rate', () => {
         expect(est.getBurstKbps(3)).toBe(0);
     });
 
+    it('forgets its samples on request', () => {
+        const est = new BandwidthEstimator();
+        for (let i = 0; i < 4; i++) est.recordBurst(100_000, 10, i);
+        est.forgetBursts();
+        for (let i = 4; i < 7; i++) est.recordBurst(100_000, 400, i);
+        expect(est.getBurstKbps(7)).toBe(2_000);
+    });
+
     it('takes the lower median, so one fast outlier cannot raise it', () => {
         const est = new BandwidthEstimator();
         // 8, 16 and 800 Mbps, then 24 Mbps: lower median of four is 16 Mbps.

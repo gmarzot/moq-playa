@@ -11251,6 +11251,32 @@ describe('MoqtPlayer', () => {
         });
       });
 
+      it('after a step down for the link, link samples from before it do not send Auto back up', async () => {
+        const { player, ms, subscribedTo } = await loadLive(400_000);
+        clockUs = 10 * S;
+        timeObjects(player, 20_000, 8);
+        (ms as any).onStall(1_500);
+        expect(subscribedTo('video-2')).toBe(true);
+        const p = player as any;
+        await new Promise(r => setTimeout(r, 0));
+        p.flushCmafStagedBuffer(p.pendingVideoSwitch);
+        expect(player.currentVideoTrack).toBe('video-2');
+        const picks = vi.spyOn(p, 'selectVideoTrack').mockResolvedValue(undefined);
+        // No link rate yet: no probing upwards either.
+        clockUs = 19 * S;
+        player.tick();
+        expect(picks).not.toHaveBeenCalled();
+        // The slow link measured afresh: hold. A fast one: climb.
+        timeObjects(player, 800);
+        clockUs = 25 * S;
+        player.tick();
+        expect(picks).not.toHaveBeenCalled();
+        timeObjects(player, 20_000, 8);
+        player.tick();
+        expect(picks).toHaveBeenCalledWith('video-1', 'bandwidth', 'upshift');
+        await player.destroy();
+      });
+
       it('climbs at 1.5x the target on a measured link rate', async () => {
         const { player, subscribedTo } = await loadLive(400_000);
         clockUs = 10 * S;

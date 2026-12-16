@@ -498,6 +498,8 @@ export class MoqtPlayer {
   private bufferAbrController: BufferBasedController | null = null;
   /** Received payload rate of the playing video track; a committed switch starts a new one. */
   private videoReceivedRate: { track: string; rate: ReceivedPayloadRate } | null = null;
+  /** When a step down for the link dropped the link-rate samples (µs). */
+  private linkRateForgottenUs = Number.NEGATIVE_INFINITY;
   /** When the last video switch committed (µs). */
   private lastVideoSwitchCommitUs = Number.NEGATIVE_INFINITY;
   /** Estimated GOP duration in µs, computed from first two group arrivals. */
@@ -7718,6 +7720,8 @@ export class MoqtPlayer {
   /** Live: a link rate under the rung's bitrate this long, with video lag ABR_LINK_SHORT_LAG_US above its floor, steps down. */
   private static readonly ABR_LINK_SHORT_US = 3_000_000;
   private static readonly ABR_LINK_SHORT_LAG_US = 100_000;
+  /** After a step down for the link, no probing upwards this long: the link rate is measured afresh. */
+  private static readonly ABR_LINK_RELEARN_US = 10_000_000;
   /** Delivery lag of the playing video track: LOC capture times, CMAF media times. */
   private readonly videoDeliveryLag = new DeliveryLagDetector();
   /** Track the lag evidence belongs to. */
@@ -7867,6 +7871,12 @@ export class MoqtPlayer {
       this.liveUpshiftWaitUs = Math.min(this.liveUpshiftWaitUs * 2, MoqtPlayer.ABR_UPSHIFT_WAIT_MAX_US);
     }
     this.lastAbrUpshiftUs = 0;
+  }
+
+  /** A step down for the link: samples from before it would send Auto straight back up. */
+  private forgetLinkRate(): void {
+    this.bandwidthEstimator?.forgetBursts();
+    this.linkRateForgottenUs = this.clock.now();
   }
 
   private isMseDeliveryHealthy(now: number, windowUs: number): boolean {
@@ -8028,7 +8038,8 @@ export class MoqtPlayer {
     // unknown. Try one rung up on trial, once the previous upshift has had its trial.
     let probing = false;
     if (decision.action === 'hold' && live && linkKbps === 0 && !shortReason
-      && now - this.lastAbrUpshiftUs >= MoqtPlayer.ABR_UPSHIFT_TRIAL_US) {
+      && now - this.lastAbrUpshiftUs >= MoqtPlayer.ABR_UPSHIFT_TRIAL_US
+      && now - this.linkRateForgottenUs >= MoqtPlayer.ABR_LINK_RELEARN_US) {
       const probe = this.bufferAbrController.evaluate({
         bufferDepthUs: effectiveBufferUs,
         bandwidthEstimateKbps: Number.POSITIVE_INFINITY,
@@ -8054,7 +8065,10 @@ export class MoqtPlayer {
     if (!isDown && newTrack && this.decodeCap && (newTrack.bitrate ?? 0) / 1000 >= this.decodeCap.kbps) return;
 
     if (newTrack) {
-      if (isDown) this.noteAbrDownshift(now);
+      if (isDown) {
+        this.noteAbrDownshift(now);
+        this.forgetLinkRate();
+      }
       const verb = isDown ? 'downshift' : 'upshift';
       this.log.warn('Buffer %.1fs, BW %.0fkbps (arrival %.0fkbps) → %s to %s%s',
         effectiveBufferUs / 1_000_000, bandwidthKbps, arrivalKbps, verb, newTrack.name,
@@ -10350,6 +10364,7 @@ export class MoqtPlayer {
           const newTrack = this.emergencyDownTarget();
           if (newTrack) {
             this.noteAbrDownshift(this.clock.now(), true);
+            this.forgetLinkRate();
             this.log.warn('MSE stall %dms → emergency downshift to %s', durationMs, newTrack.name);
             this.selectVideoTrack(newTrack.name, 'recovery', 'downshift').catch((err) => {
               this.log.warn('Stall downshift to "%s" failed: %s', newTrack.name, err);
