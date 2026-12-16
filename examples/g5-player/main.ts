@@ -19,8 +19,9 @@ import {
   FreezeWatch, noteSeq, rebaseSeqs, stallsCell, SETTLE_WINDOW_MS, type ObjSeq,
 } from './counters.js';
 import {
-  catalogIsLive, migrateLatencyQuery, nextLiveState, overlayLine, parseLatencySettings, playbackLatency,
-  postureLabel, reportedLiveLatencyMs, targetText, type LiveState,
+  catalogIsLive, deliveryTimeoutMs, migrateLatencyQuery, nextLiveState, overlayLine, parseDeliveryTimeout,
+  parseLatencySettings, playbackLatency,
+  postureLabel, reportedLiveLatencyMs, targetText, timeoutSuits, type LiveState,
 } from './latency-settings.js';
 import {
   readMdhdTimescale, readSegmentTimeRanges, readTrexDefaults, type TrexDefaults,
@@ -80,6 +81,9 @@ let targetLatencyOverrideMs = initialPlayback.targetLatencyMs;
 /** `?cushion=MS` / `?cushionMax=MS`: LOC render-cushion floor and cap. */
 let renderCushionFloorMs = initialPlayback.renderCushionFloorMs;
 let renderCushionMaxMs = initialPlayback.renderCushionMaxMs;
+
+/** `?deliveryTimeout=MS`: overrides the delivery timeout the latency settings give; 0 sends none. */
+const deliveryTimeoutOverride = parseDeliveryTimeout(new URLSearchParams(location.search));
 
 /** `?debug=1`: engine debug logging, MSE adapter tracing, and media-element
  *  events mirrored into the on-page log. */
@@ -1806,6 +1810,11 @@ async function main(): Promise<void> {
   });
   // A new subscription restarts the track's ids: groups published across the
   // outage or switch were never requested, so they are not loss.
+  (player as any).engine?.on('recovery_action', ({ action }: any) => {
+    if (action.type !== 'track_resubscribe') return;
+    const why = `${String(action.trigger).replaceAll('_', ' ')}${action.reason ? ` ("${action.reason}")` : ''}`;
+    log(`Relay ended "${action.trackName}": ${why}; subscribed again`);
+  });
   (player as any).engine?.on('track_subscribed', (e: any) => {
     rebaseSeqs(objSeq, { dropPending: true, track: e.mediaType });
     // 'ready' precedes track selection, so the pickers are empty until now.
@@ -2354,6 +2363,17 @@ async function main(): Promise<void> {
     if (dt?.dataset['base'] !== undefined) dt.textContent = audioDetail(dt.dataset['base']);
   }
 
+  let timeoutAllowed = false;
+  let deliveryTimeoutInForce: number | undefined;
+  /** Brings the relay's delivery timeout in line with the latency settings. */
+  function applyDeliveryTimeout(typedMs: number | undefined, catalogMs: number | undefined): void {
+    const ms = deliveryTimeoutMs({ targetLatencyMs: typedMs, congestionControl }, catalogMs, timeoutAllowed, deliveryTimeoutOverride);
+    if (ms === deliveryTimeoutInForce) return;
+    player.updatePlayback({ deliveryTimeoutMs: ms });
+    deliveryTimeoutInForce = ms;
+    log(ms === undefined ? 'Delivery timeout: none' : `Delivery timeout: the relay drops media it has held for ${ms} ms`);
+  }
+
   /** The catalog's target and isLive: the adaptive floor, the badge, the Target latency placeholder. */
   function noteCatalogLatency(tracks: any[]): void {
     const catalogMs = catalogTargetLatencyMs || undefined;
@@ -2370,6 +2390,8 @@ async function main(): Promise<void> {
         log(`Latency: catalog floor not applied: ${(err as Error).message}`);
       }
     }
+    timeoutAllowed = timeoutSuits(tracks);
+    applyDeliveryTimeout(targetLatencyOverrideMs, catalogMs);
     const isLive = catalogIsLive(tracks);
     const state = nextLiveState(liveState, isLive);
     if (state !== liveState) {
@@ -2664,6 +2686,7 @@ async function main(): Promise<void> {
       analytics: query.get('analytics') === '0' ? false : undefined,
     });
     latency = next;
+    applyDeliveryTimeout(p.targetLatencyMs, catalogMs);
     const analyticsWasOff = analyticsOff;
     analyticsOff = query.get('analytics') === '0';
     ({ renderCushionFloorMs, renderCushionMaxMs, catchUpRate, debug, targetLatencyMs: targetLatencyOverrideMs } = p);

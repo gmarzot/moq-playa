@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
-  SMOOTH_CEILING_MS, catalogIsLive, ccLabel, migrateLatencyQuery, nextLiveState, overlayLine,
-  parseLatencySettings, playbackLatency, postureLabel, reportedLiveLatencyMs, targetText,
+  DELIVERY_PADDING_MS, SMOOTH_CEILING_MS, catalogIsLive, ccLabel, deliveryTimeoutMs, migrateLatencyQuery,
+  nextLiveState, overlayLine, parseDeliveryTimeout, parseLatencySettings, playbackLatency, postureLabel, reportedLiveLatencyMs, targetText, timeoutSuits,
 } from './latency-settings.js';
 
 const q = (s: string): URLSearchParams => new URLSearchParams(s);
@@ -53,6 +53,41 @@ describe('settings to player options', () => {
   });
   it('a target above the bound lifts the ceiling to it', () => {
     expect(fromUrl('congestionControl=throughput&targetLatency=5000').smoothCeilingMs).toBe(5000);
+  });
+});
+
+describe('delivery timeout', () => {
+  const timeout = (url: string, catalogMs: number | undefined, allowed = true) =>
+    deliveryTimeoutMs(parseLatencySettings(q(url)), catalogMs, allowed, parseDeliveryTimeout(q(url)));
+  it('Low latency asks for the target plus the padding', () => {
+    expect(timeout('congestionControl=low-latency', 300)).toBe(300 + DELIVERY_PADDING_MS);
+    expect(timeout('congestionControl=low-latency&targetLatency=800', 300)).toBe(800 + DELIVERY_PADDING_MS);
+    expect(timeout('congestionControl=low-latency', undefined)).toBe(DELIVERY_PADDING_MS);
+  });
+  it('Browser default and Smooth ask for the buffer bound plus the padding', () => {
+    for (const url of ['', 'congestionControl=throughput']) {
+      expect(timeout(url, 300)).toBe(SMOOTH_CEILING_MS + DELIVERY_PADDING_MS);
+      expect(timeout(url, undefined)).toBe(SMOOTH_CEILING_MS + DELIVERY_PADDING_MS);
+    }
+    expect(timeout('targetLatency=6000', 300)).toBe(6000 + DELIVERY_PADDING_MS);
+  });
+  it('a broadcast it does not suit asks for none', () => {
+    for (const url of ['', 'congestionControl=throughput', 'congestionControl=low-latency']) {
+      expect(timeout(url, 300, false)).toBeUndefined();
+    }
+  });
+  it('deliveryTimeout= in the link overrides both; 0 is none', () => {
+    expect(timeout('deliveryTimeout=2500', 300, false)).toBe(2500);
+    expect(timeout('congestionControl=low-latency&deliveryTimeout=0', 300)).toBeUndefined();
+    expect(timeout('congestionControl=low-latency&deliveryTimeout=-5', 300)).toBe(300 + DELIVERY_PADDING_MS);
+  });
+  it('suits LOC with one video quality, or audio alone', () => {
+    const t = (role: string, packaging: string) => ({ role, packaging });
+    expect(timeoutSuits([t('video', 'loc'), t('audio', 'loc'), t('audio', 'loc'), t('timeline', 'eventtimeline')])).toBe(true);
+    expect(timeoutSuits([t('audio', 'loc')])).toBe(true);
+    expect(timeoutSuits([t('video', 'loc'), t('video', 'loc'), t('audio', 'loc')])).toBe(false);
+    expect(timeoutSuits([t('video', 'cmaf'), t('audio', 'cmaf')])).toBe(false);
+    expect(timeoutSuits([])).toBe(false);
   });
 });
 

@@ -78,6 +78,43 @@ export function playbackLatency(s: LatencySettings, catalogTargetMs?: number): P
   };
 }
 
+/**
+ * How long past the delay the player can hold a relay may keep media before dropping it. A
+ * dropped object costs the rest of its group, so a short hold-up gets this long to catch up.
+ */
+export const DELIVERY_PADDING_MS = 1000;
+
+/** `deliveryTimeout=MS` in the link: 0 sends none; absent or invalid follows the settings. */
+export function parseDeliveryTimeout(p: URLSearchParams): number | undefined {
+  return p.get('deliveryTimeout') === '0' ? 0 : positiveMs(p.get('deliveryTimeout'));
+}
+
+/**
+ * The delivery timeout the player asks for, or undefined for none: the longest delay the
+ * posture plays at plus DELIVERY_PADDING_MS. That is the target in Low latency and the
+ * buffer's bound in the others. Without one a relay keeps everything for a viewer that
+ * falls behind, until it ends the subscription. `allowed` is false where dropped groups do
+ * more harm than good ({@link timeoutSuits}).
+ */
+export function deliveryTimeoutMs(
+  s: LatencySettings, catalogTargetMs: number | undefined, allowed: boolean, override?: number,
+): number | undefined {
+  if (override !== undefined) return override > 0 ? Math.round(override) : undefined;
+  if (!allowed) return undefined;
+  const bound = playbackLatency(s, catalogTargetMs).smoothCeilingMs ?? s.targetLatencyMs ?? catalogTargetMs ?? 0;
+  return Math.round(bound) + DELIVERY_PADDING_MS;
+}
+
+/**
+ * Whether a broadcast takes a delivery timeout: LOC with one video quality. CMAF waits at the
+ * hole a dropped group leaves, and a quality switch can lose the groups it starts with.
+ */
+export function timeoutSuits(tracks: ReadonlyArray<{ readonly role?: string; readonly name?: string; readonly packaging?: string }>): boolean {
+  const of = (kind: string) => tracks.filter((t) => (t.role ?? t.name) === kind);
+  const media = [...of('video'), ...of('audio')];
+  return media.length > 0 && media.every((t) => t.packaging === 'loc') && of('video').length <= 1;
+}
+
 export function postureLabel(cc: CongestionControl | undefined): string {
   return cc === 'throughput' ? 'Smooth' : cc === 'low-latency' ? 'Low latency' : 'Browser default';
 }

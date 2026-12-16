@@ -1644,6 +1644,7 @@ describe('MoqtPlayer', () => {
           action: {
             type: 'track_resubscribe',
             trigger: 'too_far_behind',
+            reason: 'too far behind',
             trackName: 'video',
             mediaType: 'video',
           },
@@ -1651,7 +1652,7 @@ describe('MoqtPlayer', () => {
         expect((adapter.subscribe as any).mock.calls.length).toBe(before + 1);
       });
 
-      it('emits nothing for draft-18 EXPIRED, which reuses 0x06', async () => {
+      it('names draft-18 EXPIRED, which reuses 0x06, as expired', async () => {
         // The tables are swapped: 0x06 is TOO_FAR_BEHIND on draft-14/16 and
         // EXPIRED on draft-18. Comparing against the wrong one both misses the
         // real signal and mis-fires recovery.
@@ -1671,8 +1672,8 @@ describe('MoqtPlayer', () => {
           errorReason: 'expired',
         } as ControlMessage);
 
-        expect(fn).not.toHaveBeenCalled();
-        expect((adapter.subscribe as any).mock.calls.length).toBe(before);
+        expect((fn.mock.calls[0]![0] as any).action.trigger).toBe('expired');
+        expect((adapter.subscribe as any).mock.calls.length).toBe(before + 1);
       });
 
       it('emits track_resubscribe on draft-18 0x05', async () => {
@@ -10330,20 +10331,26 @@ describe('MoqtPlayer', () => {
       await player.destroy();
     });
 
-    it('draft-18: does NOT resubscribe on PUBLISH_DONE(EXPIRED=0x6) — 0x6 is EXPIRED, not TOO_FAR_BEHIND', async () => {
+    it.each([
+      ['EXPIRED', 0x06, 'expired'],
+      ['UPDATE_FAILED', 0x08, 'update_failed'],
+      ['EXCESSIVE_LOAD', 0x09, 'excessive_load'],
+    ])('draft-18: resubscribes on PUBLISH_DONE(%s) and says why', async (_name, code, trigger) => {
       const adapter = createMockAdapter();
       (adapter as any).draftVersion = 18;
       const { player, videoReqId } = await setupVideoSub(adapter);
       const before = (adapter.subscribe as any).mock.calls.length;
+      const seen: string[] = [];
+      player.on('recovery_action', ({ action }) => { if (action.type === 'track_resubscribe') seen.push(action.trigger); });
 
       adapter._triggerMessage({
         type: 'PUBLISH_DONE', requestId: varint(BigInt(videoReqId)),
-        statusCode: varint(0x06), // draft-18 EXPIRED (the LEGACY TOO_FAR_BEHIND value)
-        streamCount: varint(0), errorReason: 'Expired',
+        statusCode: varint(code), streamCount: varint(0), errorReason: '',
       } as any);
       await new Promise(r => setTimeout(r, 0));
 
-      expect((adapter.subscribe as any).mock.calls.length).toBe(before); // NOT mis-fired as TOO_FAR_BEHIND
+      expect((adapter.subscribe as any).mock.calls.length).toBe(before + 1);
+      expect(seen).toEqual([trigger]);
       await player.destroy();
     });
   });
