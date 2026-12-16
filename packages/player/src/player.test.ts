@@ -1480,9 +1480,7 @@ describe('MoqtPlayer', () => {
       );
     });
 
-    it('UNSUBSCRIBES all active subscriptions on GOAWAY (§9.4 SHOULD)', async () => {
-      // §9.4: "A subscriber SHOULD individually UNSUBSCRIBE for each
-      // existing subscription"
+    it('keeps its subscriptions on GOAWAY until the replacement session delivers', async () => {
       const adapter = createMockAdapter();
       const player = new MoqtPlayer(createConfig(adapter));
       const loadPromise = player.load();
@@ -1525,8 +1523,7 @@ describe('MoqtPlayer', () => {
       // Receive GOAWAY
       adapter._triggerGoawayNotice({ scope: 'session', newSessionUri: 'https://new-relay.example.com/moq' });
 
-      // §9.4 SHOULD: UNSUBSCRIBE called for each active media subscription
-      expect(adapter.unsubscribe).toHaveBeenCalledTimes(2);
+      expect(adapter.unsubscribe).not.toHaveBeenCalled();
     });
 
     it('clears active subscriptions after GOAWAY UNSUBSCRIBE', async () => {
