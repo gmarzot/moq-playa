@@ -31,12 +31,13 @@ export function buildConnectUrl(config: MoqtPlayerConfig, urlOverride?: string):
 }
 
 /**
- * The https URI WebTransport dials for a `moqt` one: the scheme replaced, and the
- * fragment, which is never sent, left out. Any other URI is returned as it is.
+ * The https URI WebTransport dials for a `moqt` one, or one of any other scheme
+ * that names a host: the scheme replaced, and the fragment, which is never sent,
+ * left out. Other text is returned as it is.
  * @see draft-ietf-moq-transport-18 §3.1.3
  */
 export function webTransportUri(uri: string): string {
-  return /^moqt:\/\//i.test(uri) ? `https${uri.slice(4).replace(/#.*$/s, '')}` : uri;
+  return uri.replace(/^\s*[a-z][a-z0-9+.-]*:\/\/([^#]*).*$/is, 'https://$1').trimEnd();
 }
 
 /**
