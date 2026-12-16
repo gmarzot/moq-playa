@@ -3,7 +3,7 @@
  *
  * When an AudioContext is attached and running, reads the audio hardware
  * clock via getOutputTimestamp(). When no AudioContext exists (video-only,
- * muted autoplay), falls back to performance.now().
+ * muted autoplay) or its output stops or crawls, runs on performance.now().
  *
  * Eliminates A/V drift caused by separate crystal oscillators driving
  * performance.now() and AudioContext.currentTime (10-50 ppm apart).
@@ -16,6 +16,14 @@
  */
 
 import type { ClockSource } from '@openmoq/playback';
+
+/** Output time lost within LOSS_WINDOW_MS, or age of the last output, that makes the audio clock unusable. */
+const LOST_OUTPUT_MS = 500;
+/** Loss is counted per window, so crystal drift never adds up to LOST_OUTPUT_MS. */
+const LOSS_WINDOW_MS = 5_000;
+/** Output must hold its rate this long, within STEADY_TOLERANCE_MS, before the clock follows it again. */
+const STEADY_MS = 2_000;
+const STEADY_TOLERANCE_MS = 100;
 
 /**
  * A ClockSource that tracks the audio hardware clock when available,
@@ -38,6 +46,16 @@ export class AudioAlignedClock implements ClockSource {
    */
   private anchorOffsetUs = 0;
 
+  /** How far this clock runs ahead of performance.now when audio does not drive it. */
+  private wallOffsetUs = 0;
+
+  /** performance.now minus context time at the start of the current window; it grows as output time is lost. */
+  private refLagMs = 0;
+  private refPerfMs = 0;
+
+  /** Output stopped or crawled; the clock waits for it to run steadily. */
+  private outputLost = false;
+
   /** Whether we've successfully anchored to the audio clock. */
   private anchored = false;
 
@@ -54,7 +72,7 @@ export class AudioAlignedClock implements ClockSource {
    *
    * When audio is running and getOutputTimestamp() returns nonzero,
    * returns audio-backed time (same oscillator as audio playout).
-   * Otherwise falls back to performance.now() * 1000.
+   * Otherwise, and while the output loses time, follows performance.now().
    */
   now(): number {
     const running = this.audioCtx?.state === 'running';
@@ -67,7 +85,7 @@ export class AudioAlignedClock implements ClockSource {
       const ctxTime = ts.contextTime ?? 0;
       const perfTime = ts.performanceTime ?? 0;
 
-      if (perfTime > 0 && ctxTime > 0) {
+      if (perfTime > 0 && ctxTime > 0 && this.outputUsable(ctxTime, perfTime)) {
         if (!this.anchored) {
           this.anchor(ctxTime, perfTime);
         }
@@ -86,7 +104,7 @@ export class AudioAlignedClock implements ClockSource {
     }
 
     // Fallback: performance.now() domain
-    this.lastNowUs = Math.max(this.lastNowUs, performance.now() * 1_000);
+    this.lastNowUs = Math.max(this.lastNowUs, performance.now() * 1_000 + this.wallOffsetUs);
     return this.lastNowUs;
   }
 
@@ -98,6 +116,7 @@ export class AudioAlignedClock implements ClockSource {
   attachAudioContext(ctx: AudioContext): void {
     this.audioCtx = ctx;
     this.anchored = false;
+    this.outputLost = false;
     this.outputLatencyUs = ((ctx as any).outputLatency ?? 0) * 1_000_000;
   }
 
@@ -108,6 +127,7 @@ export class AudioAlignedClock implements ClockSource {
   detachAudioContext(): void {
     this.audioCtx = null;
     this.anchored = false;
+    this.outputLost = false;
     this.outputLatencyUs = 0;
   }
 
@@ -128,6 +148,38 @@ export class AudioAlignedClock implements ClockSource {
   // ─── Internal ──────────────────────────────────────────────────
 
   /**
+   * Whether the output keeps time. A context can report "running" while its
+   * device hangs: the timestamp pair then freezes, and comes back with the
+   * context time behind by as long as the hang.
+   */
+  private outputUsable(contextTime: number, performanceTime: number): boolean {
+    const perfMs = performance.now();
+    const lagMs = performanceTime - contextTime * 1_000;
+    const stale = perfMs - performanceTime > LOST_OUTPUT_MS;
+
+    if (this.anchored) {
+      if (stale || lagMs - this.refLagMs > LOST_OUTPUT_MS) {
+        // Carry on from where the clock was before the loss.
+        this.wallOffsetUs = this.anchorOffsetUs - this.refLagMs * 1_000;
+        this.anchored = false;
+        this.outputLost = true;
+      } else if (perfMs - this.refPerfMs < LOSS_WINDOW_MS) {
+        return true;
+      }
+    } else if (!this.outputLost) {
+      this.refLagMs = lagMs;
+      this.refPerfMs = perfMs;
+      return true;
+    } else if (!stale && Math.abs(lagMs - this.refLagMs) <= STEADY_TOLERANCE_MS) {
+      if (perfMs - this.refPerfMs < STEADY_MS) return false;
+      this.outputLost = false;
+    }
+    this.refLagMs = lagMs;
+    this.refPerfMs = perfMs;
+    return !this.outputLost;
+  }
+
+  /**
    * Anchor the audio clock to the performance.now domain.
    *
    * Uses the correlated {contextTime, performanceTime} pair from
@@ -135,7 +187,7 @@ export class AudioAlignedClock implements ClockSource {
    * by the browser. No separate performance.now() call needed.
    *
    * Computes anchorOffsetUs so that:
-   *   audioTimeUs + anchorOffsetUs === perfTimeUs
+   *   audioTimeUs + anchorOffsetUs === perfTimeUs + wallOffsetUs
    *
    * This preserves continuity — existing render times (computed against
    * the old perf clock) remain valid because the new clock returns the
@@ -144,7 +196,7 @@ export class AudioAlignedClock implements ClockSource {
   private anchor(contextTime: number, performanceTime: number): void {
     const perfTimeUs = performanceTime * 1_000;
     const audioTimeUs = contextTime * 1_000_000;
-    this.anchorOffsetUs = perfTimeUs - audioTimeUs;
+    this.anchorOffsetUs = perfTimeUs + this.wallOffsetUs - audioTimeUs;
     this.anchored = true;
   }
 }
