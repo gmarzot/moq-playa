@@ -77,6 +77,16 @@ describe('selected-source received payload rate', () => {
     rate.reset();
     expect(rate.readLatest(8_000_000)).toBeNull();
   });
+  it('a capacity drop shows in the last second, not a window later', () => {
+    const rate = new ReceivedPayloadRate(); rate.observe(1, 0);
+    // 30 objects a second: 8 Mbps up to 10.5 s, then 2.2 Mbps.
+    for (let n = 1; n <= 345; n++) {
+      const us = Math.round(n * 1_000_000 / 30);
+      rate.observe(Math.round((us <= 10_500_000 ? 8_000_000 : 2_200_000) / 8 / 30), us);
+    }
+    expect(rate.readLatest(11_560_000)).toBeLessThan(3_000);
+    expect(rate.read(11_560_000)).toBeGreaterThan(4_000);
+  });
   it('reset drops unfinished bytes and all prior source evidence', () => {
     const rate = stream(20_000, 20_000); rate.reset();
     expect(rate.read(10_000_000)).toBeNull();
