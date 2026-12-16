@@ -221,6 +221,7 @@ describe('webTransportUri', () => {
     ['wt://relay.example.com:4433/moq', 'https://relay.example.com:4433/moq'],
     [' moqt://[2001:db8::1]:4433/ ', 'https://[2001:db8::1]:4433/'],
     ['not a uri: at all', 'not a uri: at all'],
+    ['  ', '  '],
     ['', ''],
   ])('%s → %s', (uri, dialled) => {
     expect(webTransportUri(uri)).toBe(dialled);

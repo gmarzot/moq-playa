@@ -37,7 +37,7 @@ export function buildConnectUrl(config: MoqtPlayerConfig, urlOverride?: string):
  * @see draft-ietf-moq-transport-18 §3.1.3
  */
 export function webTransportUri(uri: string): string {
-  return uri.replace(/^\s*[a-z][a-z0-9+.-]*:\/\/([^#]*).*$/is, 'https://$1').trimEnd();
+  return uri.replace(/^\s*[a-z][a-z0-9+.-]*:\/\/([^#\s]*).*$/is, 'https://$1');
 }
 
 /**
