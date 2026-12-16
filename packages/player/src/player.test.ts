@@ -10513,7 +10513,8 @@ describe('MoqtPlayer', () => {
       /** video-1 playing with `aheadMs` buffered, a switch to video-0 pending. `feed` delivers one object of a track. */
       async function pendingSwitch(aheadMs = 300, abrAction: 'upshift' | 'downshift' = 'upshift') {
         const pushed: string[] = [];
-        const { player, adapter } = await loadCmafAbr(createMockMediaSource(aheadMs * 1000), {
+        const ms = createMockMediaSource(aheadMs * 1000);
+        const { player } = await loadCmafAbr(ms, {
           clock: { now: () => performance.now() * 1000 },
           createCmafAssembler: () => ({
             push: (_mt: string, track: string, group: bigint) => { pushed.push(`${track}/${group}`); },
@@ -10534,7 +10535,7 @@ describe('MoqtPlayer', () => {
         }, {});
         const switched = () => p.pendingVideoSwitch === null;
         const end = async () => { vi.useRealTimers(); await player.destroy(); };
-        return { player: p, adapter, pushed, feed, switched, end };
+        return { player: p, ms, pushed, feed, switched, end };
       }
 
       it('the old track\'s next group is held back and dropped when the new track\'s copy comes', async () => {
@@ -10559,6 +10560,17 @@ describe('MoqtPlayer', () => {
         t.feed('video-1', 5, 0);
         expect(t.switched()).toBe(true);
         expect(t.pushed).toEqual(['video-1/4', 'video-0/5', 'video-0/5']);
+        await t.end();
+      });
+
+      it('a group once held stays in order, whatever the buffer reads meanwhile', async () => {
+        const t = await pendingSwitch(200);
+        t.feed('video-1', 5, 0);
+        t.ms.getBufferAheadUs.mockReturnValue(null);
+        t.feed('video-1', 5, 1);
+        expect(t.pushed).toEqual([]);
+        vi.advanceTimersByTime(100);
+        expect(t.pushed).toEqual(['video-1/5', 'video-1/5']);
         await t.end();
       });
 

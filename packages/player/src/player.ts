@@ -3791,13 +3791,13 @@ export class MoqtPlayer {
   private holdOldTrack(object: StagedCmafObject, sync: () => boolean): boolean {
     const sw = this.pendingVideoSwitch;
     if (!sw || object.mediaType !== 'video' || object.trackName !== sw.oldTrackName
-        || this.switchInProgress || !this.waitsForBoundary(sw)) return false;
+        || this.switchInProgress) return false;
     if (sw.heldOldGroup) {
       if (object.groupId < sw.heldOldGroup.groupId) return false; // the tail of the group before
       sw.heldOldGroup.objects.push(object);
       return true;
     }
-    if (!sync()) return false;
+    if (!this.waitsForBoundary(sw) || !sync()) return false;
     sw.heldOldGroup = { groupId: object.groupId, objects: [object] };
     if (sw.newTrackReady) {
       this.completePendingVideoSwitch();
