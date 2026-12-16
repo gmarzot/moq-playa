@@ -148,6 +148,14 @@ On drafts 18 and 22 the page follows the namespace with SUBSCRIBE_NAMESPACE
 (SUB_NS badge): a publisher that goes away and returns is re-joined without
 a reload.
 
+A relay that drains (GOAWAY) hands the viewer on without a gap: the old relay
+plays until the one it named delivers the same tracks, and the change is made at
+a group boundary. Both must carry the broadcast with the same group numbers, as
+relays fed by one publisher do; otherwise playback starts over on the new relay.
+A relay that names no other is tried again at its own address, with a gap while
+it is down. After a move, a lost session is retried at the new relay and the
+link's relay in turn.
+
 ### Latency target and cushion
 
 - CMAF and LOCMAF hold the target as buffer ahead of the playhead, at least

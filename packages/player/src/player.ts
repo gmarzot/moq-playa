@@ -47,6 +47,7 @@ import { TypedEmitter } from './emitter.js';
 import { HookChain } from './hooks.js';
 import { WatchdogController } from './watchdog.js';
 import { MediaLivenessMonitor, type LivenessTrack } from './media-liveness.js';
+import { SessionBridge, type BridgedTrack } from './session-bridge.js';
 import { PlayerStateMachine, PlayerState, type PlayerStateValue } from './state.js';
 import type { NamespaceState, PlayerEventMap } from './events.js';
 import {
@@ -910,6 +911,17 @@ export class MoqtPlayer {
   private static readonly MAX_RECOVERY_PARKED_EVENTS = 64;
   private static readonly MAX_RECOVERY_PARKED_ALIASES = 64;
   private recoveryAttempted = false;
+  /** The session that sent GOAWAY: it plays on until its replacement takes over, and takes no new requests. */
+  private drainingConn: MoqtConnection | null = null;
+  /** The draining session's media, until the replacement delivers the same tracks. */
+  private bridge: { readonly conn: MoqtConnection; readonly media: SessionBridge } | null = null;
+  /** How long the old session's last group may trail the new session's first. */
+  private static readonly BRIDGE_TAIL_MS = 1_000;
+  /** Routing aliases of bridged tracks, clear of any a relay hands out in practice. */
+  private nextBridgeAlias = 1n << 61n;
+  /** Where a GOAWAY last moved the session; a reconnect alternates between it and the configured URL. */
+  private movedToUrl: string | null = null;
+
   /** Tracks the session played when a migration committed; consumed by resumeMigratedMedia. */
   private migratedMedia: { video: string | undefined; audio: string | undefined } | null = null;
 
@@ -4797,6 +4809,7 @@ export class MoqtPlayer {
     this.stopTicking();
     this.clearStallPark();
     this.clearRaiseHold();
+    this.endBridge();
 
     // Flush pre-scheduled audio and queued video frames immediately
     this.commandDispatcher?.flush();
@@ -5077,7 +5090,7 @@ export class MoqtPlayer {
         txn.catalogDrainPending = false;
         this.deliverCatalogDrained();
       }
-      await this.retireMigratedSession(oldConnection);
+      if (this.bridge?.conn !== oldConnection) await this.retireMigratedSession(oldConnection);
     } finally {
       if (this.currentMigration === txn) this.currentMigration = null;
     }
@@ -5242,6 +5255,8 @@ export class MoqtPlayer {
     this.pendingProgramSwitch = null;
     // Media subscriptions die with the old session; resumeMigratedMedia re-makes
     // them once the new session's catalog arrives.
+    this.endBridge();
+    this.startBridge();
     this.migratedMedia = this.retireSessionMedia();
     this.connection = newConnection;
     if (this.subscriptionManager) this.subscriptionManager.draftVersion = newConnection.draftVersion;
@@ -5284,6 +5299,75 @@ export class MoqtPlayer {
     if (this.resolvedCatalogMode(newConnection) === 'joining-fetch') {
       this.createCatalogBootstrap(newConnection).start();
     }
+  }
+
+  /** Keep the draining session's playing tracks going beside its replacement. */
+  private startBridge(): void {
+    const conn = this.connection;
+    const manager = this.subscriptionManager;
+    if (!conn || !manager || conn !== this.drainingConn || this.stateMachine.state !== PlayerState.PLAYING) return;
+    const tracks = new Map<bigint, BridgedTrack>();
+    for (const mediaType of ['video', 'audio'] as const) {
+      const trackName = this.activeTrackName(mediaType);
+      for (const [requestId, sub] of this.activeSubscriptions) {
+        if (sub.mediaType !== mediaType || sub.trackName !== trackName || sub.trackAlias === null) continue;
+        const routeAlias = this.nextBridgeAlias++;
+        manager.registerAlias(sub.trackAlias, routeAlias);
+        const last = this.inboundTracks.snapshot(trackName)?.largestLocation.group;
+        tracks.set(sub.trackAlias, {
+          trackName, mediaType, routeAlias, requestId, lastGroup: last === undefined ? null : BigInt(last),
+        });
+      }
+    }
+    if (tracks.size === 0) return;
+    this.bridge = { conn, media: new SessionBridge(tracks) };
+    this.log.info('Draining session plays on until the new one delivers %s',
+      [...tracks.values()].map((t) => `"${t.trackName}"`).join(', '));
+  }
+
+  /** The draining session is no longer needed: unsubscribe and close it. */
+  private endBridge(): void {
+    const b = this.bridge;
+    if (!b) return;
+    this.bridge = null;
+    for (const t of b.media.tracks) {
+      this.subscriptionManager?.unregisterTrack(t.routeAlias);
+      void b.conn.unsubscribe(varint(t.requestId)).catch(() => { /* already gone */ });
+    }
+    this.log.info('Draining session retired');
+    void this.retireMigratedSession(b.conn);
+  }
+
+  /** Route an object of the draining session; true when `conn` is that session. */
+  private routeBridged(streamId: bigint, obj: MoqtObject, conn: MoqtConnection): boolean {
+    const b = this.bridge;
+    if (b?.conn !== conn) return false;
+    const alias = b.media.fromOld(BigInt(obj.trackAlias), BigInt(obj.groupId));
+    if (alias !== null) {
+      void this.subscriptionManager?.routeObject(streamId, { ...obj, trackAlias: varint(alias) }, conn.draftVersion, conn);
+    } else if (b.media.done) {
+      this.endBridge();
+    }
+    return true;
+  }
+
+  /** Whether an object of the current session is to be played, or the draining one still covers its group. */
+  private admitBeside(obj: MoqtObject): boolean {
+    const b = this.bridge;
+    const trackName = b ? this.subscriptionManager?.getTrackName(BigInt(obj.trackAlias)) : undefined;
+    if (!b || trackName === undefined) return true;
+    const first = !b.media.started(trackName);
+    const verdict = b.media.fromNew(trackName, BigInt(obj.groupId));
+    if (first && b.media.carries(trackName)) {
+      this.log.info('"%s" taken over at group %s%s', trackName, obj.groupId,
+        verdict === 'restart' ? ' (numbered differently: starting over)' : '');
+      if (verdict === 'restart') this.resetForResubscribe(trackName);
+      setTimeout(() => {
+        b.media.finish(trackName);
+        if (this.bridge === b && b.media.done) this.endBridge();
+      }, MoqtPlayer.BRIDGE_TAIL_MS);
+    }
+    return verdict !== 'drop';
   }
 
   /**
@@ -5339,6 +5423,7 @@ export class MoqtPlayer {
       ));
       return;
     }
+    this.movedToUrl = uri === this.config.url ? null : uri;
     const newConnection = this.config.createConnection();
     this.migrateToUrl(newConnection, uri).catch((err) => {
       this.emitError(createPlayerError(
@@ -7660,6 +7745,7 @@ export class MoqtPlayer {
     // Don't trigger ABR while a switch is in flight — give the current
     // switch time to deliver data before deciding to switch again.
     if (this.pendingVideoSwitch || this.switchInProgress || this.videoSwitchStarting) return;
+    if (this.connection === this.drainingConn) return;
 
     const now = this.clock.now();
     const live = this.qualityController.currentVideoTrack?.isLive === true;
@@ -7805,6 +7891,7 @@ export class MoqtPlayer {
     // in-flight transaction sees _destroyed at its next validation and rolls back;
     // detaching + closing the candidate here stops its callbacks and unblocks it.
     this.pendingGoaway = null; // never act on a queued GOAWAY after destruction
+    this.endBridge();
     this.stopAnalytics();
     if (this.reconnect?.timer) clearTimeout(this.reconnect.timer);
     this.reconnect = null;
@@ -8273,6 +8360,7 @@ export class MoqtPlayer {
         // active session as closed. Only the current connection may do so.
         if (conn !== this.connection) {
           this.log.info('[SESSION] superseded session closed — not affecting the current session');
+          if (this.bridge?.conn === conn) this.endBridge();
           return;
         }
         this.cancelCatalogBootstrap();
@@ -8426,6 +8514,8 @@ export class MoqtPlayer {
         // session's late catalog bytes must never enter the media pipeline.
         if (this.quarantinedCatalogAliases.get(conn) === alias) return;
 
+        if (this.routeBridged(streamId, obj, conn)) return;
+
         // Route media objects first — SubscriptionManager is authoritative.
         // For track switches: data may arrive before SUBSCRIBE_OK (§10.4.2).
         // Unknown aliases get buffered in pendingObjectsByAlias, then replayed
@@ -8433,6 +8523,7 @@ export class MoqtPlayer {
         // At replay time, the new track is registered and onObject fires normally.
         if (this.subscriptionManager?.getMediaType(alias) !== undefined) {
           this.watchdog.fulfill('first_media_object');
+          if (!this.admitBeside(obj)) return;
           // Bind the LOC wire profile AND the malformed-recovery target to THIS
           // connection — a cross-draft migration must not decode a late
           // old-session object with the new profile, nor UNSUBSCRIBE on the new
@@ -8861,10 +8952,11 @@ export class MoqtPlayer {
       // §10.3: Datagram objects — convert to MoqtObject for routing
       onDatagram: stageable((datagram) => {
         const alias = BigInt(datagram.trackAlias);
+        const bridged = this.bridge?.conn === conn;
         const datagramMedia = this.subscriptionManager?.getMediaType(alias);
-        if (datagramMedia === undefined || !this.subscriptionManager) return;
+        if ((datagramMedia === undefined && !bridged) || !this.subscriptionManager) return;
         if (datagramMedia === 'audio' || datagramMedia === 'video') this._datagramObjects[datagramMedia]++;
-        if (datagramMedia === 'audio' && datagram.status === undefined) {
+        if (datagramMedia === 'audio' && datagram.status === undefined && !bridged) {
           this.noteAudioDatagram(alias, BigInt(datagram.groupId), BigInt(datagram.objectId));
         }
         this.log.debug('Datagram alias=%s group=%s obj=%s', alias, datagram.groupId, datagram.objectId);
@@ -8889,6 +8981,7 @@ export class MoqtPlayer {
               payload: datagram.payload,
             };
 
+        if (this.routeBridged(0n, obj, conn) || !this.admitBeside(obj)) return;
         this.subscriptionManager.routeObject(0n, obj, conn.draftVersion, conn);
       }, 'datagram', dgBytes),
 
@@ -8978,22 +9071,25 @@ export class MoqtPlayer {
   }
 
   /**
-   * Control-stream GOAWAY: the session is draining, so every subscription is
-   * retired and a replacement session is established when factories allow it.
+   * Control-stream GOAWAY: the session is draining. A replacement is established
+   * when factories allow it, and the subscriptions here end once it delivers.
    *
    * @see draft-ietf-moq-transport-16 §9.4, §3.5
+   * @see draft-ietf-moq-transport-22 §7.4.1 (Graceful Subscriber Relay Switchover)
    */
   private handleSessionGoaway(newSessionUri: string, conn: MoqtConnection): void {
     this.log.info('GOAWAY received, uri=%s', newSessionUri || '(none)');
-    // §9.4 SHOULD: "A subscriber SHOULD individually UNSUBSCRIBE for each
-    // existing subscription".
-    for (const [requestId] of this.activeSubscriptions) {
-      this.connection?.unsubscribe(varint(requestId));
+    this.drainingConn = conn;
+    if (!this.config.createConnection) {
+      // The application replaces the session; it does not overlap the two.
+      for (const [requestId] of this.activeSubscriptions) {
+        this.connection?.unsubscribe(varint(requestId));
+      }
+      this.activeSubscriptions.clear();
+      this.emitter.emit('session_goaway', { type: 'session_goaway', newSessionUri });
+      return;
     }
-    this.activeSubscriptions.clear();
     this.emitter.emit('session_goaway', { type: 'session_goaway', newSessionUri });
-
-    if (!this.config.createConnection) return;
     // Catalog quarantine installs IMMEDIATELY at GOAWAY (not only on a
     // going-away PUBLISH_DONE): the old generation may stay authoritative
     // until the migration commits — and the migration may roll back — so
@@ -9002,7 +9098,7 @@ export class MoqtPlayer {
     if (this.catalogTrackAlias !== null) {
       this.quarantinedCatalogAliases.set(conn, this.catalogTrackAlias);
     }
-    const uri = newSessionUri || this.config.url;
+    const uri = newSessionUri || (this.movedToUrl ?? this.config.url);
     if (this.currentMigration) {
       // A handoff is in flight (staged-event drain or old-session retirement
       // still holds the single-flight slot). Starting a migration now would be
@@ -9574,7 +9670,7 @@ export class MoqtPlayer {
         mediaReplayed = true;
         applyLocmafReset(BigInt(obj.groupId), locmafResetBeforeOrdinal);
         // Route with the delivering session's own draft + connection.
-        this.subscriptionManager.routeObject(streamId, obj, sourceDraft, sourceConnection);
+        if (this.admitBeside(obj)) this.subscriptionManager.routeObject(streamId, obj, sourceDraft, sourceConnection);
         if (!terminalTargets.has(streamId)) terminalTargets.set(streamId, null);
       } else if (this.catalogRecovery !== null
           && this.catalogRecovery.alias !== null
@@ -11299,7 +11395,9 @@ export class MoqtPlayer {
 
   private attemptReconnect(r: NonNullable<MoqtPlayer['reconnect']>): void {
     if (this._destroyed || this.reconnect !== r) return;
-    this.migrate(this.config.createConnection!()).then(
+    const conn = this.config.createConnection!();
+    const moved = r.attempt % 2 === 1 ? this.movedToUrl : null;
+    (moved !== null ? this.migrateToUrl(conn, moved) : this.migrate(conn)).then(
       () => { if (this.reconnect === r) this.reconnect = null; },
       (err: unknown) => {
         this.log.warn('Reconnect attempt %d failed: %s',
@@ -11810,6 +11908,35 @@ export class MoqtPlayer {
     return false;
   }
 
+  /** Make ready for a subscription that does not continue what the track played. */
+  private resetForResubscribe(trackName: string): void {
+    const track = this._catalogState?.tracks.find((t: CatalogTrack) => t.name === trackName);
+    const mediaType = track?.role === 'audio' ? 'audio' : 'video';
+    if (isMsePackaging(mediaTrackPackaging(track?.packaging))) {
+      this.mediaSource?.expectDiscontinuity?.();
+      // The new subscription's Group IDs may restart below the old ones.
+      this.cmafAssembler?.resetGroupOrder?.(mediaType);
+      this.mediaSource?.clearGroupFloor?.(mediaType, trackName);
+      if (mediaType === 'video') {
+        // The new subscription may start mid-group: wait for a keyframe, as on init.
+        this.cmafVideoSynced = false;
+        this.cmafAssembler?.clearPending?.('video');
+      }
+    }
+
+    // Reset pipeline + sync to prepare for fresh data.
+    // Audio resubscribe MUST reset sync — the new subscription will
+    // deliver from a different live-edge position, so the old audio
+    // reference (which anchors A/V sync) is stale.
+    if (mediaType === 'video') {
+      this.videoPipeline?.reset();
+      this.resetVideoLag();
+    } else {
+      this.audioPipeline?.reset();
+    }
+    this.syncController?.reset();
+  }
+
   /**
    * Replace a track's subscription with a fresh one.
    *
@@ -11828,6 +11955,8 @@ export class MoqtPlayer {
     onFailed?: () => void,
   ): void {
     if (!this.connection || !this.subscriptionManager || !this._catalogState) return;
+    // A draining session takes no new requests; its replacement subscribes afresh.
+    if (this.connection === this.drainingConn) return;
 
     // Don't resurrect the OLD track during a make-before-break switch —
     // that would fight the switch by resubscribing to a track we're
@@ -11857,34 +11986,14 @@ export class MoqtPlayer {
     }
     const packaging = mediaTrackPackaging(track.packaging);
     const isLive = track.isLive === true;
-    if (isMsePackaging(packaging)) {
-      this.mediaSource?.expectDiscontinuity?.();
-      // The new subscription's Group IDs may restart below the old ones.
-      this.cmafAssembler?.resetGroupOrder?.(mediaType);
-      this.mediaSource?.clearGroupFloor?.(mediaType, trackName);
-    }
-    if (isMsePackaging(packaging) && mediaType === 'video') {
-      // The new subscription may start mid-group: wait for a keyframe, as on init.
-      this.cmafVideoSynced = false;
-      this.cmafAssembler?.clearPending?.('video');
-    }
-
-    // Reset pipeline + sync to prepare for fresh data.
-    // Audio resubscribe MUST reset sync — the new subscription will
-    // deliver from a different live-edge position, so the old audio
-    // reference (which anchors A/V sync) is stale.
-    if (mediaType === 'video') {
-      this.videoPipeline?.reset();
-      this.resetVideoLag();
-    } else {
-      this.audioPipeline?.reset();
-    }
-    this.syncController?.reset();
+    // The draining session plays on up to the group the new one starts with: nothing restarts.
+    const bridged = cause === 'migration' && this.bridge?.media.carries(trackName) === true;
+    if (!bridged) this.resetForResubscribe(trackName);
 
     const nsBytes = encodeNamespace(this.config.namespace, this.enc);
     const nameBytes = this.enc.encode(trackName);
     const filter = defaultMediaSubscriptionFilter(isLive);
-    const warm = cause === 'migration' ? this.warmResubscribeOptions(track, packaging, mediaType, this.connection) : null;
+    const warm = cause === 'migration' && !bridged ? this.warmResubscribeOptions(track, packaging, mediaType, this.connection) : null;
 
     // Pre-send ownership (§9.10): a same-tick SUBSCRIBE_OK must find the
     // pending entry; the EVENT still waits for the send to succeed.
