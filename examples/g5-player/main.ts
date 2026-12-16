@@ -8,8 +8,10 @@
  */
 
 import { Player, pickCaptureTime } from '@openmoq/playa';
+import { findAnalyticsRequest } from '@openmoq/player';
 import type { CaptureTimeSource } from '@openmoq/playa';
 import { initBuildInfo } from '../shared/build-info.js';
+import { analyticsReporterFromQuery } from '../shared/analytics-reporter.js';
 import { namespace, certHash, draftVersion, catalogBootstrap } from '../shared/cert.js';
 import { parseCompat } from '../shared/compat.js';
 import { orderCatalogForDisplay } from '../shared/msf-order.js';
@@ -17,8 +19,9 @@ import {
   FreezeWatch, noteSeq, rebaseSeqs, stallsCell, SETTLE_WINDOW_MS, type ObjSeq,
 } from './counters.js';
 import {
-  catalogIsLive, migrateLatencyQuery, nextLiveState, overlayLine, parseLatencySettings, playbackLatency,
-  postureLabel, targetText, type LiveState,
+  catalogIsLive, deliveryTimeoutMs, migrateLatencyQuery, nextLiveState, overlayLine, parseDeliveryTimeout,
+  parseLatencySettings, playbackLatency,
+  postureLabel, reportedLiveLatencyMs, targetText, timeoutSuits, type LiveState,
 } from './latency-settings.js';
 import {
   readMdhdTimescale, readSegmentTimeRanges, readTrexDefaults, type TrexDefaults,
@@ -42,6 +45,10 @@ const compatParam = parseCompat(new URLSearchParams(location.search).get('compat
 
 /** `?locmaf=frame`: LOCMAF tracks through WebCodecs instead of MSE (the default). */
 const locmafFrame = new URLSearchParams(location.search).get('locmaf') === 'frame';
+/** `?analytics=0`: never publish the Metric Reports a catalog asks for (draft-marzot-moq-analytics). */
+let analyticsOff = new URLSearchParams(location.search).get('analytics') === '0';
+/** `?analyticsUserId=`, `?analyticsCountry=`, `?analyticsRegion=`: reporter fields for Metric Reports. */
+const pageReporter = analyticsReporterFromQuery(new URLSearchParams(location.search), 'G5 Player');
 /** G5 starts from the current group unless `?warmStart=0`. */
 const warmStart = new URLSearchParams(location.search).get('warmStart') !== '0';
 /** Media recovers in a background tab unless `?autoResume=0`. */
@@ -74,6 +81,9 @@ let targetLatencyOverrideMs = initialPlayback.targetLatencyMs;
 /** `?cushion=MS` / `?cushionMax=MS`: LOC render-cushion floor and cap. */
 let renderCushionFloorMs = initialPlayback.renderCushionFloorMs;
 let renderCushionMaxMs = initialPlayback.renderCushionMaxMs;
+
+/** `?deliveryTimeout=MS`: overrides the delivery timeout the latency settings give; 0 sends none. */
+const deliveryTimeoutOverride = parseDeliveryTimeout(new URLSearchParams(location.search));
 
 /** `?debug=1`: engine debug logging, MSE adapter tracing, and media-element
  *  events mirrored into the on-page log. */
@@ -123,7 +133,7 @@ import type { BadgeTone } from '../shared/status-badge.js';
 import type { SubscriptionStatus } from '@openmoq/playa';
 import type { Level } from '@openmoq/playa';
 import { ClockDriftEstimator, clockAheadMs, shownLatencyMs } from '../shared/clock-drift.js';
-import { ClockReference, describeClockOffset } from '../shared/clock-sync.js';
+import { ClockReference, describeClockOffset, pageTimerLagMs, wallMsAt } from '../shared/clock-sync.js';
 
 // ─── DOM refs & helpers ─────────────────────────────────────────────
 
@@ -291,9 +301,9 @@ function log(msg: string): void {
   /** Rewritten on apply. Every other param in the URL is carried over, so
    *  multi-valued and unlisted ones (nsField) survive a round trip. */
   const MANAGED = ['url', 'ns', 'v', 'targetLatency', 'congestionControl',
-    'catalogBootstrap', 'warmStart', 'autoResume', 'authority', 'hash', 'status', 'debug'];
+    'catalogBootstrap', 'warmStart', 'autoResume', 'authority', 'hash', 'analytics', 'status', 'debug'];
   /** Applied to the running session without a reload. */
-  const LIVE_KEYS = ['targetLatency', 'debug', 'status'];
+  const LIVE_KEYS = ['targetLatency', 'analytics', 'debug', 'status'];
 
   const byId = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
   const fUrl = byId<HTMLInputElement>('s-url');
@@ -307,6 +317,7 @@ function log(msg: string): void {
   const fCc = byId<HTMLSelectElement>('s-cc');
   const fAuthority = byId<HTMLInputElement>('s-authority');
   const fHash = byId<HTMLInputElement>('s-hash');
+  const fAnalytics = byId<HTMLInputElement>('s-analytics');
   const fStatus = byId<HTMLInputElement>('s-status');
   const fDebug = byId<HTMLInputElement>('s-debug');
   const advSec = byId<HTMLDetailsElement>('s-adv');
@@ -327,6 +338,7 @@ function log(msg: string): void {
     fCc.value = p.get('congestionControl') ?? '';
     fAuthority.value = p.get('authority') ?? '';
     fHash.value = p.get('hash') ?? '';
+    fAnalytics.checked = p.get('analytics') !== '0';
     fStatus.checked = p.get('status') === '1';
     fDebug.checked = p.get('debug') === '1';
     // Unless this tab chose otherwise, Advanced opens when anything in it is set.
@@ -351,6 +363,7 @@ function log(msg: string): void {
     set('congestionControl', fCc.value);
     set('authority', fAuthority.value.trim());
     set('hash', fHash.value.trim());
+    if (!fAnalytics.checked) next.set('analytics', '0');
     if (fStatus.checked) next.set('status', '1');
     if (fDebug.checked) next.set('debug', '1');
     return next;
@@ -478,10 +491,13 @@ async function main(): Promise<void> {
     ...(debug ? { logLevel: 'debug' as const } : {}),
     ...(compatParam.compat.length ? { compat: compatParam.compat } : {}),
     ...(locmafFrame ? { locmafDecoding: 'frame' as const } : {}),
+    ...(analyticsOff ? { analytics: false } : {}),
+    analyticsReporter: pageReporter.reporter,
     // SUB_NS: report the namespace and re-establish when it is published again.
     followNamespace: true,
   };
   if (compatParam.unknown.length) log(`Ignoring unknown compat: ${compatParam.unknown.join(', ')}`);
+  for (const problem of pageReporter.problems) log(`Analytics: ${problem}`);
   /** Compat activity, logged when it changes (the engine's own warnings go to the console). */
   let compatReported = '';
   const reportCompat = (): void => {
@@ -508,6 +524,8 @@ async function main(): Promise<void> {
   /** The latency options in force; the catalog target fills an adaptive floor once known. */
   let latency = playbackLatency({ targetLatencyMs: targetLatencyOverrideMs, congestionControl });
   const startLatency = latency;
+  /** The e2e latency the status tick last measured, for Metric Reports; null when unmeasured. */
+  let liveLatencyForReportsMs: number | null = null;
   const player = new Player(playerContainer, {
     url: relayUrl,
     namespace,
@@ -521,7 +539,9 @@ async function main(): Promise<void> {
     ...(startLatency.latencyMode === 'smooth' ? { latencyMode: 'smooth' as const } : {}),
     ...(startLatency.smoothCeilingMs ? { smoothCeilingMs: startLatency.smoothCeilingMs } : {}),
     ...(startLatency.smoothFloorMs !== undefined ? { smoothFloorMs: startLatency.smoothFloorMs } : {}),
-    moqtPlayerConfig: { ...engineConfig, onQlogEvent: noteControlMessage },
+    moqtPlayerConfig: {
+      ...engineConfig, onQlogEvent: noteControlMessage, analyticsLiveLatencyMs: () => liveLatencyForReportsMs,
+    },
   });
   const optionSummary = Object.entries({
     ...engineConfig, ...startLatency,
@@ -542,12 +562,20 @@ async function main(): Promise<void> {
   let pictureFrozenSinceMs: number | null = null;
   /** A return that resumed delivery paused while hidden, until its first frame. */
   let rejoinAtMs: number | null = null;
-  const noteFrameShown = (nowMs: number): void => {
+  /** CMAF: media time of the first frame presented after the return. */
+  let rejoinFirstMediaSec: number | null = null;
+  const noteFrameShown = (nowMs: number, mediaTimeSec?: number): void => {
     if (lastFrameShownMs === null || nowMs - lastFrameShownMs > FRAME_RUN_GAP_MS) frameRunSinceMs = nowMs;
     lastFrameShownMs = nowMs;
     if (rejoinAtMs !== null) {
+      // CMAF presents the old picture again on return: the first new frame has another media time.
+      if (mediaTimeSec !== undefined) {
+        rejoinFirstMediaSec ??= mediaTimeSec;
+        if (mediaTimeSec === rejoinFirstMediaSec) return;
+      }
       log(`Rejoined live: first frame ${((nowMs - rejoinAtMs) / 1000).toFixed(1)} s after return`);
       rejoinAtMs = null;
+      rejoinFirstMediaSec = null;
     }
   };
   /** From the catalog's isLive; null before the first catalog. */
@@ -1041,7 +1069,10 @@ async function main(): Promise<void> {
         ? `Page ${state}`
         : `Page ${state} after ${(awayMs / 1000).toFixed(1)}s away${rejoined ? ': rejoining live' : ''}`);
     }
-    if (rejoined) rejoinAtMs = performance.now();
+    if (rejoined) {
+      rejoinAtMs = performance.now();
+      rejoinFirstMediaSec = null;
+    }
     if (rejoined || (state === 'visible' && (awayMs ?? 0) > CLOCK_DRIFT_WINDOW_MS)) reanchorClock();
   });
   player.on('session_closed', ({ code, reason }) => {
@@ -1264,8 +1295,11 @@ async function main(): Promise<void> {
   // figures read this clock uncorrected, and the label's hover says so.
   const clockUrl = new URLSearchParams(location.search).get('clockUrl') ?? new URL('/time', location.href).href;
   let clockMissingLogged = false;
+  /** When the clock offset in force was adopted (performance.now() ms). */
+  let clockAdoptedAtMs = 0;
   const referenceClock = new ClockReference(clockUrl, {
     onAdopt: (o) => {
+      clockAdoptedAtMs = performance.now();
       log(`Clock: ${describeClockOffset(o, clockUrl)}; latency corrected`);
       clockDrift.disturb(performance.now());
     },
@@ -1275,7 +1309,20 @@ async function main(): Promise<void> {
       log(`Clock: no reference at ${clockUrl}; latency uses this machine's clock`);
     },
   });
-  const calibrateClock = (): Promise<void> => referenceClock.calibrate();
+  /** Page timer against Date.now(): logged once when they differ by more than this (ms). */
+  const PAGE_TIMER_LAG_LOG_MS = 100;
+  let pageTimerLagLogged = false;
+  const notePageTimerLag = (): void => {
+    const lagMs = pageTimerLagMs(performance.timeOrigin, performance.now(), Date.now());
+    if (pageTimerLagLogged || Math.abs(lagMs) <= PAGE_TIMER_LAG_LOG_MS) return;
+    pageTimerLagLogged = true;
+    log(`Clock: this page's timer runs ${Math.abs(lagMs).toFixed(0)} ms `
+      + `${lagMs > 0 ? 'behind' : 'ahead of'} the system clock`);
+  };
+  const calibrateClock = (): Promise<void> => {
+    notePageTimerLag();
+    return referenceClock.calibrate();
+  };
   /** Drop the drift fit and measure this clock again. */
   const reanchorClock = (): void => {
     clockDrift.reset();
@@ -1283,6 +1330,8 @@ async function main(): Promise<void> {
   };
   /** The publisher's stated clock error (catalog `g5Clock.uncertaintyMs`). */
   let publisherClockErrMs = 0;
+  /** The catalog names the same reference clock as this page's. */
+  let publisherClockShared = false;
   /** Smallest clock error assumed (ms). */
   const CLOCK_ERR_FLOOR_MS = 20;
   /** Clock error (ms): this page's against the reference plus the publisher's. */
@@ -1331,9 +1380,12 @@ async function main(): Promise<void> {
     if (!('requestVideoFrameCallback' in video)) return;
     const onFrame = (_now: number, meta: VideoFrameCallbackMetadata): void => {
       if (watchedVideo !== video) return;
-      noteFrameShown(performance.now());
+      // Pair the clocks before any work, so the conversion carries no processing delay.
+      const perfNowMs = performance.now();
+      const wallNowMs = Date.now();
+      noteFrameShown(perfNowMs, meta.mediaTime);
       const captureUs = (player as any).engine?.cmafCaptureUsAt?.(meta.mediaTime) as number | null | undefined;
-      if (captureUs != null) noteFrameDrawn(captureUs, performance.timeOrigin + meta.presentationTime);
+      if (captureUs != null) noteFrameDrawn(captureUs, wallMsAt(meta.presentationTime, perfNowMs, wallNowMs));
       video.requestVideoFrameCallback(onFrame);
     };
     video.requestVideoFrameCallback(onFrame);
@@ -1675,7 +1727,8 @@ async function main(): Promise<void> {
     const prevDur = `previous dur ${ms(prev.end - prev.start)}ms`;
     if (start < prev.start) {
       traceJumpAtMs = nowMs;
-      const fate = e.trackName !== prev.track ? 'another rendition' : 'out of order, dropped';
+      // Arrival order only: the player reorders or drops it (the CMAF order counts say which).
+      const fate = e.trackName !== prev.track ? 'another rendition' : 'arrived out of order';
       traceLog(`trace video: ${where} starts ${ms(prev.start - start)}ms before the previous fragment (${fate}) · dur ${ms(end - start)}ms`);
     } else if (end <= maxEnd) {
       traceLog(`trace video: ${where} ends ${ms(maxEnd - end)}ms inside video already received (overlap, appended) · dur ${ms(end - start)}ms · ${prevDur}`);
@@ -1757,6 +1810,11 @@ async function main(): Promise<void> {
   });
   // A new subscription restarts the track's ids: groups published across the
   // outage or switch were never requested, so they are not loss.
+  (player as any).engine?.on('recovery_action', ({ action }: any) => {
+    if (action.type !== 'track_resubscribe') return;
+    const why = `${String(action.trigger).replaceAll('_', ' ')}${action.reason ? ` ("${action.reason}")` : ''}`;
+    log(`Relay ended "${action.trackName}": ${why}; subscribed again`);
+  });
   (player as any).engine?.on('track_subscribed', (e: any) => {
     rebaseSeqs(objSeq, { dropPending: true, track: e.mediaType });
     // 'ready' precedes track selection, so the pickers are empty until now.
@@ -2243,6 +2301,12 @@ async function main(): Promise<void> {
     latScreen.textContent = frozen ? STALLED : relativeDelay ? '—' : clockFault ? CLOCK
       : screenVals.length ? shown(percentile(screenVals, 0.5))
       : cmafPlayoutMs != null ? `≈${shown(cmafPlayoutMs)}` : '—';
+    // Reports carry only frames aged with the offset in force, never the CMAF estimate.
+    const reportVals = screenWindow.filter(([t]) => t >= clockAdoptedAtMs).map(([, v]) => v - driftCorrectionMs);
+    liveLatencyForReportsMs = reportedLiveLatencyMs({
+      medianMs: reportVals.length ? percentile(reportVals, 0.5) : null,
+      clockCalibrated: clockOffset !== null, clockShared: publisherClockShared, clockFault, relativeDelay, frozen,
+    });
     latMax.textContent = frozen ? STALLED : clockFault ? CLOCK : peakMs?.toFixed(0) ?? '—';
     for (const el of [latVal, latP95, latMax, latScreen]) el.style.color = clockFault ? 'var(--warn)' : '';
     renderOverlayLine();
@@ -2299,6 +2363,17 @@ async function main(): Promise<void> {
     if (dt?.dataset['base'] !== undefined) dt.textContent = audioDetail(dt.dataset['base']);
   }
 
+  let timeoutAllowed = false;
+  let deliveryTimeoutInForce: number | undefined;
+  /** Brings the relay's delivery timeout in line with the latency settings. */
+  function applyDeliveryTimeout(typedMs: number | undefined, catalogMs: number | undefined): void {
+    const ms = deliveryTimeoutMs({ targetLatencyMs: typedMs, congestionControl }, catalogMs, timeoutAllowed, deliveryTimeoutOverride);
+    if (ms === deliveryTimeoutInForce) return;
+    player.updatePlayback({ deliveryTimeoutMs: ms });
+    deliveryTimeoutInForce = ms;
+    log(ms === undefined ? 'Delivery timeout: none' : `Delivery timeout: the relay drops media it has held for ${ms} ms`);
+  }
+
   /** The catalog's target and isLive: the adaptive floor, the badge, the Target latency placeholder. */
   function noteCatalogLatency(tracks: any[]): void {
     const catalogMs = catalogTargetLatencyMs || undefined;
@@ -2315,6 +2390,8 @@ async function main(): Promise<void> {
         log(`Latency: catalog floor not applied: ${(err as Error).message}`);
       }
     }
+    timeoutAllowed = timeoutSuits(tracks);
+    applyDeliveryTimeout(targetLatencyOverrideMs, catalogMs);
     const isLive = catalogIsLive(tracks);
     const state = nextLiveState(liveState, isLive);
     if (state !== liveState) {
@@ -2343,7 +2420,7 @@ async function main(): Promise<void> {
     targetLatencyMs = targetLatencyOverrideMs ?? catalogTargetLatencyMs;
     noteCatalogLatency(tracks);
     // Same header as the broadcaster's catalog panel.
-    catalogLabelText = catalogLabel(tracks.map((t) => t.packaging), cat?.version);
+    catalogLabelText = catalogLabel(tracks.map((t) => t.packaging), receivedVersion ?? cat?.version);
     renderCatalogStatus();
 
     // Display order only; the catalog keeps its published order.
@@ -2391,6 +2468,8 @@ async function main(): Promise<void> {
   // fields in display order; "parsed" shows the engine's catalog with deltas applied.
   let parsedCatalog: unknown = null;
   let receivedCatalog: string | null = null;
+  /** The last full catalog's `version` as sent; the parsed catalog holds the parser's number. */
+  let receivedVersion: unknown;
   let receivedBytes = 0;
   let deltasSinceReceived = 0;
   let showParsed = false;
@@ -2421,6 +2500,7 @@ async function main(): Promise<void> {
     const full = typeof obj === 'object' && obj !== null && !Array.isArray(obj)
       && 'version' in obj && (obj as { deltaUpdate?: unknown }).deltaUpdate !== true;
     if (full) {
+      receivedVersion = (obj as { version?: unknown }).version;
       receivedCatalog = JSON.stringify(orderCatalogForDisplay(obj), null, 2);
       receivedBytes = bytes;
       deltasSinceReceived = 0;
@@ -2436,17 +2516,28 @@ async function main(): Promise<void> {
   // Periodic catalog refreshes repeat an unchanged catalog; logging each one
   // buries the stall lines. Log and redraw only on a real change.
   let lastCatalogKey = '';
-  const catalogKey = (cat: any): string => JSON.stringify({ ...cat, generatedAt: undefined });
+  let analyticsRequest: ReturnType<typeof findAnalyticsRequest> = null;
+  const logAnalytics = (): void => {
+    if (!analyticsRequest) return;
+    const { namespace, trackName, intervalMs } = analyticsRequest;
+    log(analyticsOff ? 'Analytics: the broadcast asks for reports; off in Settings'
+      : `Analytics: reporting to ${namespace}/${trackName} every ${intervalMs / 1000} s`);
+  };
+  // The version as sent too: draft-01 and draft-02 parse to the same catalog.
+  const catalogKey = (cat: any): string => JSON.stringify({ ...cat, generatedAt: undefined, receivedVersion });
   player.on('catalog_received', ({ catalog }) => {
     catalogArrived = true;
     lastCatalogKey = catalogKey(catalog);
     log(`Catalog received: ${catalog?.tracks?.length ?? 0} track(s)`);
+    analyticsRequest = findAnalyticsRequest(catalog?.publishTracks);
+    logAnalytics();
     renderCatalog(catalog);
   });
   player.on('catalog_updated', ({ catalog }) => {
     const key = catalogKey(catalog);
     if (key === lastCatalogKey) return;
     lastCatalogKey = key;
+    analyticsRequest = findAnalyticsRequest(catalog?.publishTracks);
     log('Catalog changed');
     renderCatalog(catalog);
   });
@@ -2474,7 +2565,9 @@ async function main(): Promise<void> {
     } else {
       log(`Clock: the publisher follows ${source}, this page ${here}; E2E includes the difference between them`);
     }
-    latScreen.dataset.clock = source !== null && source === here ? 'shared' : 'unshared';
+    publisherClockShared = source !== null && source === here;
+    if (!publisherClockShared) liveLatencyForReportsMs = null;
+    latScreen.dataset.clock = publisherClockShared ? 'shared' : 'unshared';
   };
   player.on('catalog_raw', ({ bytes, text }) => {
     rawSeen++;
@@ -2590,8 +2683,12 @@ async function main(): Promise<void> {
       renderCushionMaxMs: p.renderCushionMaxMs,
       maxCatchUpRate: p.catchUpRate,
       logLevel: p.debug ? 'debug' : undefined,
+      analytics: query.get('analytics') === '0' ? false : undefined,
     });
     latency = next;
+    applyDeliveryTimeout(p.targetLatencyMs, catalogMs);
+    const analyticsWasOff = analyticsOff;
+    analyticsOff = query.get('analytics') === '0';
     ({ renderCushionFloorMs, renderCushionMaxMs, catchUpRate, debug, targetLatencyMs: targetLatencyOverrideMs } = p);
     targetLatencyMs = targetLatencyOverrideMs ?? catalogTargetLatencyMs;
     targetLabel = targetText(targetLatencyOverrideMs, catalogMs);
@@ -2605,6 +2702,7 @@ async function main(): Promise<void> {
     if (catchUpRate !== undefined) parts.push(`catch-up ${catchUpRate}x`);
     if (debug) parts.push('debug');
     log(`Playback settings applied: ${parts.join(', ')}`);
+    if (analyticsOff !== analyticsWasOff) logAnalytics();
   };
   document.addEventListener('click', (e) => {
     if (!volumeGroup.contains(e.target as Node)) setVolumePopOpen(false);

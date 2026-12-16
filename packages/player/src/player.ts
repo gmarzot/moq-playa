@@ -40,16 +40,17 @@ import { BufferBasedController } from '@openmoq/playback';
 import type { ClockSource, DecoderCommand, PlaybackEvent, RecoveryAction, RecoveryController, DecoderFeedback } from '@openmoq/playback';
 import type { AltGroup, CatalogState, CatalogTrack } from '@openmoq/msf';
 import type { LocHeaders } from '@openmoq/loc';
-import { LocmafFormatError, LocmafTrackDecoder, deserializeLocmafObject, readVi64, sliceFrames, ticksToMicros, codecDescriptionFromInit, isCmafHeader, isSyncSampleFlags, readCmafChunkSamples, parseEmsgBoxes } from '@openmoq/locmaf';
+import { LocmafFormatError, LocmafTrackDecoder, isSupportedLocmafVersion, deserializeLocmafObject, readVi64, sliceFrames, ticksToMicros, codecDescriptionFromInit, isCmafHeader, isSyncSampleFlags, readCmafChunkSamples, parseEmsgBoxes } from '@openmoq/locmaf';
 import type { EmsgEvent, LocmafEffectiveSamples, GenBox } from '@openmoq/locmaf';
-import { groupByAlt, parseSapTimeline, parseEventTimeline, CMSF_SAP_EVENT_TYPE, isTrackPackagingSupported } from '@openmoq/msf';
+import { groupByAlt, parseSapTimeline, parseEventTimeline, CMSF_SAP_EVENT_TYPE, isTrackPackagingSupported, locmafVersionOf } from '@openmoq/msf';
 
 import { TypedEmitter } from './emitter.js';
 import { HookChain } from './hooks.js';
 import { WatchdogController } from './watchdog.js';
 import { MediaLivenessMonitor, type LivenessTrack } from './media-liveness.js';
+import { SessionBridge, type BridgedTrack } from './session-bridge.js';
 import { PlayerStateMachine, PlayerState, type PlayerStateValue } from './state.js';
-import type { NamespaceState, PlayerEventMap } from './events.js';
+import type { NamespaceState, PlayerEventMap, PlayerRecoveryAction } from './events.js';
 import {
   DEFAULT_PLAYER_CONFIG,
   validateConfig,
@@ -79,7 +80,7 @@ import { CommandDispatcher } from './command-dispatcher.js';
 import { StatsAccumulator } from './stats.js';
 import type { PlayerStats } from './stats.js';
 import type { CmafAssemblerLike } from './interfaces.js';
-import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason } from './player-connect.js';
+import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason, webTransportUri } from './player-connect.js';
 import { computePlaybackDelayUs,
   createPipelines,
   configurePipelines,
@@ -105,6 +106,20 @@ import {
   type TimelineState,
 } from './timeline-manager.js';
 import { isDraft22, isRequestStreamDraft } from '@openmoq/transport';
+import {
+  AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, bitrateSince, framesPerSecondSince,
+  sessionSet, transportSet, collectorTokens, sameHostCollector, detectClient, inboundMediaSet,
+  LostPackets, RenderIntervals, EnvironmentMonitor,
+} from './analytics/index.js';
+import type { AnalyticsRequest, MetricSet, ReporterInfo } from './analytics/index.js';
+
+/** What reports need observed between them, from their start to their end. */
+interface ReportProbes {
+  readonly lost: LostPackets;
+  readonly renderIntervals: RenderIntervals;
+  /** Only when the catalog asks for the `environment` set. */
+  readonly environment: EnvironmentMonitor | null;
+}
 
 // ─── Constants ──────────────────────────────────────────────────────
 
@@ -268,6 +283,9 @@ interface PendingAudioSwitch {
   noDataTimer?: ReturnType<typeof setTimeout>;
 }
 
+/** PUBLISH_DONE reasons after which the track is subscribed again. */
+type ResubscribeTrigger = Extract<PlayerRecoveryAction, { type: 'track_resubscribe' }>['trigger'];
+interface EndedSubscription { readonly trigger: ResubscribeTrigger; readonly reason?: string }
 /** Why a media track is re-subscribed. */
 type ResubscribeCause = 'too_far_behind' | 'publish_done' | 'liveness' | 'migration' | 'refused' | 'namespace_return';
 
@@ -413,7 +431,7 @@ interface MigrationTxn {
 /** Config keys {@link MoqtPlayer.updatePlayback} applies to a running session. */
 const PLAYBACK_KEYS = [
   'targetLatencyMs', 'latencyMode', 'smoothFloorMs', 'smoothCeilingMs',
-  'renderCushionFloorMs', 'renderCushionMaxMs', 'maxCatchUpRate', 'logLevel',
+  'renderCushionFloorMs', 'renderCushionMaxMs', 'maxCatchUpRate', 'logLevel', 'deliveryTimeoutMs', 'analytics',
 ] as const;
 
 /** Playback settings for {@link MoqtPlayer.updatePlayback}; `undefined` restores a key's default. */
@@ -745,6 +763,26 @@ export class MoqtPlayer {
   /** QUIC handshake RTT — used for startup buffer network classification. */
   private _handshakeRttMs: number | undefined;
 
+  /** The transport binding of the current session, when the player created it. */
+  private transportBinding: 'webtransport' | 'quic' | undefined;
+  /** Metric Reports the catalog requested. */
+  private analytics: AnalyticsSession | null = null;
+  /** Alias of the last analytics track; each start takes the next. The player publishes no other track. */
+  private analyticsAlias = 0n;
+  /** The media session analytics was started for; set once per session, refused or not. */
+  private analyticsConn: MoqtConnection | null = null;
+  /** The session to the catalog's collector, when it names one. */
+  private analyticsCollector: MoqtConnection | null = null;
+  private reportProbes: ReportProbes | null = null;
+  /** Per-track receive counters for the analytics `inbound-track` sets. */
+  private readonly inboundTracks = new InboundTrackCounters();
+  /** Bytes received per track at the previous report, for the received bitrate. */
+  private readonly inboundRateMarks = new Map<string, { bytes: number; atMs: number }>();
+  /** Frames decoded at each track's previous report, for `framesPerSecond`. */
+  private readonly decodedFrameMarks = new Map<string, { frames: number; atMs: number }>();
+  /** Reporter fields for Metric Reports, resolved once. */
+  private reporterInfoPromise: Promise<ReporterInfo> | null = null;
+
   /**
    * Request ID returned by the catalog SUBSCRIBE.
    * Used to match SUBSCRIBE_OK and identify catalog subscription.
@@ -878,6 +916,17 @@ export class MoqtPlayer {
   private static readonly MAX_RECOVERY_PARKED_EVENTS = 64;
   private static readonly MAX_RECOVERY_PARKED_ALIASES = 64;
   private recoveryAttempted = false;
+  /** The session that sent GOAWAY: it plays on until its replacement takes over, and takes no new requests. */
+  private drainingConn: MoqtConnection | null = null;
+  /** The draining session's media, until the replacement delivers the same tracks. */
+  private bridge: { readonly conn: MoqtConnection; readonly media: SessionBridge } | null = null;
+  /** How long the old session's last group may trail the new session's first. */
+  private static readonly BRIDGE_TAIL_MS = 1_000;
+  /** Routing aliases of bridged tracks, clear of any a relay hands out in practice. */
+  private nextBridgeAlias = 1n << 61n;
+  /** Where a GOAWAY last moved the session; a reconnect alternates between it and the configured URL. */
+  private movedToUrl: string | null = null;
+
   /** Tracks the session played when a migration committed; consumed by resumeMigratedMedia. */
   private migratedMedia: { video: string | undefined; audio: string | undefined } | null = null;
 
@@ -917,6 +966,8 @@ export class MoqtPlayer {
 
   /** Pending catalog-subscribe retry timer; null when none is pending. */
   private catalogSubscribeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Subscribe-only catalog: the wait for a re-sent catalog before fetching the Largest group. */
+  private subscribeCatalogFetchTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Shortest delay before re-issuing a refused catalog SUBSCRIBE. */
   private static readonly CATALOG_SUBSCRIBE_RETRY_MS = 1_000;
@@ -1024,6 +1075,7 @@ export class MoqtPlayer {
     trackName: string;
     mediaType: 'video' | 'audio';
     groupId: bigint;
+    subgroupId: bigint | undefined;
     payload: Uint8Array;
   }> = [];
 
@@ -1175,6 +1227,10 @@ export class MoqtPlayer {
       timeout: ReturnType<typeof setTimeout>;
       /** An open-ended range: cancel what is left once the first object settles it. */
       cancelOnSettle?: boolean;
+      /** Receives each fetched object's payload, in order. */
+      onPayload?: (payload: Uint8Array) => void;
+      /** Takes every object until the stream ends, through one per-call manager. */
+      whole?: { manager: CatalogManager; state: CatalogState | null };
     }
   >();
 
@@ -1260,6 +1316,7 @@ export class MoqtPlayer {
   /** Release a request's routing only on the session that created it. */
   private retireMediaSubscription(requestId: bigint, conn: MoqtConnection) {
     if (conn !== this.connection) return undefined;
+    this.deliveryTimeoutDue.delete(requestId);
     this.settleParkedOwnership(requestId, null, conn);
     const sub = removeSubscription(requestId, {
       activeSubscriptions: this.activeSubscriptions,
@@ -1593,9 +1650,10 @@ export class MoqtPlayer {
   /**
    * Apply playback settings to the running session in place: the LOC render
    * cushion and smooth policy, catch-up, the MSE target and latency policy,
-   * and the log level. The merged config is validated as at construction; an
-   * invalid one throws and changes nothing. Before pipelines exist the config
-   * alone changes, and they are built from it.
+   * the delivery timeout (REQUEST_UPDATE), the log level, and whether analytics
+   * reports go out. The merged config is validated as at construction; an invalid
+   * one throws and changes nothing. Before pipelines exist the config alone
+   * changes, and they are built from it.
    */
   updatePlayback(settings: PlaybackSettings): void {
     const merged: Record<string, unknown> = { ...this.config };
@@ -1619,6 +1677,9 @@ export class MoqtPlayer {
     if (changed('targetLatencyMs', 'maxCatchUpRate')) {
       this.syncController?.setCatchUp(next.targetLatencyMs, next.maxCatchUpRate);
     }
+    if (changed('deliveryTimeoutMs')) {
+      for (const requestId of [...this.activeSubscriptions.keys()]) this.applyDeliveryTimeout(requestId);
+    }
     const targetMs = next.targetLatencyMs ?? this.catalogTargetLatencyMs ?? undefined;
     if (changed('targetLatencyMs', 'latencyMode', 'smoothFloorMs', 'smoothCeilingMs',
       'renderCushionFloorMs', 'renderCushionMaxMs') && this.applyLocPlayout) {
@@ -1641,6 +1702,10 @@ export class MoqtPlayer {
       this.audioRepair = null;
       this.audioRepairAlias = null;
       this.audioPipeline?.setMinGapTimeoutUs(0);
+    }
+    if ((prev.analytics === false) !== (next.analytics === false)) {
+      if (next.analytics === false) this.stopAnalytics();
+      else if (this._catalogState) this.maybeStartAnalytics(this._catalogState);
     }
   }
 
@@ -1920,7 +1985,7 @@ export class MoqtPlayer {
     const target = this._catalogState.tracks.find((t: CatalogTrack) => t.name === trackName && t.role === 'audio');
     if (!target) throw new Error(`Unknown audio track: "${trackName}"`);
     if (!isTrackPackagingSupported(target)) {
-      throw new Error(`Cannot switch to "${trackName}": unsupported locmafVersion "${target.locmafVersion ?? ''}" (LOCMAF §5)`);
+      throw new Error(`Cannot switch to "${trackName}": unsupported LOCMAF version "${locmafVersionOf(target) ?? ''}" (LOCMAF §5)`);
     }
     if (target.packaging === 'locmaf') {
       throw new Error(`Cannot switch to "${trackName}": audio track switching is not supported for LOCMAF yet`);
@@ -1969,7 +2034,7 @@ export class MoqtPlayer {
       this.log.warn('[AUDIO-SWITCH] "%s" delivered nothing in %dms — abandoning the switch', trackName, SWITCH_NO_DATA_TIMEOUT_MS);
       this.abortPendingAudioSwitch(sw, new Error(`no media from "${trackName}" within ${SWITCH_NO_DATA_TIMEOUT_MS} ms`));
     }, SWITCH_NO_DATA_TIMEOUT_MS);
-    const subscribeOptions = buildSubscribeOptions(this.config) ?? defaultMediaSubscriptionFilter(target.isLive === true);
+    const subscribeOptions = this.mediaSubscribeOptions(target.isLive === true);
     this.log.info('[AUDIO-SWITCH] start: "%s" → "%s" (%s)', oldTrackName, trackName, reason);
     try {
       sw.newRequestId = await this.subscribeReplacementTrack(
@@ -2249,6 +2314,7 @@ export class MoqtPlayer {
     if (obj.kind === 'data') {
       const bytes = obj.payload ? obj.payload.byteLength : 0;
       this._stats.recordMediaObject(bytes);
+      this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
       this.recordDeliverySpans(obj);
       if (mediaType === 'video' || mediaType === 'audio') {
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
@@ -2330,7 +2396,8 @@ export class MoqtPlayer {
     // Make-before-break: stage the new track's chunks until a sync chunk, as for CMAF.
     if (this.pendingVideoSwitch && mediaType === 'video'
         && trackName === this.pendingVideoSwitch.newTrackName) {
-      this.cmafSwitchStagingBuffer.push({ trackName, mediaType, groupId, payload: decoded.bytes });
+      this.cmafSwitchStagingBuffer.push({ trackName, mediaType, groupId,
+        subgroupId: obj.subgroupId === undefined ? undefined : BigInt(obj.subgroupId), payload: decoded.bytes });
       if (this.switchStagingTimeout === null) {
         const stagingFor = this.pendingVideoSwitch;
         this.switchStagingTimeout = setTimeout(() => {
@@ -2471,6 +2538,8 @@ export class MoqtPlayer {
     this._catalogState = state;
     if (this.qualityController?.updateCatalog(state)) this.syncBufferAbrController();
     this.emitter.emit('catalog_updated', { type: 'catalog_updated', catalog: state });
+    // A later catalog, or the first one on a migrated session, can ask for analytics.
+    this.maybeStartAnalytics(state);
     const sw = this.pendingVideoSwitch;
     if (sw && !this.switchInProgress && !state.tracks.some(t => t.role === 'video' && t.name === sw.newTrackName)) {
       this.abortPendingVideoSwitch(sw, new Error(`the catalog removed "${sw.newTrackName}"`));
@@ -2842,7 +2911,7 @@ export class MoqtPlayer {
     });
   }
 
-  /** The track's LOCMAF decoder, created from its CMAF Header on first use. */
+  /** The track's LOCMAF decoder, created from its CMAF Header and catalog version on first use. */
   private locmafDecoderFor(mediaType: 'video' | 'audio' | 'eventtimeline', trackName: string, trackAlias: bigint): LocmafTrackDecoder | null {
     const existing = this.locmafDecoders.get(trackName);
     if (existing) return existing;
@@ -2855,8 +2924,16 @@ export class MoqtPlayer {
       }
       return null;
     }
+    const version = locmafVersionOf(this._catalogState?.tracks.find((t: CatalogTrack) => t.name === trackName) ?? { packaging: 'locmaf' });
+    if (!isSupportedLocmafVersion(version)) {
+      if (!this.locmafWarned.has(`version:${trackName}`)) {
+        this.locmafWarned.add(`version:${trackName}`);
+        this.log.warn('[LOCMAF] "%s" (%s): unsupported LOCMAF version "%s" — dropping objects', trackName, mediaType, version ?? '');
+      }
+      return null;
+    }
     try {
-      const decoder = new LocmafTrackDecoder(init);
+      const decoder = new LocmafTrackDecoder(init, version);
       this.locmafDecoders.set(trackName, decoder);
       this.locmafDecoderInit.set(trackName, init);
       return decoder;
@@ -3145,10 +3222,10 @@ export class MoqtPlayer {
     if (!targetTrack) {
       throw new Error(`Unknown video track: "${trackName}"`);
     }
-    // LOCMAF §5: a receiver MUST NOT subscribe to a locmafVersion it does not support.
+    // LOCMAF §5: a receiver MUST NOT subscribe to a LOCMAF version it does not support.
     if (!isTrackPackagingSupported(targetTrack)) {
       throw new Error(
-        `Cannot switch to "${trackName}": unsupported locmafVersion "${targetTrack.locmafVersion ?? ''}" (LOCMAF §5)`,
+        `Cannot switch to "${trackName}": unsupported LOCMAF version "${locmafVersionOf(targetTrack) ?? ''}" (LOCMAF §5)`,
       );
     }
     if (!this.undecodableVideoTracks.has(trackName) && this.config.canDecodeVideo
@@ -3270,17 +3347,16 @@ export class MoqtPlayer {
     const currentGroup = this.videoPipeline?.currentGroupId ?? -1n;
     const isLive = targetTrack?.isLive === true;
     const nextGroup = currentGroup >= 0n && !(viewChange && isLive) ? currentGroup + 1n : undefined;
-    const configured = buildSubscribeOptions(this.config);
     const subscribeOptions = nextGroup !== undefined
       ? {
-          ...(configured?.subscriberPriority !== undefined ? { subscriberPriority: configured.subscriberPriority } : {}),
+          ...this.mediaSubscribeOptions(isLive),
           subscriptionFilter: {
             type: 'AbsoluteStart' as const,
             startGroup: varint(nextGroup),
             startObject: varint(0n),
           },
         }
-      : (configured ?? defaultMediaSubscriptionFilter(isLive));
+      : this.mediaSubscribeOptions(isLive);
     this.log.info('[SWITCH] subscribing at group=%s (current=%s)', nextGroup ?? 'latest', currentGroup);
     // Determine packaging from catalog
     const packaging: TrackPackaging = mediaTrackPackaging(targetTrack.packaging);
@@ -3551,8 +3627,8 @@ export class MoqtPlayer {
     this.locmafHealth.delete(sw.oldTrackName);
     const cmafStaged = this.cmafSwitchStagingBuffer;
     this.cmafSwitchStagingBuffer = [];
-    for (const { trackName: stagedTrack, mediaType: stagedMt, groupId, payload } of cmafStaged) {
-      this.cmafAssembler?.push(stagedMt, stagedTrack, groupId, payload);
+    for (const { trackName: stagedTrack, mediaType: stagedMt, groupId, subgroupId, payload } of cmafStaged) {
+      this.cmafAssembler?.push(stagedMt, stagedTrack, groupId, payload, subgroupId);
     }
     if (cmafStaged.length > 0) {
       this.log.info('[SWITCH] CMAF flush: "%s" → "%s" (staged=%d)',
@@ -3646,6 +3722,10 @@ export class MoqtPlayer {
       ));
     }
     if (sw.programLeg) this.settleProgramLeg('video', false);
+    // The old subscription may have ended meanwhile: subscribe to its track again.
+    if (!this._destroyed && this.activeTrackName('video') === undefined) {
+      this.scheduleResubscribe(sw.oldTrackName, 'too_far_behind');
+    }
   }
 
   /** Clear the staging and no-data timeouts of the pending video switch. */
@@ -3809,6 +3889,7 @@ export class MoqtPlayer {
       if (obj.kind === 'data') {
         const bytes = obj.payload ? obj.payload.byteLength : 0;
         this._stats.recordMediaObject(bytes);
+        this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
         this.recordDeliverySpans(obj);
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
         if (mediaType === 'video' && bytes > 0) this.observeVideoPayload(trackName, bytes);
@@ -3879,6 +3960,7 @@ export class MoqtPlayer {
       if (obj.kind === 'data') {
         const bytes = obj.payload ? obj.payload.byteLength : 0;
         this._stats.recordMediaObject(bytes);
+        this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
         this.recordDeliverySpans(obj);
         if (mediaType === 'video' || mediaType === 'audio') {
           this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
@@ -3970,6 +4052,7 @@ export class MoqtPlayer {
           trackName,
           mediaType,
           groupId: BigInt(obj.groupId),
+          subgroupId: obj.subgroupId === undefined ? undefined : BigInt(obj.subgroupId),
           payload: obj.payload,
         });
 
@@ -4149,6 +4232,7 @@ export class MoqtPlayer {
         throw new Error('Player destroyed or connection superseded during transport creation');
       }
       this._handshakeRttMs = transport.handshakeRttMs;
+      this.transportBinding = transport.kind ?? 'webtransport';
       if (this._handshakeRttMs !== undefined) {
         const classification = this._handshakeRttMs < 1 ? 'LAN (2 frames)'
           : this._handshakeRttMs < 5 ? 'near-LAN (3 frames)'
@@ -4275,7 +4359,6 @@ export class MoqtPlayer {
       });
 
       // Subscribe to catalog + pre-known media tracks in parallel
-      const subscribeOptions = buildSubscribeOptions(this.config);
       const promises: Promise<void>[] = [];
 
       promises.push(this.subscribeCatalog(conn));
@@ -4293,7 +4376,7 @@ export class MoqtPlayer {
           const intent = this.hooks.beforeSubscribe.run({ trackName: track.name, mediaType });
           if (!intent) return;
           this._mediaSubsExpected++;
-          const knownTrackOptions = subscribeOptions ?? defaultMediaSubscriptionFilter(true);
+          const knownTrackOptions = this.mediaSubscribeOptions(true);
           // Pre-send ownership (§9.10): register inside onRequestId so a
           // zero-latency SUBSCRIBE_OK can never beat the registration; adapters
           // that don't invoke the callback fall back to post-await.
@@ -4320,7 +4403,7 @@ export class MoqtPlayer {
           try {
             const reqId = await conn.subscribe(
               nsBytes, this.enc.encode(track.name),
-              { ...(knownTrackOptions ?? {}), onRequestId: (id: bigint) => { knownRegisteredId = id; registerKnownSub(id); } } as never,
+              { ...knownTrackOptions, onRequestId: (id: bigint) => { knownRegisteredId = id; registerKnownSub(id); } } as never,
             );
             if (this._destroyed || this.isTerminalState() || this.connection !== conn) {
               if (knownRegisteredId === null) void conn.unsubscribe(varint(BigInt(reqId))).catch(() => { /* best effort */ });
@@ -4407,6 +4490,43 @@ export class MoqtPlayer {
       if (this.catalogTrackAlias === null) this.pendingAliasBinds.add(BigInt(reqId));
     }
     coord?.start();
+  }
+
+  /** Subscribe-only catalog: how long to wait for a re-sent catalog before fetching it. */
+  private static readonly SUBSCRIBE_CATALOG_FETCH_MS = 1_500;
+
+  /**
+   * A subscription never delivers the catalog published before it, so a
+   * subscribe-only player waits on the publisher re-sending it, which a
+   * publisher serving late joiners by FETCH never does. When nothing has
+   * arrived shortly after a SUBSCRIBE_OK that names a Largest Location, fetch
+   * that group up to the Largest Location once; a refused or failed FETCH
+   * leaves the wait as it was.
+   */
+  private scheduleSubscribeCatalogFetch(conn: MoqtConnection, largest: { group: bigint; object: bigint }): void {
+    if (this.catalogReceived || this.subscribeCatalogFetchTimer !== null) return;
+    const gen = this.bootstrapGeneration;
+    const live = (): boolean => !this._destroyed && !this.isTerminalState() && this.connection === conn
+      && gen === this.bootstrapGeneration && !this.catalogReceived && !this.catalogQuarantinedConns.has(conn);
+    this.subscribeCatalogFetchTimer = setTimeout(() => {
+      this.subscribeCatalogFetchTimer = null;
+      if (!live()) return;
+      const { group, object } = largest;
+      this.log.info('[catalog] nothing on the subscription %d ms after SUBSCRIBE_OK: fetching %s/0..%s',
+        MoqtPlayer.SUBSCRIBE_CATALOG_FETCH_MS, String(group), String(object));
+      const payloads: Uint8Array[] = [];
+      this.issueCatalogFetch({ group, endObject: object }, { onPayload: (p) => payloads.push(p), whole: true }).then(() => {
+        if (!live() || payloads.length === 0) return;
+        // Applied in order through the player's own catalog state, so later objects on the subscription build on it.
+        let state: CatalogState | null = null;
+        for (const p of payloads) state = this.catalogManager!.processCatalogObject(p);
+        this.onCatalogBootstrapReady(state!);
+      }, (err: unknown) => {
+        if (!live()) return;
+        this.log.info('[catalog] fetch of group %s failed (%s): waiting for the catalog on the subscription',
+          String(group), err instanceof Error ? err.message : String(err));
+      });
+    }, MoqtPlayer.SUBSCRIBE_CATALOG_FETCH_MS);
   }
 
   /** Bounds TRACK_STATUS before fetch-only retrieval falls back to the open-ended FETCH. */
@@ -4604,6 +4724,10 @@ export class MoqtPlayer {
       clearTimeout(this.catalogSubscribeRetryTimer);
       this.catalogSubscribeRetryTimer = null;
     }
+    if (this.subscribeCatalogFetchTimer !== null) {
+      clearTimeout(this.subscribeCatalogFetchTimer);
+      this.subscribeCatalogFetchTimer = null;
+    }
     this.catalogBootstrapCoord?.abort();
     this.catalogBootstrapCoord = null;
   }
@@ -4633,6 +4757,7 @@ export class MoqtPlayer {
     this.playbackIntent = true;
     this.mediaSource?.setPlaybackIntent?.(true);
     this._stats.recordPlayStart();
+    this._stats.recordResume();
 
     // Resuming from pause on a live stream: the media position has moved on.
     // Reset pipeline state so the first arriving group is accepted cleanly
@@ -4679,9 +4804,12 @@ export class MoqtPlayer {
     this.playbackIntent = false;
     this.mediaSource?.setPlaybackIntent?.(false);
     this._stats.recordPlayStop();
+    this._stats.recordPause();
+    this.reportProbes?.renderIntervals.interrupt();
     this.stopTicking();
     this.clearStallPark();
     this.clearRaiseHold();
+    this.endBridge();
 
     // Flush pre-scheduled audio and queued video frames immediately
     this.commandDispatcher?.flush();
@@ -4701,6 +4829,53 @@ export class MoqtPlayer {
    */
   private isSubscriptionEstablished(requestId: bigint): boolean {
     return !this.pendingMediaSubs.has(requestId);
+  }
+
+  /**
+   * SUBSCRIBE options for a media track: the configured ones over the default start.
+   * A draft-22 fill would lose the objects already older than the delivery timeout,
+   * so that is left out and set once the fill is in ({@link applyDeliveryTimeout}).
+   */
+  private mediaSubscribeOptions(isLive: boolean, fill = false) {
+    const options = { ...defaultMediaSubscriptionFilter(isLive), ...buildSubscribeOptions(this.config) };
+    if (!fill) return options;
+    const { deliveryTimeout: _later, ...rest } = options;
+    return { ...rest, fill: CURRENT_GROUP_FILL };
+  }
+
+  /** Media subscriptions whose delivery timeout still has to be brought to the configured one. */
+  private readonly deliveryTimeoutDue = new Set<bigint>();
+  /** The session that refused a delivery timeout in REQUEST_UPDATE: later ones go in SUBSCRIBE only. */
+  private deliveryTimeoutRefusedBy: MoqtConnection | null = null;
+  /** A fill that never ends does not hold the delivery timeout back longer than this. */
+  private static readonly FILL_WAIT_MS = 5_000;
+
+  /** REQUEST_UPDATE a subscription to the configured delivery timeout (0: none), once it is accepted and its fill is in. */
+  private applyDeliveryTimeout(requestId: bigint, fillDone = false): void {
+    const conn = this.connection;
+    const sub = this.activeSubscriptions.get(requestId);
+    if (!conn || !sub || (sub.mediaType !== 'video' && sub.mediaType !== 'audio')) return;
+    if ([...this.initTrackRequestIds.values()].includes(requestId)) return;
+    this.deliveryTimeoutDue.add(requestId);
+    if (!this.isSubscriptionEstablished(requestId)) return;
+    // A fill runs under its subscription's request ID.
+    if (!fillDone && this.activeFetches.has(requestId)) {
+      setTimeout(() => {
+        if (this.connection === conn && this.deliveryTimeoutDue.has(requestId)) this.applyDeliveryTimeout(requestId, true);
+      }, MoqtPlayer.FILL_WAIT_MS);
+      return;
+    }
+    this.deliveryTimeoutDue.delete(requestId);
+    if (this.deliveryTimeoutRefusedBy === conn) return;
+    const ms = this.config.deliveryTimeoutMs ?? 0;
+    conn.requestUpdate(varint(requestId), { objectDeliveryTimeout: varint(BigInt(ms)) }).then(() => {
+      this.log.info('Delivery timeout %d ms on "%s" reqId=%s', ms, sub.trackName, requestId);
+    }).catch((err: unknown) => {
+      if (this.connection !== conn || !this.activeSubscriptions.has(requestId)) return;
+      this.deliveryTimeoutRefusedBy = conn;
+      this.log.warn('REQUEST_UPDATE delivery timeout %d ms refused for "%s": %s', ms, sub.trackName,
+        err instanceof Error ? err.message : String(err));
+    });
   }
 
   /**
@@ -4962,7 +5137,7 @@ export class MoqtPlayer {
         txn.catalogDrainPending = false;
         this.deliverCatalogDrained();
       }
-      await this.retireMigratedSession(oldConnection);
+      if (this.bridge?.conn !== oldConnection) await this.retireMigratedSession(oldConnection);
     } finally {
       if (this.currentMigration === txn) this.currentMigration = null;
     }
@@ -5127,6 +5302,8 @@ export class MoqtPlayer {
     this.pendingProgramSwitch = null;
     // Media subscriptions die with the old session; resumeMigratedMedia re-makes
     // them once the new session's catalog arrives.
+    this.endBridge();
+    this.startBridge();
     this.migratedMedia = this.retireSessionMedia();
     this.connection = newConnection;
     if (this.subscriptionManager) this.subscriptionManager.draftVersion = newConnection.draftVersion;
@@ -5169,6 +5346,75 @@ export class MoqtPlayer {
     if (this.resolvedCatalogMode(newConnection) === 'joining-fetch') {
       this.createCatalogBootstrap(newConnection).start();
     }
+  }
+
+  /** Keep the draining session's playing tracks going beside its replacement. */
+  private startBridge(): void {
+    const conn = this.connection;
+    const manager = this.subscriptionManager;
+    if (!conn || !manager || conn !== this.drainingConn || this.stateMachine.state !== PlayerState.PLAYING) return;
+    const tracks = new Map<bigint, BridgedTrack>();
+    for (const mediaType of ['video', 'audio'] as const) {
+      const trackName = this.activeTrackName(mediaType);
+      for (const [requestId, sub] of this.activeSubscriptions) {
+        if (sub.mediaType !== mediaType || sub.trackName !== trackName || sub.trackAlias === null) continue;
+        const routeAlias = this.nextBridgeAlias++;
+        manager.registerAlias(sub.trackAlias, routeAlias);
+        const last = this.inboundTracks.snapshot(trackName)?.largestLocation.group;
+        tracks.set(sub.trackAlias, {
+          trackName, mediaType, routeAlias, requestId, lastGroup: last === undefined ? null : BigInt(last),
+        });
+      }
+    }
+    if (tracks.size === 0) return;
+    this.bridge = { conn, media: new SessionBridge(tracks) };
+    this.log.info('Draining session plays on until the new one delivers %s',
+      [...tracks.values()].map((t) => `"${t.trackName}"`).join(', '));
+  }
+
+  /** The draining session is no longer needed: unsubscribe and close it. */
+  private endBridge(): void {
+    const b = this.bridge;
+    if (!b) return;
+    this.bridge = null;
+    for (const t of b.media.tracks) {
+      this.subscriptionManager?.unregisterTrack(t.routeAlias);
+      void b.conn.unsubscribe(varint(t.requestId)).catch(() => { /* already gone */ });
+    }
+    this.log.info('Draining session retired');
+    void this.retireMigratedSession(b.conn);
+  }
+
+  /** Route an object of the draining session; true when `conn` is that session. */
+  private routeBridged(streamId: bigint, obj: MoqtObject, conn: MoqtConnection): boolean {
+    const b = this.bridge;
+    if (b?.conn !== conn) return false;
+    const alias = b.media.fromOld(BigInt(obj.trackAlias), BigInt(obj.groupId));
+    if (alias !== null) {
+      void this.subscriptionManager?.routeObject(streamId, { ...obj, trackAlias: varint(alias) }, conn.draftVersion, conn);
+    } else if (b.media.done) {
+      this.endBridge();
+    }
+    return true;
+  }
+
+  /** Whether an object of the current session is to be played, or the draining one still covers its group. */
+  private admitBeside(obj: MoqtObject): boolean {
+    const b = this.bridge;
+    const trackName = b ? this.subscriptionManager?.getTrackName(BigInt(obj.trackAlias)) : undefined;
+    if (!b || trackName === undefined) return true;
+    const first = !b.media.started(trackName);
+    const verdict = b.media.fromNew(trackName, BigInt(obj.groupId));
+    if (first && b.media.carries(trackName)) {
+      this.log.info('"%s" taken over at group %s%s', trackName, obj.groupId,
+        verdict === 'restart' ? ' (numbered differently: starting over)' : '');
+      if (verdict === 'restart') this.resetForResubscribe(trackName);
+      setTimeout(() => {
+        b.media.finish(trackName);
+        if (this.bridge === b && b.media.done) this.endBridge();
+      }, MoqtPlayer.BRIDGE_TAIL_MS);
+    }
+    return verdict !== 'drop';
   }
 
   /**
@@ -5224,6 +5470,7 @@ export class MoqtPlayer {
       ));
       return;
     }
+    this.movedToUrl = uri === this.config.url ? null : uri;
     const newConnection = this.config.createConnection();
     this.migrateToUrl(newConnection, uri).catch((err) => {
       this.emitError(createPlayerError(
@@ -5396,6 +5643,7 @@ export class MoqtPlayer {
         // are needed and the fetch bookkeeping ends with it. Only the
         // BOOTSTRAP path below needs the terminal to be a peer FIN.
         this.activeFetches.delete(fetchReqId);
+        if (this.deliveryTimeoutDue.has(fetchReqId)) this.applyDeliveryTimeout(fetchReqId);
       }
     }
   }
@@ -5469,6 +5717,13 @@ export class MoqtPlayer {
     descending?: boolean;
     timeoutMs?: number;
   }): Promise<CatalogState> {
+    return this.issueCatalogFetch(opts);
+  }
+
+  private async issueCatalogFetch(
+    opts?: { group?: bigint; object?: bigint; endGroup?: bigint; endObject?: bigint; descending?: boolean; timeoutMs?: number },
+    sink?: { onPayload: (payload: Uint8Array) => void; whole?: boolean },
+  ): Promise<CatalogState> {
     if (!this.connection) throw new Error('Player not loaded');
     const group = opts?.group ?? 0n;
     const object = opts?.object ?? 0n;
@@ -5481,7 +5736,7 @@ export class MoqtPlayer {
       startGroup: varint(group),
       startObject: varint(object),
       endGroup: varint(endGroup),
-      endObject: varint(object),
+      endObject: varint(opts?.endObject ?? object),
       ...(opts?.descending ? { groupOrder: varint(0x2n) } : {}),
     };
 
@@ -5503,7 +5758,12 @@ export class MoqtPlayer {
           this.connection?.fetchCancel(varint(id)).catch(() => { /* ignore */ });
           pending.reject(new Error(`fetchCatalog timed out after ${timeoutMs}ms`));
         }, timeoutMs);
-        this.pendingCatalogFetches.set(id, { resolve, reject, timeout, ...(endGroup > group ? { cancelOnSettle: true } : {}) });
+        this.pendingCatalogFetches.set(id, {
+          resolve, reject, timeout,
+          ...(endGroup > group ? { cancelOnSettle: true } : {}),
+          ...(sink ? { onPayload: sink.onPayload } : {}),
+          ...(sink?.whole ? { whole: { manager: new CatalogManager(namespaceDisplay(this.config.namespace)), state: null } } : {}),
+        });
       };
       void (async () => {
         try {
@@ -5532,6 +5792,17 @@ export class MoqtPlayer {
   private handleCatalogFetchObject(reqId: bigint, obj: MoqtObject): void {
     const pending = this.pendingCatalogFetches.get(reqId);
     if (!pending) return;
+    if (pending.whole) {
+      // Settled when the fetch stream ends.
+      if (obj.kind === 'gap' || !obj.payload || obj.payload.byteLength === 0) return;
+      try {
+        pending.whole.state = pending.whole.manager.processCatalogObject(obj.payload);
+        pending.onPayload?.(obj.payload);
+      } catch (err) {
+        this.settleCatalogFetch(reqId, { ok: false, error: err instanceof Error ? err : new Error(String(err)) });
+      }
+      return;
+    }
     if (obj.kind === 'gap') {
       this.settleCatalogFetch(reqId, {
         ok: false,
@@ -5550,6 +5821,7 @@ export class MoqtPlayer {
       // Fresh per-call manager — doesn't read or mutate this.catalogManager.
       const oneShot = new CatalogManager(namespaceDisplay(this.config.namespace));
       const state = oneShot.processCatalogObject(obj.payload);
+      pending.onPayload?.(obj.payload);
       this.settleCatalogFetch(reqId, { ok: true, state });
     } catch (err) {
       this.settleCatalogFetch(reqId, {
@@ -5967,6 +6239,233 @@ export class MoqtPlayer {
     return { location, kind: 'payload', payload: obj.payload };
   }
 
+  /**
+   * Publish Metric Reports on the current session when the catalog asks for them and
+   * `config.analytics` allows it.
+   * @see draft-marzot-moq-analytics, Catalog-Directed Delivery
+   */
+  private maybeStartAnalytics(catalog: CatalogState): void {
+    const conn = this.connection;
+    if (this.config.analytics === false || !conn) return;
+    if (this.analyticsConn === conn) return;
+    const namespace = typeof this.config.namespace === 'string' ? this.config.namespace : this.config.namespace.join('/');
+    const request = findAnalyticsRequest(catalog.publishTracks, namespace);
+    if (!request) return;
+    this.stopAnalytics();
+    this.analyticsConn = conn;
+    if (request.connectionURI !== undefined) {
+      void this.startCollectorAnalytics(request, conn);
+      return;
+    }
+    this.startAnalyticsOn(conn, request, conn);
+  }
+
+  /** Report the media session's metric sets on `publishConn`. */
+  private startAnalyticsOn(publishConn: MoqtConnection, request: AnalyticsRequest, mediaConn: MoqtConnection): void {
+    this.stopReportProbes();
+    const probes: ReportProbes = {
+      lost: new LostPackets(),
+      renderIntervals: new RenderIntervals(),
+      environment: request.metricSets?.includes('environment') ? new EnvironmentMonitor(request.intervalMs) : null,
+    };
+    this.reportProbes = probes;
+    const session = new AnalyticsSession(publishConn, request, {
+      role: 'subscriber',
+      trackAlias: ++this.analyticsAlias,
+      reporter: this.analyticsReporterInfo(),
+      log: this.log,
+      collect: (now) => this.collectMetricSets(now, mediaConn, probes),
+    });
+    this.analytics = session;
+    // A relay that holds the track at Forward State 0 resumes it with a REQUEST_UPDATE, whose answer carries this.
+    publishConn.setLargestLocationProvider?.((requestId) => this.analytics?.largestLocation(requestId) ?? null);
+    this.log.info('Analytics: reporting %s every %d ms as %s%s',
+      (request.metricSets ?? ['all sets']).join(', '), request.intervalMs, session.reporterId,
+      request.connectionURI !== undefined ? ` to ${request.connectionURI}` : '');
+    void session.start();
+  }
+
+  /**
+   * Dial the catalog's collector, when local policy allows it, and report there.
+   * @see draft-ietf-moq-msf-02 §5.2.37, §13.6
+   */
+  private async startCollectorAnalytics(request: AnalyticsRequest, mediaConn: MoqtConnection): Promise<void> {
+    const uri = request.connectionURI!;
+    const allowed = this.config.analyticsCollectorAllowed ?? ((u: string) => sameHostCollector(u, this.config.url));
+    if (!allowed(uri)) {
+      this.log.warn('Analytics: not reporting to collector %s: not allowed by analyticsCollectorAllowed', uri);
+      return;
+    }
+    const createTransport = this.config.createTransport;
+    if (!createTransport) {
+      this.log.warn('Analytics: cannot reach collector %s without createTransport', uri);
+      return;
+    }
+    const stale = (): boolean => this._destroyed || this.analyticsConn !== mediaConn;
+    const tokens = collectorTokens(request.authInfo);
+    let collector: MoqtConnection;
+    try {
+      collector = this.config.createConnection ? this.config.createConnection() : this.createDefaultConnection();
+      const transport = await createTransport(uri);
+      if (stale()) {
+        transport.close();
+        return;
+      }
+      await collector.connect(transport, {
+        maxRequestId: varint(16),
+        ...(tokens.length > 0 ? { authorization: { relayUrl: uri, getTokens: () => tokens } } : {}),
+      });
+    } catch (err) {
+      this.log.warn('Analytics: collector %s unreachable: %s', uri, err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (stale()) {
+      void collector.close();
+      return;
+    }
+    collector.onMessage = (msg) => { this.analytics?.onControlMessage(msg); };
+    collector.onError = (err) => { this.log.warn('Analytics: collector %s: %s', uri, err.message); };
+    collector.onClose = () => {
+      if (this.analyticsCollector !== collector) return;
+      this.log.info('Analytics: collector session to %s closed', uri);
+      const session = this.analytics;
+      this.analytics = null;
+      this.analyticsCollector = null;
+      this.stopReportProbes();
+      void session?.stop();
+    };
+    this.analyticsCollector = collector;
+    this.startAnalyticsOn(collector, request, mediaConn);
+  }
+
+  private stopAnalytics(): void {
+    const session = this.analytics;
+    const collector = this.analyticsCollector;
+    this.analytics = null;
+    this.analyticsConn = null;
+    this.analyticsCollector = null;
+    this.stopReportProbes();
+    void session?.stop().finally(() => { void collector?.close(); });
+  }
+
+  private stopReportProbes(): void {
+    this.reportProbes?.renderIntervals.stop();
+    this.reportProbes?.environment?.stop();
+    this.reportProbes = null;
+  }
+
+  /** Detected client fields, with the application's userId, client and location over them. */
+  private analyticsReporterInfo(): Promise<ReporterInfo> {
+    if (!this.reporterInfoPromise) {
+      const cfg = this.config.analyticsReporter;
+      const detected = cfg?.detectClient === false ? Promise.resolve({}) : detectClient().catch(() => ({}));
+      this.reporterInfoPromise = detected.then((client) => ({
+        ...(cfg?.userId !== undefined ? { userId: cfg.userId } : {}),
+        client: { ...client, ...cfg?.client },
+        ...(cfg?.location !== undefined ? { location: cfg.location } : {}),
+      }));
+    }
+    return this.reporterInfoPromise;
+  }
+
+  /** The player's metric sets: session, transport, inbound tracks and media, playback, and environment when asked for. */
+  private async collectMetricSets(now: number, conn: MoqtConnection, probes: ReportProbes): Promise<MetricSet[]> {
+    const transport = await conn.getTransportStats();
+    const stats = this.stats;
+    const sets: MetricSet[] = [
+      sessionSet('S1', now, {
+        ...(transport ? { transportId: 'T1' } : {}),
+        draftVersion: conn.draftVersion,
+        ...(this.transportBinding !== undefined ? { binding: this.transportBinding } : {}),
+        state: 'established',
+        setupTimeMs: stats.ttffBreakdown?.setupCompleteMs ?? null,
+        sessionUid: conn.sessionUid,
+      }),
+    ];
+    if (transport) sets.push(transportSet('T1', 'S1', now, transport, probes.lost));
+
+    const playing: Array<{ name: string; kind: 'video' | 'audio' }> = [];
+    if (this.currentVideoTrack !== undefined) playing.push({ name: this.currentVideoTrack, kind: 'video' });
+    if (this.currentAudioTrack !== undefined) playing.push({ name: this.currentAudioTrack, kind: 'audio' });
+    const catalogTrack = (name: string): CatalogTrack | undefined => this._catalogState?.tracks.find((t) => t.name === name);
+    for (const name of this.inboundTracks.trackNames()) {
+      const snap = this.inboundTracks.snapshot(name)!;
+      const trackNamespace = catalogTrack(name)?.namespace;
+      sets.push(metricSet('inbound-track', `IT:${name}`, now, {
+        ...(trackNamespace !== undefined ? { namespace: trackNamespace.split('/') } : {}),
+        trackName: name,
+        sessionId: 'S1',
+        ...snap,
+      }));
+      const bitrate = bitrateSince(this.inboundRateMarks.get(name), snap.bytesReceived, now);
+      this.inboundRateMarks.set(name, { bytes: snap.bytesReceived, atMs: now });
+      const kind = playing.find((p) => p.name === name)?.kind;
+      if (kind === undefined) continue;
+      const video = kind === 'video';
+      const mse = this.usesMse(catalogTrack(name)?.packaging);
+      // MSE decodes inside the media element, so its frame counts come from there.
+      const quality = video && mse ? this.mediaSource?.getPlaybackQuality?.() ?? null : undefined;
+      const framesDecoded = !video ? undefined : quality !== undefined ? quality?.totalFrames : stats.framesDecoded;
+      const framesPerSecond = framesPerSecondSince(this.decodedFrameMarks.get(name), framesDecoded, now);
+      if (framesDecoded != null) this.decodedFrameMarks.set(name, { frames: framesDecoded, atMs: now });
+      sets.push(inboundMediaSet({
+        name,
+        kind,
+        mse,
+        codec: catalogTrack(name)?.codec ?? (video ? stats.currentVideoCodec : stats.currentAudioCodec),
+        bitrate,
+        objectsReceived: snap.objectsReceived,
+        framesDecoded,
+        framesDropped: quality !== undefined ? quality?.droppedFrames : stats.framesDropped,
+        keyFramesDecoded: stats.keyFramesDecoded,
+        framesPerSecond,
+        jitterMs: mse ? null : (video ? this.videoPipeline : this.audioPipeline)?.arrivalJitterMs ?? null,
+        width: stats.currentResolution?.width,
+        height: stats.currentResolution?.height,
+        decodeQueue: this.commandDispatcher?.decodeQueue(kind),
+        renderInterval: video ? probes.renderIntervals.snapshot(name) : undefined,
+      }, now));
+    }
+
+    const ms = this.mediaSource;
+    const mseVideoAheadMs = ms && 'getBufferAheadMsByKind' in ms
+      ? (ms as { getBufferAheadMsByKind: () => { video: number | null } }).getBufferAheadMsByKind().video : null;
+    // LOC video waits in the renderer's queue instead.
+    const videoAheadMs = mseVideoAheadMs ?? this.commandDispatcher?.videoQueuedAheadMs ?? null;
+    const videoTrack = this.currentVideoTrack !== undefined ? catalogTrack(this.currentVideoTrack) : undefined;
+    sets.push(metricSet('playback', 'P1', now, {
+      trackIds: playing.filter((p) => this.inboundTracks.snapshot(p.name)).map((p) => `IT:${p.name}`),
+      renderGroup: videoTrack?.renderGroup,
+      state: this.state === 'loading' ? 'startup'
+        : this.state === 'playing' ? (stats.ongoingStallMs > 0 ? 'stalled' : 'playing')
+        : this.state === 'paused' || this.state === 'ended' ? this.state : undefined,
+      startupTime: stats.timeToFirstFrameMs !== null ? stats.timeToFirstFrameMs / 1000 : undefined,
+      bufferLevel: videoAheadMs !== null ? videoAheadMs / 1000 : undefined,
+      targetLatency: stats.targetLatencyMs > 0 ? stats.targetLatencyMs / 1000 : undefined,
+      liveLatency: this.reportedLiveLatency(),
+      stallCount: stats.stallCount,
+      totalStallTime: stats.totalStallDurationMs / 1000,
+      pauseCount: stats.timeToFirstFrameMs !== null ? stats.pauseCount : undefined,
+      totalPauseTime: stats.timeToFirstFrameMs !== null ? stats.totalPauseDurationMs / 1000 : undefined,
+      switches: stats.qualitySwitchCount,
+    }));
+    if (probes.environment) sets.push(probes.environment.sample('E1', now));
+    return sets;
+  }
+
+  /** The host's live latency in seconds; undefined when unmeasured or when the hook throws. */
+  private reportedLiveLatency(): number | undefined {
+    const read = this.config.analyticsLiveLatencyMs;
+    if (!read) return undefined;
+    try {
+      const latencyMs = read();
+      return latencyMs != null && Number.isFinite(latencyMs) ? latencyMs / 1000 : undefined;
+    } catch (err) {
+      this.log.debug('Analytics: analyticsLiveLatencyMs threw: %s', err instanceof Error ? err.message : String(err));
+      return undefined;
+    }
+  }
+
   /** Readiness: today's first-catalog block, run once with the converged state. */
   /** Announce the catalog. A throwing listener is logged: it must not skip the media subscribe that follows. */
   private emitCatalogReceived(catalog: CatalogState): void {
@@ -5989,6 +6488,7 @@ export class MoqtPlayer {
     this.emitCatalogReceived(catalogState);
     if (this._destroyed || this.isTerminalState() || this.connection !== conn || this.bootstrapGeneration !== gen) return;
     this.log.info('Catalog received (bootstrap): %d tracks', catalogState.tracks.length);
+    this.maybeStartAnalytics(catalogState);
     if (this.pipelinesCreated) {
       // Pipelines already exist: media was subscribed from knownTracks, or
       // is re-subscribed here after a migration.
@@ -7324,6 +7824,7 @@ export class MoqtPlayer {
     // Don't trigger ABR while a switch is in flight — give the current
     // switch time to deliver data before deciding to switch again.
     if (this.pendingVideoSwitch || this.switchInProgress || this.videoSwitchStarting) return;
+    if (this.connection === this.drainingConn) return;
 
     const now = this.clock.now();
     const live = this.qualityController.currentVideoTrack?.isLive === true;
@@ -7472,6 +7973,8 @@ export class MoqtPlayer {
     // in-flight transaction sees _destroyed at its next validation and rolls back;
     // detaching + closing the candidate here stops its callbacks and unblocks it.
     this.pendingGoaway = null; // never act on a queued GOAWAY after destruction
+    this.endBridge();
+    this.stopAnalytics();
     if (this.reconnect?.timer) clearTimeout(this.reconnect.timer);
     this.reconnect = null;
     this.follower.destroy();
@@ -7487,6 +7990,7 @@ export class MoqtPlayer {
       try { await txn.conn.close(); } catch { /* candidate transport already gone */ }
     }
     this._stats.recordPlayStop();
+    this._stats.recordResume();
     this.stopTicking();
     // Liveness: quiet destroy — cancel any in-flight restart ladder (it must
     // never emit MEDIA_STARVED for an intentional teardown) and disarm.
@@ -7938,6 +8442,7 @@ export class MoqtPlayer {
         // active session as closed. Only the current connection may do so.
         if (conn !== this.connection) {
           this.log.info('[SESSION] superseded session closed — not affecting the current session');
+          if (this.bridge?.conn === conn) this.endBridge();
           return;
         }
         this.cancelCatalogBootstrap();
@@ -8091,6 +8596,8 @@ export class MoqtPlayer {
         // session's late catalog bytes must never enter the media pipeline.
         if (this.quarantinedCatalogAliases.get(conn) === alias) return;
 
+        if (this.routeBridged(streamId, obj, conn)) return;
+
         // Route media objects first — SubscriptionManager is authoritative.
         // For track switches: data may arrive before SUBSCRIBE_OK (§10.4.2).
         // Unknown aliases get buffered in pendingObjectsByAlias, then replayed
@@ -8098,6 +8605,7 @@ export class MoqtPlayer {
         // At replay time, the new track is registered and onObject fires normally.
         if (this.subscriptionManager?.getMediaType(alias) !== undefined) {
           this.watchdog.fulfill('first_media_object');
+          if (!this.admitBeside(obj)) return;
           // Bind the LOC wire profile AND the malformed-recovery target to THIS
           // connection — a cross-draft migration must not decode a late
           // old-session object with the new profile, nor UNSUBSCRIBE on the new
@@ -8252,7 +8760,8 @@ export class MoqtPlayer {
         const closeMapsAuthoritative = conn === this.connection;
         const catalogReqId = closeMapsAuthoritative ? this.catalogFetchStreams.get(streamId) : undefined;
         if (catalogReqId !== undefined) {
-          this.settleCatalogFetch(catalogReqId, {
+          const whole = this.pendingCatalogFetches.get(catalogReqId)?.whole;
+          this.settleCatalogFetch(catalogReqId, terminal !== 'reset' && whole?.state ? { ok: true, state: whole.state } : {
             ok: false,
             error: new Error(terminal === 'reset'
               ? `fetchCatalog: stream reset (code 0x${error!.toString(16)})`
@@ -8359,6 +8868,7 @@ export class MoqtPlayer {
             this.fetchStreamRequestIds.delete(streamId);
             this.fetchStreamAliases.delete(streamId);
             this.activeFetches.delete(fetchReqId);
+            if (this.deliveryTimeoutDue.has(fetchReqId)) this.applyDeliveryTimeout(fetchReqId);
           }
         }
         if (terminal === 'reset') {
@@ -8525,10 +9035,11 @@ export class MoqtPlayer {
       // §10.3: Datagram objects — convert to MoqtObject for routing
       onDatagram: stageable((datagram) => {
         const alias = BigInt(datagram.trackAlias);
+        const bridged = this.bridge?.conn === conn;
         const datagramMedia = this.subscriptionManager?.getMediaType(alias);
-        if (datagramMedia === undefined || !this.subscriptionManager) return;
+        if ((datagramMedia === undefined && !bridged) || !this.subscriptionManager) return;
         if (datagramMedia === 'audio' || datagramMedia === 'video') this._datagramObjects[datagramMedia]++;
-        if (datagramMedia === 'audio' && datagram.status === undefined) {
+        if (datagramMedia === 'audio' && datagram.status === undefined && !bridged) {
           this.noteAudioDatagram(alias, BigInt(datagram.groupId), BigInt(datagram.objectId));
         }
         this.log.debug('Datagram alias=%s group=%s obj=%s', alias, datagram.groupId, datagram.objectId);
@@ -8553,6 +9064,7 @@ export class MoqtPlayer {
               payload: datagram.payload,
             };
 
+        if (this.routeBridged(0n, obj, conn) || !this.admitBeside(obj)) return;
         this.subscriptionManager.routeObject(0n, obj, conn.draftVersion, conn);
       }, 'datagram', dgBytes),
 
@@ -8642,22 +9154,25 @@ export class MoqtPlayer {
   }
 
   /**
-   * Control-stream GOAWAY: the session is draining, so every subscription is
-   * retired and a replacement session is established when factories allow it.
+   * Control-stream GOAWAY: the session is draining. A replacement is established
+   * when factories allow it, and the subscriptions here end once it delivers.
    *
    * @see draft-ietf-moq-transport-16 §9.4, §3.5
+   * @see draft-ietf-moq-transport-22 §7.4.1 (Graceful Subscriber Relay Switchover)
    */
   private handleSessionGoaway(newSessionUri: string, conn: MoqtConnection): void {
     this.log.info('GOAWAY received, uri=%s', newSessionUri || '(none)');
-    // §9.4 SHOULD: "A subscriber SHOULD individually UNSUBSCRIBE for each
-    // existing subscription".
-    for (const [requestId] of this.activeSubscriptions) {
-      this.connection?.unsubscribe(varint(requestId));
+    this.drainingConn = conn;
+    if (!this.config.createConnection) {
+      // The application replaces the session; it does not overlap the two.
+      for (const [requestId] of this.activeSubscriptions) {
+        this.connection?.unsubscribe(varint(requestId));
+      }
+      this.activeSubscriptions.clear();
+      this.emitter.emit('session_goaway', { type: 'session_goaway', newSessionUri });
+      return;
     }
-    this.activeSubscriptions.clear();
     this.emitter.emit('session_goaway', { type: 'session_goaway', newSessionUri });
-
-    if (!this.config.createConnection) return;
     // Catalog quarantine installs IMMEDIATELY at GOAWAY (not only on a
     // going-away PUBLISH_DONE): the old generation may stay authoritative
     // until the migration commits — and the migration may roll back — so
@@ -8666,7 +9181,7 @@ export class MoqtPlayer {
     if (this.catalogTrackAlias !== null) {
       this.quarantinedCatalogAliases.set(conn, this.catalogTrackAlias);
     }
-    const uri = newSessionUri || this.config.url;
+    const uri = webTransportUri(newSessionUri) || (this.movedToUrl ?? this.config.url);
     if (this.currentMigration) {
       // A handoff is in flight (staged-event drain or old-session retirement
       // still holds the single-flight slot). Starting a migration now would be
@@ -8783,6 +9298,7 @@ export class MoqtPlayer {
       this.log.info('Ignoring control message from a superseded session: %s', msg.type);
       return;
     }
+    if (this.analytics?.onControlMessage(msg)) return;
     if (this.follower.onResponse(msg)) return;
     if ((msg.type === 'SUBSCRIBE_OK' || msg.type === 'REQUEST_ERROR') && 'requestId' in msg) {
       const answeredReqId = BigInt((msg as { requestId: bigint | number }).requestId);
@@ -8815,17 +9331,22 @@ export class MoqtPlayer {
         // EXPIRED, so comparing against the wrong table would both miss real
         // TOO_FAR_BEHIND and mis-fire recovery on EXPIRED.
         const d18Codes = isRequestStreamDraft(this.connection?.draftVersion);
-        const tooFarBehind = BigInt(d18Codes ? PublishDoneCode18.TOO_FAR_BEHIND : PublishDoneCode.TOO_FAR_BEHIND);
-        // INTERNAL_ERROR and EXCESSIVE_LOAD end a live subscription on a send-side
-        // condition (e.g. no stream credit toward us), not the end of the track.
-        const retriable = statusCode === tooFarBehind
-          || statusCode === BigInt(PublishDoneCode.INTERNAL_ERROR)
-          || (d18Codes && statusCode === BigInt(PublishDoneCode18.EXCESSIVE_LOAD));
-        if (retriable) {
-          this.log.warn('PUBLISH_DONE(0x%s) "%s": %s — resubscribing from live edge',
-            statusCode.toString(16), trackName, errorReason || '(no reason)');
-          this.scheduleResubscribe(
-            trackName, statusCode === tooFarBehind ? 'too_far_behind' : 'publish_done');
+        // The others end the subscription, not the track: a send-side condition
+        // (e.g. no stream credit toward us), a refused update, an expiry.
+        const trigger = new Map<bigint, ResubscribeTrigger>(d18Codes ? [
+          [BigInt(PublishDoneCode18.TOO_FAR_BEHIND), 'too_far_behind'],
+          [BigInt(PublishDoneCode18.INTERNAL_ERROR), 'internal_error'],
+          [BigInt(PublishDoneCode18.EXCESSIVE_LOAD), 'excessive_load'],
+          [BigInt(PublishDoneCode18.UPDATE_FAILED), 'update_failed'],
+          [BigInt(PublishDoneCode18.EXPIRED), 'expired'],
+        ] : [
+          [BigInt(PublishDoneCode.TOO_FAR_BEHIND), 'too_far_behind'],
+          [BigInt(PublishDoneCode.INTERNAL_ERROR), 'internal_error'],
+          [BigInt(PublishDoneCode.UPDATE_FAILED), 'update_failed'],
+          [BigInt(PublishDoneCode.EXPIRED), 'expired'],
+        ]).get(BigInt(statusCode));
+        if (trigger) {
+          this.onSubscriptionEnded(trackName, trigger, errorReason);
           return;
         }
         // A switch target that ends before its first object can never commit.
@@ -8858,6 +9379,7 @@ export class MoqtPlayer {
         }
         this._mediaSubsOk++;
         this.mediaSubWire.delete(requestId);
+        if (this.deliveryTimeoutDue.has(BigInt(requestId))) this.applyDeliveryTimeout(BigInt(requestId));
         // A subscription made while paused (a retry, a reconnect) starts paused too.
         if (this.stateMachine.state === PlayerState.PAUSED) this.requestForward(requestId, 0);
       },
@@ -8931,6 +9453,9 @@ export class MoqtPlayer {
       onCatalogSubscribeOk: (largest) => {
         this.catalogRefusal = null;
         this.catalogBootstrapCoord?.onSubscribeOk(largest);
+        if (largest !== null && this.resolvedCatalogMode(conn) === 'subscribe') {
+          this.scheduleSubscribeCatalogFetch(conn, largest);
+        }
       },
       onCatalogSubscribeError: (errorCode, reason, retryInterval) => {
         if (conn !== this.connection) return;
@@ -9234,7 +9759,7 @@ export class MoqtPlayer {
         mediaReplayed = true;
         applyLocmafReset(BigInt(obj.groupId), locmafResetBeforeOrdinal);
         // Route with the delivering session's own draft + connection.
-        this.subscriptionManager.routeObject(streamId, obj, sourceDraft, sourceConnection);
+        if (this.admitBeside(obj)) this.subscriptionManager.routeObject(streamId, obj, sourceDraft, sourceConnection);
         if (!terminalTargets.has(streamId)) terminalTargets.set(streamId, null);
       } else if (this.catalogRecovery !== null
           && this.catalogRecovery.alias !== null
@@ -9336,6 +9861,7 @@ export class MoqtPlayer {
         }
         this.emitCatalogReceived(catalogState);
         if (!live()) return;
+        this.maybeStartAnalytics(catalogState);
 
         if (this.pipelinesCreated) {
           // Pipelines already exist: media was subscribed from knownTracks, or
@@ -9615,8 +10141,9 @@ export class MoqtPlayer {
           this.syncController?.reset();
         }
       },
-      onFrameRendered: (_captureTimestampUs, _actualRenderUs) => {
+      onFrameRendered: (_captureTimestampUs, actualRenderUs) => {
         this._stats.recordFrameRendered();
+        if (this.currentVideoTrack !== undefined) this.reportProbes?.renderIntervals.frame(this.currentVideoTrack, actualRenderUs);
         this.lastLocFrameUs = this.clock.now();
         this.clearStallPark();
         if (this.videoRecoveryActive) {
@@ -10263,8 +10790,9 @@ export class MoqtPlayer {
       this.catalogTargetLatencyMs = selected.video.targetLatency;
     }
 
-    // §9.2.2: Build subscription options from config
-    const subscribeOptions = buildSubscribeOptions(this.config);
+    // §9.2.2: options for init and timeline tracks, which are needed however old they are.
+    const { deliveryTimeout: _mediaOnly, ...configured } = buildSubscribeOptions(this.config) ?? {};
+    const subscribeOptions = Object.keys(configured).length > 0 ? configured : undefined;
 
     // ── Create pipelines from SELECTED track info ─────────────────
     // Use the quality controller's selected tracks (not the first
@@ -10336,11 +10864,10 @@ export class MoqtPlayer {
       const mediaOptions = {
         ...(warmStart
           ? {
-            ...(subscribeOptions ?? {}),
+            ...this.mediaSubscribeOptions(true, warmFill),
             subscriptionFilter: { type: 'LargestObject' as const },
-            ...(warmFill ? { fill: CURRENT_GROUP_FILL } : {}),
           }
-          : (subscribeOptions ?? defaultMediaSubscriptionFilter(track?.isLive === true))),
+          : this.mediaSubscribeOptions(track?.isLive === true)),
         ...(newGroupRequest ? { newGroupRequest: 0n } : {}),
       };
       // Pre-send ownership (§9.10): register inside onRequestId — a
@@ -10393,6 +10920,7 @@ export class MoqtPlayer {
         this.registerMediaFetch(reqIdBigInt, {
           trackName: name, mediaType, subscriptionRequestId: reqIdBigInt, trackAlias: null, warmStart: true,
         });
+        if (this.config.deliveryTimeoutMs !== undefined) this.applyDeliveryTimeout(reqIdBigInt);
         this.log.info('[warm-start] fill requested on subscribe %s for %s "%s"', reqIdBigInt, mediaType, name);
       } else if (warmStart) {
         // §9.16.2 / §10.12.2: a Joining Fetch may reference a PENDING
@@ -10660,7 +11188,7 @@ export class MoqtPlayer {
       if (event.command && (event.command as DecoderCommand).type === 'configure') {
         this._stats.recordDecoderConfigured();
       } else if (event.command && (event.command as DecoderCommand).type === 'decode_video') {
-        this._stats.recordFrameDecoded();
+        this._stats.recordFrameDecoded((event.command as { chunk?: { type?: string } }).chunk?.type === 'key');
       }
       this.emitter.emit(event.type as any, event as any);
     };
@@ -10957,7 +11485,9 @@ export class MoqtPlayer {
 
   private attemptReconnect(r: NonNullable<MoqtPlayer['reconnect']>): void {
     if (this._destroyed || this.reconnect !== r) return;
-    this.migrate(this.config.createConnection!()).then(
+    const conn = this.config.createConnection!();
+    const moved = r.attempt % 2 === 1 ? this.movedToUrl : null;
+    (moved !== null ? this.migrateToUrl(conn, moved) : this.migrate(conn)).then(
       () => { if (this.reconnect === r) this.reconnect = null; },
       (err: unknown) => {
         this.log.warn('Reconnect attempt %d failed: %s',
@@ -11390,11 +11920,21 @@ export class MoqtPlayer {
   }
 
   /**
+   * The relay ended a media subscription, not the track: subscribe to it again, at the
+   * live edge when live.
+   */
+  private onSubscriptionEnded(trackName: string, trigger: ResubscribeTrigger, reason: string): void {
+    this.log.warn('Relay ended "%s": %s%s', trackName, trigger, reason ? ` (${reason})` : '');
+    this.scheduleResubscribe(trackName, trigger === 'too_far_behind' ? trigger : 'publish_done',
+      { trigger, ...(reason ? { reason } : {}) });
+  }
+
+  /**
    * Resubscribe a track at once (a refused one after REFUSED_RETRY_BASE_MS), then
    * with doubling backoff, one pending retry per track; parked while hidden when
    * autoResume is off.
    */
-  private scheduleResubscribe(trackName: string, cause: ResubscribeCause): void {
+  private scheduleResubscribe(trackName: string, cause: ResubscribeCause, ended?: EndedSubscription): void {
     const nowMs = performance.now();
     let retry = this.publishDoneRetries.get(trackName);
     if (!retry) {
@@ -11435,7 +11975,7 @@ export class MoqtPlayer {
         if (sub.trackName === trackName) return;
       }
       this.replaceSubscription(trackName, cause,
-        () => this.scheduleResubscribe(trackName, cause));
+        () => this.scheduleResubscribe(trackName, cause, ended), ended);
     };
     if (delayMs === 0) fire();
     else state.timer = setTimeout(fire, delayMs);
@@ -11459,6 +11999,16 @@ export class MoqtPlayer {
     }
   }
 
+  /** The group a recording's track resumes from: the last received on MSE, which keeps its buffer, else the one playing. */
+  private resumeGroup(trackName: string, mediaType: 'video' | 'audio', packaging: TrackPackaging): bigint | null {
+    if (isMsePackaging(packaging)) {
+      const largest = this.inboundTracks.snapshot(trackName)?.largestLocation;
+      return largest ? BigInt(largest.group) : null;
+    }
+    const group = (mediaType === 'video' ? this.videoPipeline : this.audioPipeline)?.currentGroupId ?? -1n;
+    return group >= 0n ? group : null;
+  }
+
   /** Whether a different media track of this type is subscribed; init tracks register as 'video' too. */
   private otherTrackPlaying(mediaType: 'video' | 'audio', trackName: string): boolean {
     const initRequestIds = new Set(this.initTrackRequestIds.values());
@@ -11466,6 +12016,35 @@ export class MoqtPlayer {
       if (sub.mediaType === mediaType && sub.trackName !== trackName && !initRequestIds.has(requestId)) return true;
     }
     return false;
+  }
+
+  /** Make ready for a subscription that does not continue what the track played. */
+  private resetForResubscribe(trackName: string): void {
+    const track = this._catalogState?.tracks.find((t: CatalogTrack) => t.name === trackName);
+    const mediaType = track?.role === 'audio' ? 'audio' : 'video';
+    if (isMsePackaging(mediaTrackPackaging(track?.packaging))) {
+      this.mediaSource?.expectDiscontinuity?.();
+      // The new subscription's Group IDs may restart below the old ones.
+      this.cmafAssembler?.resetGroupOrder?.(mediaType);
+      this.mediaSource?.clearGroupFloor?.(mediaType, trackName);
+      if (mediaType === 'video') {
+        // The new subscription may start mid-group: wait for a keyframe, as on init.
+        this.cmafVideoSynced = false;
+        this.cmafAssembler?.clearPending?.('video');
+      }
+    }
+
+    // Reset pipeline + sync to prepare for fresh data.
+    // Audio resubscribe MUST reset sync — the new subscription will
+    // deliver from a different live-edge position, so the old audio
+    // reference (which anchors A/V sync) is stale.
+    if (mediaType === 'video') {
+      this.videoPipeline?.reset();
+      this.resetVideoLag();
+    } else {
+      this.audioPipeline?.reset();
+    }
+    this.syncController?.reset();
   }
 
   /**
@@ -11484,8 +12063,11 @@ export class MoqtPlayer {
     trackName: string,
     cause: ResubscribeCause,
     onFailed?: () => void,
+    ended?: EndedSubscription,
   ): void {
     if (!this.connection || !this.subscriptionManager || !this._catalogState) return;
+    // A draining session takes no new requests; its replacement subscribes afresh.
+    if (this.connection === this.drainingConn) return;
 
     // Don't resurrect the OLD track during a make-before-break switch —
     // that would fight the switch by resubscribing to a track we're
@@ -11515,34 +12097,17 @@ export class MoqtPlayer {
     }
     const packaging = mediaTrackPackaging(track.packaging);
     const isLive = track.isLive === true;
-    if (isMsePackaging(packaging)) {
-      this.mediaSource?.expectDiscontinuity?.();
-      // The new subscription's Group IDs may restart below the old ones.
-      this.cmafAssembler?.resetGroupOrder?.(mediaType);
-      this.mediaSource?.clearGroupFloor?.(mediaType, trackName);
-    }
-    if (isMsePackaging(packaging) && mediaType === 'video') {
-      // The new subscription may start mid-group: wait for a keyframe, as on init.
-      this.cmafVideoSynced = false;
-      this.cmafAssembler?.clearPending?.('video');
-    }
-
-    // Reset pipeline + sync to prepare for fresh data.
-    // Audio resubscribe MUST reset sync — the new subscription will
-    // deliver from a different live-edge position, so the old audio
-    // reference (which anchors A/V sync) is stale.
-    if (mediaType === 'video') {
-      this.videoPipeline?.reset();
-      this.resetVideoLag();
-    } else {
-      this.audioPipeline?.reset();
-    }
-    this.syncController?.reset();
+    // Live rejoins at the next group; a recording resumes where it stopped.
+    const resumeGroup = isLive ? null : this.resumeGroup(trackName, mediaType, packaging);
+    const start = resumeGroup === null ? defaultMediaSubscriptionFilter(isLive)
+      : { subscriptionFilter: { type: 'AbsoluteStart' as const, startGroup: varint(resumeGroup), startObject: varint(0n) } };
+    // The draining session plays on up to the group the new one starts with: nothing restarts.
+    const bridged = cause === 'migration' && this.bridge?.media.carries(trackName) === true;
+    if (!bridged) this.resetForResubscribe(trackName);
 
     const nsBytes = encodeNamespace(this.config.namespace, this.enc);
     const nameBytes = this.enc.encode(trackName);
-    const filter = defaultMediaSubscriptionFilter(isLive);
-    const warm = cause === 'migration' ? this.warmResubscribeOptions(track, packaging, mediaType, this.connection) : null;
+    const warm = cause === 'migration' && !bridged ? this.warmResubscribeOptions(track, packaging, mediaType, this.connection) : null;
 
     // Pre-send ownership (§9.10): a same-tick SUBSCRIBE_OK must find the
     // pending entry; the EVENT still waits for the send to succeed.
@@ -11561,7 +12126,10 @@ export class MoqtPlayer {
     // player, and `this.connection` is mutable. Announcing afterwards also
     // makes the event's contract true — the replacement has really started.
     const pending = resubConn.subscribe(nsBytes, nameBytes,
-      { ...(warm?.options ?? filter), onRequestId: (id: bigint) => registerResub(BigInt(id)) } as never,
+      {
+        ...this.mediaSubscribeOptions(isLive, warm?.fill), ...start, ...warm?.options,
+        onRequestId: (id: bigint) => registerResub(BigInt(id)),
+      } as never,
     ).then((reqId) => {
       const reqIdBigInt = BigInt(reqId);
       if (!this.subscriptionManager) return;
@@ -11571,6 +12139,7 @@ export class MoqtPlayer {
         this.registerMediaFetch(reqIdBigInt, {
           trackName, mediaType, subscriptionRequestId: reqIdBigInt, trackAlias: null, warmStart: true,
         });
+        if (this.config.deliveryTimeoutMs !== undefined) this.applyDeliveryTimeout(reqIdBigInt);
       }
 
       this.log.info('Resubscribed %s "%s" requestId=%s after %s',
@@ -11601,10 +12170,10 @@ export class MoqtPlayer {
     });
 
     // Now that the replacement exists and its outcome is observed, announce it.
-    if (cause === 'too_far_behind') {
+    if (ended) {
       this.emitter.emit('recovery_action', {
         type: 'recovery_action',
-        action: { type: 'track_resubscribe', trigger: 'too_far_behind', trackName, mediaType },
+        action: { type: 'track_resubscribe', ...ended, trackName, mediaType },
       });
     }
     void pending;

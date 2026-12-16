@@ -151,6 +151,9 @@ export interface VideoRendererLike {
   /** Most recent successful render observation; null when draw order or timing is unavailable. */
   readonly videoPresentation?: VideoPresentation | null;
 
+  /** How far ahead of now the newest queued frame is due, in ms; null when the queue is empty. */
+  readonly queuedAheadMs?: number | null;
+
   /** Enqueue a decoded frame for presentation at the specified time. */
   enqueue(frame: unknown, renderTimeUs: number): void;
 

@@ -1,7 +1,7 @@
 /**
  * Encode, serialize, parse and reconstruct whole groups, comparing with the
- * canonical reconstruction of the source (draft-einarsson-moq-locmaf-01
- * section 15). Ported from the Java LocmafRoundTripTest.
+ * canonical reconstruction of the source (draft-einarsson-moq-locmaf-01 and
+ * -02 section 15), for both LOCMAF versions. Ported from the Java LocmafRoundTripTest.
  */
 import { describe, it, expect } from 'vitest';
 import { LocmafEncoder } from './encoder.js';
@@ -9,7 +9,8 @@ import { LocmafReconstructor } from './reconstruct.js';
 import { LocmafGroupState } from './group-state.js';
 import { deserializeLocmafObject } from './deserializer.js';
 import { serializeLocmafObject } from './serializer.js';
-import { parseLocmafTrackContext, type LocmafTrackContext } from './track-context.js';
+import { parseLocmafTrackContext as parseContext, type LocmafTrackContext } from './track-context.js';
+import type { LocmafVersion } from './fields.js';
 import { NON_SYNC_FLAGS, SYNC_FLAGS, audioInit, buildChunk, cencVideoInit, stypBox, videoInit } from '../test-support/cmaf.js';
 import { fullBox, prng, u32, u64 } from '../test-support/bytes.js';
 
@@ -17,7 +18,7 @@ const encoder = new LocmafEncoder();
 const reconstructor = new LocmafReconstructor();
 
 function rebuild(wire: Uint8Array, state: LocmafGroupState, context: LocmafTrackContext, objectId: bigint): Uint8Array {
-    return reconstructor.reconstruct(deserializeLocmafObject(wire), state, context, objectId).bytes;
+    return reconstructor.reconstruct(deserializeLocmafObject(wire, context.version), state, context, objectId).bytes;
 }
 
 /** Canonical bytes of a source chunk: full-encode on a fresh state, then reconstruct. */
@@ -34,7 +35,7 @@ function roundTripGroup(group: Uint8Array[], context: LocmafTrackContext, expect
     group.forEach((source, i) => {
         const wire = serializeLocmafObject(encoder.encode(source, encodeState, context, i === 0, BigInt(i)));
         wireBytes += wire.length;
-        const parsed = deserializeLocmafObject(wire);
+        const parsed = deserializeLocmafObject(wire, context.version);
         expect(serializeLocmafObject(parsed), 'canonical bytes survive re-serialization').toEqual(wire);
         if (parsed.kind === 'moof' && !parsed.header.full) deltas++;
         const rebuilt = reconstructor.reconstruct(parsed, decodeState, context, BigInt(i)).bytes;
@@ -78,7 +79,9 @@ function audioGroup(chunks: number): Uint8Array[] {
     return group;
 }
 
-describe('LOCMAF round trip', () => {
+describe.each(['0.3', '0.4'] as const)('LOCMAF %s round trip', (version: LocmafVersion) => {
+    const parseLocmafTrackContext = (init: Uint8Array): LocmafTrackContext => parseContext(init, version);
+
     it('round-trips video with B-frames byte-identically', () => {
         roundTripGroup(videoGroup(30, true), parseLocmafTrackContext(videoInit()), 29);
     });
@@ -136,7 +139,8 @@ describe('LOCMAF round trip', () => {
     /**
      * Independent conformance check: this fragment is ALREADY canonical per the
      * draft (single traf and trun, data offset set, default-base-is-moof, tfdt
-     * v1, mfhd sequence 0, no styp), so reconstruction must reproduce it exactly.
+     * v1, mfhd sequence 0, no styp, trun v1 for 0.4 video without an edit
+     * list), so reconstruction must reproduce it exactly.
      */
     it('reproduces an already-canonical fragment byte for byte', () => {
         const context = parseLocmafTrackContext(videoInit());
@@ -144,6 +148,7 @@ describe('LOCMAF round trip', () => {
         const source = buildChunk({
             bmdt: 90000,
             sequenceNumber: 0,
+            trunVersion: version === '0.3' ? 0 : 1,
             tfhd: { duration: 3000, flags: NON_SYNC_FLAGS },
             trun: { size: true },
             samples: sizes.map((size) => ({ duration: 3000, size, flags: NON_SYNC_FLAGS })),

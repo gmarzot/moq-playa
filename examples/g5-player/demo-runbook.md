@@ -49,7 +49,52 @@ parameter overrides a saved value
 | Keyframe interval | seconds between keyframes (default 2) |
 | Congestion control | browser default / low latency / throughput hint |
 | Catalog refresh interval, delivery | re-send period (draft 18 viewers FETCH it); subscribe + FETCH (default), FETCH only, subscribe only |
-| Advanced | dynamic groups, self-describing objects, LOC timescale, voice processing, H.264 Annex B, certificate hash, status overlay, verbose logging |
+| Advanced | dynamic groups, self-describing objects, LOC timescale, voice processing, H.264 Annex B, certificate hash, analytics, status overlay, verbose logging |
+
+URL only: `msf=draft-01` publishes an MSF-01 catalog, for players that do not read MSF-02
+(the default). `audioFramesPerGroup=N` sends N LOC or CMAF audio frames per group, one Object
+each (1-100, default 10; `1` gives every frame its own group). Datagram audio stays one frame
+per group, and LOCMAF audio groups follow video.
+
+**Analytics** (Advanced, or `analytics=1`) asks viewers for analytics (draft-marzot-moq-analytics): each G5
+player publishes a JSON Metric Report every 2 s on `<ns>/analytics/<reporter id>`, track
+`analytics`, over its own session, and the broadcaster reports its own sets on the same layout.
+With `analyticsCollector=URL` as well, the catalog names that collector (`connectionURI`):
+players and the broadcaster report to it on a session of their own. A player dials only a
+collector on its relay's host. More options, URL only and all with analytics on, which also lay out the
+broadcaster's own reports:
+
+| Parameter | Effect | Default |
+|---|---|---|
+| `analyticsNs=TEMPLATE` | report namespace; `{ns}` is the broadcast namespace, `%reporterId%` is required (e.g. `analytics/{ns}/%reporterId%` for one shared root) | `{ns}/analytics/%reporterId%` |
+| `analyticsTrack=NAME` | report track name | `analytics` |
+| `analyticsInterval=MS` | report interval, at least 500 | 2000 |
+| `analyticsSets=LIST` | sets viewers are asked for, comma-separated: `session`, `transport`, `inbound-track`, `inbound-media`, `playback` | all five |
+
+An invalid value is logged and its default kept.
+
+A viewer's `playback` set carries `bufferLevel` (the MSE buffer on CMAF, the render queue on
+LOC) and `liveLatency`, the median e2e latency of frames drawn. `liveLatency` is sent only
+while the broadcaster and the page follow the same calibrated clock (the page host's `/time` by
+default) and the e2e readout is a measured value: not the CMAF ≈ estimate, a clock fault,
+relative delay or a frozen picture. Chrome reports the `transport` set only with Experimental
+Web Platform features on (`chrome://flags`), since `WebTransport.getStats()` is behind that
+flag; without it the set is left out.
+
+Every report's `reporter` names the page (`G5 Player` or `G5 Broadcast`) and its build, and the
+browser, OS and device type as far as the browser tells them. `playback` also carries
+`pauseCount` and `totalPauseTime` (after the first frame, never counted as stall time). On LOC,
+`inbound-media` carries `framesReceived`, `jitter` and, for video, `keyFramesDecoded`; video's
+`framesPerSecond` comes on both paths. A user id and a location come only from the link, on either page (the
+broadcaster's with analytics on):
+
+| Parameter | Effect |
+|---|---|
+| `analyticsUserId=ID` | `reporter.userId`, an id the application chose |
+| `analyticsCountry=CC` | `reporter.location.country`, ISO 3166-1 alpha-2 (e.g. `US`) |
+| `analyticsRegion=CC-RR` | `reporter.location.region`, ISO 3166-2 within that country (e.g. `US-AZ`) |
+
+A malformed or stray value is logged and left out.
 
 Readouts: SETUP / PUB_NS / per-track FWD badges (green = a relay
 subscription forwarding); BITRATE A/V, FPS ENC, TARGET, OBJECTS A/V,
@@ -84,14 +129,16 @@ load to `targetLatency=X`; `latency=` and `latencyMax=` are dropped. The page lo
 |---|---|---|
 | `url=` | relay WebTransport URL | this host's relay, else moqx-main |
 | `ns=` | namespace, split on `/` (`nsField=` repeatable for literal fields) | `live` |
-| `v=` | draft 16, 18 or 22 | auto (offers 16) |
+| `v=` | draft 16, 18 or 22 | auto: offers 22 and 18, then 16 if both are refused |
 | `targetLatency=` | Target latency (ms); see below | Catalog: the catalog's `targetLatency` |
 | `cushion=` / `cushionMax=` | URL only: LOC render-cushion floor / cap (ms) | 200 (50 under 5 ms RTT) / min(target, 750) |
+| `deliveryTimeout=` | URL only: how long the relay may hold media before dropping it (ms), 0 for no limit; see below | from `congestionControl`; LOC with one quality only |
 | `catchUp=` | URL only: LOC max playback rate chasing the target | 1.0 (off) |
 | `catalogBootstrap=` | auto, joining-fetch, strict, subscribe, fetch | auto |
 | `warmStart=0` | off: LOC no longer fetches the current group, CMAF/LOCMAF no longer ask for a new one | on |
 | `autoResume=0` | off: a hidden tab waits until it is viewed, retries after a relay refusal included | on |
 | `locmaf=frame` | LOCMAF through WebCodecs instead of MSE | MSE |
+| `analytics=0` | Analytics off: never publish the Metric Reports a broadcast's catalog asks for; the checkbox applies without a reload | follow the catalog |
 | `congestionControl=` | `low-latency` (Low latency) / `throughput` (Smooth): the QUIC hint and the latency posture; see below | browser default |
 | `compat=` | `request-credit`, `empty-objects`: leniency for non-conformant relays | none |
 | `authority=` | CLIENT_SETUP AUTHORITY for tenant-routed relays | none |
@@ -103,6 +150,14 @@ load to `targetLatency=X`; `latency=` and `latencyMax=` are dropped. The page lo
 On drafts 18 and 22 the page follows the namespace with SUBSCRIBE_NAMESPACE
 (SUB_NS badge): a publisher that goes away and returns is re-joined without
 a reload.
+
+A relay that drains (GOAWAY) hands the viewer on without a gap: the old relay
+plays until the one it named delivers the same tracks, and the change is made at
+a group boundary. Both must carry the broadcast with the same group numbers, as
+relays fed by one publisher do; otherwise playback starts over on the new relay.
+A relay that names no other is tried again at its own address, with a gap while
+it is down. After a move, a lost session is retried at the new relay and the
+link's relay in turn.
 
 ### Latency target and cushion
 
@@ -123,6 +178,15 @@ a reload.
   back toward the target after 30 s with nothing late; Smooth also sends the
   throughput hint. TARGET shows the buffer in force and the log records each
   raise and step-down. Changing it reloads.
+- The same choice sets the delivery timeout the player asks the relay for: how
+  long the relay may keep a piece of media, counted from when it reached the
+  relay, before dropping it and the rest of its group. **Low latency** asks for
+  the target plus 1000 ms, **Browser default** and **Smooth** for the buffer's
+  3 s bound plus 1000 ms. Only LOC broadcasts with one video quality get one.
+  For the rest aiomoqt-relay sends everything until the viewer is 5 s behind by
+  the same count, then ends the track (TOO_FAR_BEHIND).
+- When a relay ends a track that way the player subscribes again at the live
+  edge. The log says what the relay gave as the reason.
 - The badge (`status=1`) reads LIVE while the catalog's `isLive` is true,
   ENDED once it turns false (logged), VOD when it was false from the start,
   then measured latency and the target: `LIVE 1.0 s · target 205 ms (catalog)`.
@@ -136,8 +200,8 @@ be down; check before a demo. Each carries video, audio and an MSF catalog.
 |---|---|---|
 | `openmoq/ffmpeg/artemis` | aiomoqt-relay, draft 18 | LOC, multitrack |
 | `openmoq/aiomoqt/mtt_00/artemis_directors/loc/h264/1080/30/aac/2` | aiomoqt-relay | LOC |
-| `openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2` | aiomoqt-relay | CMAF |
-| `openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2` | moqx-main (optional) | CMAF |
+| `openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2/msf/catalog/2000/10` | aiomoqt-relay | CMAF |
+| `openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2/msf/catalog/2000/10` | moqx-main (optional) | CMAF |
 
 Play with the relay given: `/g5-player/?url=https://aiomoqt-relay.marzresearch.net:4443/&ns=<namespace>&v=22`
 (`v=18` for moqx-main and for `openmoq/ffmpeg/artemis`). Without `url=` the

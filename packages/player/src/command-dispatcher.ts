@@ -274,6 +274,18 @@ export class CommandDispatcher {
     this.audioOutput?.drainLag?.();
   }
 
+  /** Frames waiting in the decoder; undefined without one. */
+  decodeQueue(mediaType: 'video' | 'audio'): number | undefined {
+    return (mediaType === 'video' ? this.videoDecoder : this.audioDecoder)?.queueDepth;
+  }
+
+  /** Video queued for presentation, ms ahead of now: 0 when empty, undefined when the renderer cannot tell. */
+  get videoQueuedAheadMs(): number | undefined {
+    const renderer = this.renderer;
+    if (this.renderFeedbackRetired || !renderer || !('queuedAheadMs' in renderer)) return undefined;
+    return renderer.queuedAheadMs ?? 0;
+  }
+
   /** Historical draw evidence; unavailable without the optional renderer hook. */
   get videoPresentation(): VideoPresentation | null {
     if (this.renderFeedbackRetired) return null;

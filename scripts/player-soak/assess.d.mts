@@ -53,6 +53,20 @@ export interface AbrScore {
   qoePerMin: number;
 }
 
+export interface HiddenPause {
+  startEpochMs: number;
+  hiddenMs: number;
+  /** Why pauseWhenHidden paused delivery during the hide, or null when it did not. */
+  paused: 'silent' | 'throttled' | null;
+  freshFrameAfterMs: number | null;
+  /** From the return until the next hide or the end. */
+  stalls: { count: number; totalMs: number; longestMs: number };
+  frozen: { count: number; totalMs: number; longestMs: number };
+  /** `[MSE] playhead nudge` lines (a stall or stuck video); null without the console log. */
+  playheadNudges: number | null;
+  playerStalls: number;
+}
+
 export interface CatchUpReport {
   /** Rate rising above 1: catch-up starts. */
   rateUps: number;
@@ -72,6 +86,8 @@ export function abrReport(ticks: SoakTick[], log?: { t: number; text: string }[]
 export function quietIntervals(samples: PlaybackSample[], active: (s: PlaybackSample) => boolean, minMs: number): Interval[];
 export function latencyReport(ticks: SoakTick[]): Record<string, LatencyKeyReport>;
 export function recoveryReport(samples: PlaybackSample[], ticks: SoakTick[], disruptions: Disruption[], frozen: Interval[]): Recovery[];
+export function hiddenPauseReport(samples: PlaybackSample[], ticks: SoakTick[], recovery: Recovery[],
+  intervals: { stalls: Interval[]; frozen: Interval[]; nudges?: { t: number; text: string }[] | null }): HiddenPause[];
 export function assessSoak(input: {
   samples: PlaybackSample[];
   ticks: SoakTick[];
@@ -81,6 +97,10 @@ export function assessSoak(input: {
   adverse?: boolean;
   /** Player console lines; adds `abr`. */
   abrLog?: { t: number; text: string }[] | null;
+  /** A pauseWhenHidden case; adds `hiddenPause`. */
+  hiddenPause?: boolean;
+  /** Player console `[MSE] playhead nudge` lines, for `hiddenPause`. */
+  nudgeLog?: { t: number; text: string }[] | null;
   /** Downlink capacity timeline; adds utilisation to `abr.score`. */
   capacity?: CapacityStep[] | null;
 }): {
@@ -108,6 +128,7 @@ export function assessSoak(input: {
     resolutionMatches: boolean | null;
   };
   latency: Record<string, LatencyKeyReport>;
+  hiddenPause?: HiddenPause[];
   catchUp: CatchUpReport | null;
   abr?: AbrReport & { score: AbrScore | null; capacity?: CapacityStep[] };
   player: Record<string, unknown>;

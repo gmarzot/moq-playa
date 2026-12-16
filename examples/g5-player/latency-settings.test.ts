@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
-  SMOOTH_CEILING_MS, catalogIsLive, ccLabel, migrateLatencyQuery, nextLiveState, overlayLine,
-  parseLatencySettings, playbackLatency, postureLabel, targetText,
+  DELIVERY_PADDING_MS, SMOOTH_CEILING_MS, catalogIsLive, ccLabel, deliveryTimeoutMs, migrateLatencyQuery,
+  nextLiveState, overlayLine, parseDeliveryTimeout, parseLatencySettings, playbackLatency, postureLabel, reportedLiveLatencyMs, targetText, timeoutSuits,
 } from './latency-settings.js';
 
 const q = (s: string): URLSearchParams => new URLSearchParams(s);
@@ -56,6 +56,41 @@ describe('settings to player options', () => {
   });
 });
 
+describe('delivery timeout', () => {
+  const timeout = (url: string, catalogMs: number | undefined, allowed = true) =>
+    deliveryTimeoutMs(parseLatencySettings(q(url)), catalogMs, allowed, parseDeliveryTimeout(q(url)));
+  it('Low latency asks for the target plus the padding', () => {
+    expect(timeout('congestionControl=low-latency', 300)).toBe(300 + DELIVERY_PADDING_MS);
+    expect(timeout('congestionControl=low-latency&targetLatency=800', 300)).toBe(800 + DELIVERY_PADDING_MS);
+    expect(timeout('congestionControl=low-latency', undefined)).toBe(DELIVERY_PADDING_MS);
+  });
+  it('Browser default and Smooth ask for the buffer bound plus the padding', () => {
+    for (const url of ['', 'congestionControl=throughput']) {
+      expect(timeout(url, 300)).toBe(SMOOTH_CEILING_MS + DELIVERY_PADDING_MS);
+      expect(timeout(url, undefined)).toBe(SMOOTH_CEILING_MS + DELIVERY_PADDING_MS);
+    }
+    expect(timeout('targetLatency=6000', 300)).toBe(6000 + DELIVERY_PADDING_MS);
+  });
+  it('a broadcast it does not suit asks for none', () => {
+    for (const url of ['', 'congestionControl=throughput', 'congestionControl=low-latency']) {
+      expect(timeout(url, 300, false)).toBeUndefined();
+    }
+  });
+  it('deliveryTimeout= in the link overrides both; 0 is none', () => {
+    expect(timeout('deliveryTimeout=2500', 300, false)).toBe(2500);
+    expect(timeout('congestionControl=low-latency&deliveryTimeout=0', 300)).toBeUndefined();
+    expect(timeout('congestionControl=low-latency&deliveryTimeout=-5', 300)).toBe(300 + DELIVERY_PADDING_MS);
+  });
+  it('suits LOC with one video quality, or audio alone', () => {
+    const t = (role: string, packaging: string) => ({ role, packaging });
+    expect(timeoutSuits([t('video', 'loc'), t('audio', 'loc'), t('audio', 'loc'), t('timeline', 'eventtimeline')])).toBe(true);
+    expect(timeoutSuits([t('audio', 'loc')])).toBe(true);
+    expect(timeoutSuits([t('video', 'loc'), t('video', 'loc'), t('audio', 'loc')])).toBe(false);
+    expect(timeoutSuits([t('video', 'cmaf'), t('audio', 'cmaf')])).toBe(false);
+    expect(timeoutSuits([])).toBe(false);
+  });
+});
+
 describe('retired latency params', () => {
   it('leave a query without them alone', () => {
     expect(migrateLatencyQuery(q('ns=live&targetLatency=300'))).toBeNull();
@@ -100,11 +135,11 @@ describe('overlay line', () => {
   });
   it('shows measured latency in seconds next to the target', () => {
     const base = { targetMs: 380, initialMs: 250, initialSource: 'catalog' as const, cc: undefined, audioMs: 299, videoMs: 313 };
-    expect(overlayLine(base)).toBe('target latency: 380 ms (initial: 250 ms [catalog]) · cc-algo: default · buffer: 299/313 ms');
+    expect(overlayLine(base)).toBe('target latency: 380 ms (250 ms [catalog]) · cc-algo: default · buffer: 299/313 ms');
     expect(overlayLine({ ...base, targetMs: 3000, initialMs: 0, initialSource: 'default', cc: 'throughput', audioMs: 2987.4, videoMs: 3012.6 }))
-      .toBe('target latency: 3000 ms (initial: 0 ms [default]) · cc-algo: smooth · buffer: 2987/3013 ms');
+      .toBe('target latency: 3000 ms (0 ms [default]) · cc-algo: smooth · buffer: 2987/3013 ms');
     expect(overlayLine({ ...base, targetMs: null, initialSource: 'manual', cc: 'low-latency', audioMs: null, videoMs: null }))
-      .toBe('target latency: — (initial: 250 ms [manual]) · cc-algo: low-latency · buffer: —/— ms');
+      .toBe('target latency: — (250 ms [manual]) · cc-algo: low-latency · buffer: —/— ms');
     expect(ccLabel(undefined)).toBe('default');
     expect(ccLabel('low-latency')).toBe('low-latency');
   });
@@ -140,5 +175,25 @@ describe('LIVE indicator', () => {
   });
   it('live again after ENDED is LIVE', () => {
     expect(nextLiveState('ended', true)).toBe('live');
+  });
+});
+
+describe('reported live latency', () => {
+  const measured = {
+    medianMs: 840, clockCalibrated: true, clockShared: true, clockFault: false, relativeDelay: false, frozen: false,
+  };
+  it('is the median screen latency when both ends follow the calibrated reference clock', () => {
+    expect(reportedLiveLatencyMs(measured)).toBe(840);
+  });
+  it('reads 0 for a median within the clock error below zero, as shown', () => {
+    expect(reportedLiveLatencyMs({ ...measured, medianMs: -12 })).toBe(0);
+  });
+  it('is not reported without samples or a shared calibrated clock, or while the readout is not a latency', () => {
+    expect(reportedLiveLatencyMs({ ...measured, medianMs: null })).toBeNull();
+    expect(reportedLiveLatencyMs({ ...measured, clockCalibrated: false })).toBeNull();
+    expect(reportedLiveLatencyMs({ ...measured, clockShared: false })).toBeNull();
+    expect(reportedLiveLatencyMs({ ...measured, clockFault: true })).toBeNull();
+    expect(reportedLiveLatencyMs({ ...measured, relativeDelay: true })).toBeNull();
+    expect(reportedLiveLatencyMs({ ...measured, frozen: true })).toBeNull();
   });
 });

@@ -628,15 +628,16 @@
     }
 
     /* Status overlay, as on the broadcaster: the state badge joined to the data line at the
-       picture's lower right. Playing is green; red is reserved for faults. */
+       picture's lower right, cut at its end on a narrow picture. Playing is green; red is
+       reserved for faults. */
     .video-wrap { position: relative; }
     .status-overlay {
-      position: absolute; right: 4px; bottom: 4px; display: flex;
+      position: absolute; right: 4px; bottom: 4px; max-width: calc(100% - 8px); display: flex;
       font-size: 11px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase;
       font-variant-numeric: tabular-nums; white-space: nowrap;
     }
     .state-badge {
-      padding: 3px 10px; border-radius: 4px 0 0 4px;
+      flex: none; padding: 3px 10px; border-radius: 4px 0 0 4px;
       background: var(--overlay-bg); color: var(--overlay-fg);
     }
     .state-badge .delay { text-transform: none; }
@@ -646,6 +647,7 @@
     .status-line {
       padding: 3px 10px; border-radius: 0 4px 4px 0; text-transform: none; letter-spacing: .3px;
       background: rgba(0, 0, 0, .72); color: #e6edf5;
+      min-width: 0; overflow: hidden; text-overflow: ellipsis;
       contain: layout style paint;
     }
     /* Until the data line has text, the badge stands alone. */
@@ -704,7 +706,7 @@
       <div id="player-container"></div>
       <div class="status-overlay" id="status-overlay" hidden>
         <span class="state-badge" id="state">idle</span>
-        <span class="status-line" id="status-line" title="target latency: the delay the player holds now; outside Low latency late arrival raises it, up to 3 s, and steady arrival lets it settle back. initial: where it started (manual, catalog, or the player's default). cc-algo: the congestion-control choice. buffer: audio/video buffered ahead."><span id="status-stats"></span></span>
+        <span class="status-line" id="status-line" title="target latency: the delay the player holds now; outside Low latency late arrival raises it, up to 3 s, and steady arrival lets it settle back. In parentheses: where it started, and whether that was set by hand (manual), by the catalog or by the player (default). cc-algo: the congestion-control choice. buffer: audio/video buffered ahead."><span id="status-stats"></span></span>
       </div>
     </div>
 
@@ -792,6 +794,8 @@
                 <input id="s-authority" type="text" placeholder="(none)"></div>
               <div class="sp-field" title="Server certificate hash, for a relay with a self-signed certificate."><label for="s-hash">Certificate hash</label>
                 <input id="s-hash" type="text" placeholder="(none)"></div>
+              <div class="sp-check" title="Send playback reports when the broadcast asks for them.">
+                <input id="s-analytics" type="checkbox"><label for="s-analytics">Analytics</label></div>
               <div class="sp-check" title="Show latency and playback state on the video."><input id="s-status" type="checkbox"><label for="s-status">Stats overlay</label></div>
               <div class="sp-check" title="Log every MoQT message and more detail."><input id="s-debug" type="checkbox"><label for="s-debug">Verbose logging</label></div>
             </div>

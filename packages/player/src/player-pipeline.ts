@@ -9,7 +9,7 @@
  * @module
  */
 
-import { PlaybackPipeline, SyncController, DefaultRecoveryController } from '@openmoq/playback';
+import { PlaybackPipeline, SyncController, DefaultRecoveryController, DEFAULT_TOLERANCE_CONFIG } from '@openmoq/playback';
 import type {
   ClockSource,
   DecoderCommand,
@@ -227,6 +227,11 @@ function smoothBounds(config: MoqtPlayerConfig, cushionMaxUs: number): { floorUs
   };
 }
 
+/** A hidden page: the browser throttles its timers and decoding. */
+function pageHidden(): boolean {
+  return (globalThis as { document?: { visibilityState?: string } }).document?.visibilityState === 'hidden';
+}
+
 /**
  * The LOC playout delay: the smoothed render cushion within its live bounds,
  * and in smooth mode the latency policy's hold above them. Unless low-latency
@@ -241,6 +246,8 @@ class LocPlayout {
   policy: LatencyPolicy | null = null;
   /** Live without low latency: holds raises between the live floor and cap. */
   private liveHold: LatencyPolicy | null = null;
+  /** The page was hidden at an arrival since the hold last saw one. */
+  private sawHidden = false;
   readonly cushion: RenderCushionSmoother;
 
   constructor(
@@ -278,10 +285,20 @@ class LocPlayout {
   /**
    * An arrival `slackUs` past its slot raises the cushion at once, and audio
    * realigns to it. The raise holds until a clean window lets it step down.
+   * Arrivals on a hidden page are not counted, and the hold re-arms its grace
+   * when the page returns.
    */
   noteSlack(slackUs: number): number {
     const hold = this.policy ?? this.liveHold;
     if (!hold) return this.cushionUs();
+    if (pageHidden()) {
+      this.sawHidden = true;
+      return this.cushion.currentUs;
+    }
+    if (this.sawHidden) {
+      this.sawHidden = false;
+      hold.rearm();
+    }
     // While the cushion slews down to a lowered hold, measure slack against the hold.
     const aboveHoldUs = Math.max(0, this.cushion.currentUs - hold.heldUs);
     const raised = hold.noteArrival(slackUs - aboveHoldUs, this.cushion.currentUs - aboveHoldUs);
@@ -432,9 +449,13 @@ export function createPipelines(
   // scheduling. Gap detection continues to use the raw value.
   const hasLoc = (trackInfo.video !== undefined && !hasCmafVideo)
     || (trackInfo.audio !== undefined && !hasCmafAudio);
+  // A join's backlog arrives in a burst: the jitter estimate counts again once its window holds live frames only.
+  let framesSinceJoin = Infinity;
+  const jitterUs = (): number => (syncController.videoJoining || framesSinceJoin < DEFAULT_TOLERANCE_CONFIG.slidingWindowSize
+    ? 0 : videoPipeline?.effectiveGapTimeoutUs ?? 0);
   const playout = hasLoc
     ? new LocPlayout(config, trackInfo.targetLatencyMs, handshakeRttMs, clock,
-      () => videoPipeline?.effectiveGapTimeoutUs ?? 0, () => audioOutput?.realign?.())
+      jitterUs, () => audioOutput?.realign?.())
     : null;
   /** The cushion in force; without LOC media, the static floor. */
   const cushionUs = (): number => playout?.cushionUs()
@@ -475,8 +496,11 @@ export function createPipelines(
         // Sync reference is guaranteed here — CommandDispatcher holds frames
         // until hasSyncReference() returns true, so this callback only fires
         // after the reference is established. No speculative fallback needed.
-        const timing = syncController.computeVideoRenderTime(captureTimestampUs);
+        const timing = syncController.computeVideoRenderTime(captureTimestampUs, playbackDelayUs);
         if (!timing) return clock.now() + playbackDelayUs; // safety: shouldn't happen
+        // A join's backlog is shown as it decodes; its lateness is not the network's.
+        framesSinceJoin = syncController.videoJoining ? 0 : framesSinceJoin + 1;
+        if (syncController.videoJoining) return timing.renderTimeUs + playbackDelayUs;
         // Frames held for the sync reference waited on the player, not the network.
         if (playout?.raisesOnLate && !fromHoldQueue) {
           playbackDelayUs = playout!.noteSlack(timing.renderTimeUs + playbackDelayUs - clock.now());
@@ -530,6 +554,9 @@ export function createPipelines(
       // The cushion the dispatcher adds to audio render times (peek only).
       // An armed hold drops before decode only audio late past its ceiling; the rest raises the cushion.
       getPlaybackDelayUs: () => playout?.armedCeilingUs ?? playout?.cushion.currentUs ?? cushionUs(),
+      getCushionUs: () => playout?.cushion.currentUs ?? cushionUs(),
+      // Audio dropped with its group raises the cushion like audio decoded late.
+      onLateAudio: (slackUs) => { if (playout?.raisesOnLate) playout.noteSlack(slackUs); },
     });
   }
 

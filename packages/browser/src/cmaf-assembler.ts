@@ -689,19 +689,18 @@ export class CmafAssembler {
       if (mediaType === 'audio') this.emitSegment(mediaType, segment, trackName, groupId, subgroupId);
       return;
     }
-    // Half a segment of slack: timestamp rounding is not a missing frame. A
-    // subgroup's video arrives in order on one stream, so a gap behind it is a
-    // skipped frame; only a newer group or another subgroup can fill it.
+    // Half a segment of slack: timestamp rounding is not a missing frame.
     const gap = span.start - emittedEnd > (span.end - span.start) / 2n;
-    const mayFill = mediaType === 'audio' || o.lastGroup === null || groupId > o.lastGroup
-      || (groupId === o.lastGroup && subgroupId !== undefined && subgroupId !== o.lastSubgroup);
+    const mayFill = this.mayFillGap(mediaType, groupId, subgroupId);
     if (gap && mayFill && mediaType === 'audio' && o.held.length === 0 && (hidden || this.audioGapBypass)) {
       o.stats.missing += gapFrames(span.start - emittedEnd, span.end - span.start);
       o.stats.passed++;
       this.emitSegment(mediaType, segment, trackName, groupId, subgroupId);
       return;
     }
-    if (gap && mayFill) {
+    // Video goes out in decode order: nothing passes an earlier held segment.
+    const behindHeld = mediaType === 'video' && o.held.length > 0 && o.held[0]!.start < span.start;
+    if ((gap && mayFill) || behindHeld) {
       o.held.push({ segment, trackName, groupId, subgroupId, ...span });
       o.held.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
       this.armHeldTimer(mediaType);
@@ -716,8 +715,19 @@ export class CmafAssembler {
   }
 
   /**
-   * Emit held segments that are now contiguous; on expiry, skip the gap ahead
-   * of the first. `countUnfilled`: the skip counts toward the audio gap bypass.
+   * A subgroup's video arrives in order on one stream, so a gap behind it is a
+   * skipped frame; only audio, a newer group or another subgroup can fill it.
+   */
+  private mayFillGap(mediaType: 'video' | 'audio', groupId: bigint, subgroupId: bigint | undefined): boolean {
+    const o = this.order[mediaType];
+    return mediaType === 'audio' || o.lastGroup === null || groupId > o.lastGroup
+      || (groupId === o.lastGroup && subgroupId !== undefined && subgroupId !== o.lastSubgroup);
+  }
+
+  /**
+   * Emit held segments that are now contiguous or follow a skipped frame; on
+   * expiry, skip the first gap that may still be filled.
+   * `countUnfilled`: the skip counts toward the audio gap bypass.
    */
   private releaseHeld(mediaType: 'video' | 'audio', expired: boolean, countUnfilled = expired): void {
     const o = this.order[mediaType];
@@ -727,7 +737,13 @@ export class CmafAssembler {
       const emittedEnd = o.end;
       const duration = head.end - head.start;
       const gap = emittedEnd === null ? 0n : head.start - emittedEnd;
-      if (gap > duration / 2n) {
+      // Late: an emit has already passed this video.
+      if (mediaType === 'video' && o.lastStart !== null && head.start < o.lastStart) {
+        o.held.shift();
+        o.stats.late++;
+        continue;
+      }
+      if (gap > duration / 2n && this.mayFillGap(mediaType, head.groupId, head.subgroupId)) {
         if (!skipGap) break;
         skipGap = false;
         o.stats.missing += gapFrames(gap, duration);

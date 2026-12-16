@@ -5,6 +5,8 @@
  * target up to SMOOTH_CEILING_MS, Smooth also sending the `throughput` hint.
  */
 
+import { shownLatencyMs } from '../shared/clock-drift.js';
+
 export type CongestionControl = 'low-latency' | 'throughput';
 
 /** The adaptive postures' expansion bound: the most late media may raise the playout buffer to (ms). */
@@ -76,6 +78,43 @@ export function playbackLatency(s: LatencySettings, catalogTargetMs?: number): P
   };
 }
 
+/**
+ * How long past the delay the player can hold a relay may keep media before dropping it. A
+ * dropped object costs the rest of its group, so a short hold-up gets this long to catch up.
+ */
+export const DELIVERY_PADDING_MS = 1000;
+
+/** `deliveryTimeout=MS` in the link: 0 sends none; absent or invalid follows the settings. */
+export function parseDeliveryTimeout(p: URLSearchParams): number | undefined {
+  return p.get('deliveryTimeout') === '0' ? 0 : positiveMs(p.get('deliveryTimeout'));
+}
+
+/**
+ * The delivery timeout the player asks for, or undefined for none: the longest delay the
+ * posture plays at plus DELIVERY_PADDING_MS. That is the target in Low latency and the
+ * buffer's bound in the others. Without one a relay keeps everything for a viewer that
+ * falls behind, until it ends the subscription. `allowed` is false where dropped groups do
+ * more harm than good ({@link timeoutSuits}).
+ */
+export function deliveryTimeoutMs(
+  s: LatencySettings, catalogTargetMs: number | undefined, allowed: boolean, override?: number,
+): number | undefined {
+  if (override !== undefined) return override > 0 ? Math.round(override) : undefined;
+  if (!allowed) return undefined;
+  const bound = playbackLatency(s, catalogTargetMs).smoothCeilingMs ?? s.targetLatencyMs ?? catalogTargetMs ?? 0;
+  return Math.round(bound) + DELIVERY_PADDING_MS;
+}
+
+/**
+ * Whether a broadcast takes a delivery timeout: LOC with one video quality. CMAF waits at the
+ * hole a dropped group leaves, and a quality switch can lose the groups it starts with.
+ */
+export function timeoutSuits(tracks: ReadonlyArray<{ readonly role?: string; readonly name?: string; readonly packaging?: string }>): boolean {
+  const of = (kind: string) => tracks.filter((t) => (t.role ?? t.name) === kind);
+  const media = [...of('video'), ...of('audio')];
+  return media.length > 0 && media.every((t) => t.packaging === 'loc') && of('video').length <= 1;
+}
+
 export function postureLabel(cc: CongestionControl | undefined): string {
   return cc === 'throughput' ? 'Smooth' : cc === 'low-latency' ? 'Low latency' : 'Browser default';
 }
@@ -109,9 +148,9 @@ export interface OverlayValues {
 const ms = (v: number | null): string => (v === null || !Number.isFinite(v) ? '—' : String(Math.round(v)));
 const msOrDash = (v: number | null): string => (v === null || !Number.isFinite(v) ? '—' : `${Math.round(v)} ms`);
 
-/** "target latency: 380 ms (initial: 250 ms [catalog]) · cc-algo: default · buffer: 299/313 ms" (audio/video). */
+/** "target latency: 380 ms (250 ms [catalog]) · cc-algo: default · buffer: 299/313 ms" (audio/video). */
 export function overlayLine(v: OverlayValues): string {
-  return `target latency: ${msOrDash(v.targetMs)} (initial: ${msOrDash(v.initialMs)} [${v.initialSource}])`
+  return `target latency: ${msOrDash(v.targetMs)} (${msOrDash(v.initialMs)} [${v.initialSource}])`
     + ` · cc-algo: ${ccLabel(v.cc)} · buffer: ${ms(v.audioMs)}/${ms(v.videoMs)} ms`;
 }
 
@@ -136,4 +175,26 @@ export function nextLiveState(prev: LiveState | null, isLive: boolean | undefine
   // Missing isLive reads as live: MSF requires the flag, and a relayed broadcast is live.
   if (isLive ?? true) return 'live';
   return prev === 'live' || prev === 'ended' ? 'ended' : 'vod';
+}
+
+/** Inputs behind the e2e readout at one status tick. */
+export interface ScreenLatencyReading {
+  /** Median capture-to-screen age of measured frames (ms), drift-corrected; null without samples. */
+  readonly medianMs: number | null;
+  /** This page's reference clock answered. */
+  readonly clockCalibrated: boolean;
+  /** The publisher follows the same reference clock. */
+  readonly clockShared: boolean;
+  /** The publisher's clock reads ahead of ours beyond the clock error. */
+  readonly clockFault: boolean;
+  /** Ages are relative to the first sample, not absolute. */
+  readonly relativeDelay: boolean;
+  readonly frozen: boolean;
+}
+
+/** The viewer's reported live latency (ms), as shown; null unless both ends follow one calibrated clock. */
+export function reportedLiveLatencyMs(r: ScreenLatencyReading): number | null {
+  const measured = r.clockCalibrated && r.clockShared && !r.clockFault && !r.relativeDelay && !r.frozen;
+  if (r.medianMs === null || !measured) return null;
+  return shownLatencyMs(r.medianMs);
 }

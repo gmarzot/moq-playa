@@ -136,12 +136,12 @@ describe('createWebTransport', () => {
     await expect(transport.resetSendStream!(writer, new Error('cancelled'))).resolves.toBeUndefined();
   });
 
-  it('auto-negotiate offers every draft, newest first', async () => {
+  it('auto mode offers drafts 22 and 18, newest first', async () => {
     const factory = createWebTransport();
     await factory('https://relay.example.com/moq');
 
     expect(capturedUrl).toBe('https://relay.example.com/moq');
-    expect(capturedOptions.protocols).toEqual(['moqt-22', 'moqt-18', 'moqt-16']);
+    expect(capturedOptions.protocols).toEqual(['moqt-22', 'moqt-18']);
   });
 
   it('draft-14: no protocols sent (h3 ALPN fallback)', async () => {
@@ -226,7 +226,7 @@ describe('createWebTransport', () => {
     await factory('https://localhost:4443');
 
     expect(capturedOptions.serverCertificateHashes).toBeDefined();
-    expect(capturedOptions.protocols).toEqual(['moqt-22', 'moqt-18', 'moqt-16']);
+    expect(capturedOptions.protocols).toEqual(['moqt-22', 'moqt-18']);
   });
 
   it('returned transport has handshakeRttMs', async () => {
@@ -275,7 +275,8 @@ describe('createWebTransport protocol fallback', () => {
   interface Constructed { options: any; closedCatches: number; }
   let constructed: Constructed[];
 
-  const stubWebTransport = (mode: { rejectWithProtocols?: boolean; rejectAlways?: boolean }) => {
+  /** `accept`: the drafts the server takes; it picks the last one offered, whatever the order. */
+  const stubWebTransport = (mode: { rejectWithProtocols?: boolean; rejectAlways?: boolean; accept?: string[] }) => {
     constructed = [];
     vi.stubGlobal('WebTransport', class {
       ready: Promise<void>;
@@ -285,13 +286,15 @@ describe('createWebTransport protocol fallback', () => {
         const rec: Constructed = { options, closedCatches: 0 };
         constructed.push(rec);
         const offered: string[] = options?.protocols ?? [];
+        const taken = mode.accept ? offered.filter((p) => mode.accept!.includes(p)) : offered;
         const reject = mode.rejectAlways === true
-          || (mode.rejectWithProtocols === true && offered.length > 0);
+          || (mode.rejectWithProtocols === true && offered.length > 0)
+          || (mode.accept !== undefined && offered.length > 0 && taken.length === 0);
         this.ready = reject
           ? Promise.reject(Object.assign(new Error('refused'), { source: 'session' }))
           : Promise.resolve();
         this.ready.catch(() => {}); // park local copy
-        if (!reject && offered.length > 0) this.protocol = offered[0];
+        if (!reject && offered.length > 0) this.protocol = mode.accept ? taken.at(-1) : offered[0];
         this.closed = { catch: (_fn: unknown) => { rec.closedCatches++; return Promise.resolve(); } };
       }
     });
@@ -307,34 +310,48 @@ describe('createWebTransport protocol fallback', () => {
     expect(transport.protocol).toBe('moqt-16'); // negotiated value passes through
   });
 
-  it('auto mode retries once without protocols when the offering attempt fails', async () => {
+  it('auto mode takes the server\'s pick of 22 or 18 in one dial, never 16', async () => {
+    stubWebTransport({ accept: ['moqt-16', 'moqt-18', 'moqt-22'] });
+    const transport = await createWebTransport()('https://r:4433');
+    expect(constructed).toHaveLength(1);
+    expect(transport.protocol).toBe('moqt-18');
+
+    stubWebTransport({ accept: ['moqt-16', 'moqt-22'] });
+    expect((await createWebTransport()('https://r:4433')).protocol).toBe('moqt-22');
+    expect(constructed).toHaveLength(1);
+  });
+
+  it('auto mode offers draft 16 when 22 and 18 are refused', async () => {
+    stubWebTransport({ accept: ['moqt-16'] });
+    const transport = await createWebTransport()('https://r:4433');
+    expect(constructed.map((c) => c.options.protocols)).toEqual([['moqt-22', 'moqt-18'], ['moqt-16']]);
+    expect(transport.protocol).toBe('moqt-16');
+  });
+
+  it('auto mode retries without protocols when every offer fails', async () => {
     stubWebTransport({ rejectWithProtocols: true });
     const transport = await createWebTransport()('https://r:4433');
 
-    expect(constructed).toHaveLength(2);
-    expect(constructed[0]!.options.protocols).toEqual(['moqt-22', 'moqt-18', 'moqt-16']);
-    expect(constructed[1]!.options.protocols).toBeUndefined();
-    // No negotiated protocol on the fallback path — the adapter
-    // negotiates in-band via CLIENT_SETUP.
+    expect(constructed.map((c) => c.options.protocols)).toEqual([['moqt-22', 'moqt-18'], ['moqt-16'], undefined]);
+    // No negotiated protocol on the last attempt: the adapter negotiates in-band via CLIENT_SETUP.
     expect(transport.protocol).toBeUndefined();
   });
 
-  it('preserves the cert hash on the fallback attempt', async () => {
+  it('preserves the cert hash on the fallback attempts', async () => {
     stubWebTransport({ rejectWithProtocols: true });
     const hash = new Uint8Array([0xAB]).buffer;
     await createWebTransport({ certHash: hash })('https://r:4433');
 
-    expect(constructed[1]!.options.serverCertificateHashes).toEqual([{
-      algorithm: 'sha-256',
-      value: hash,
-    }]);
+    for (const rec of constructed.slice(1)) {
+      expect(rec.options.serverCertificateHashes).toEqual([{ algorithm: 'sha-256', value: hash }]);
+    }
   });
 
-  it('throws an error mentioning both attempts when the bare retry also fails', async () => {
+  it('throws an error mentioning every attempt when the bare retry also fails', async () => {
     stubWebTransport({ rejectAlways: true });
     await expect(createWebTransport()('https://r:4433'))
-      .rejects.toThrow(/protocols=\[moqt-22,moqt-18,moqt-16\][\s\S]*retry without protocols/);
-    expect(constructed).toHaveLength(2);
+      .rejects.toThrow(/protocols=\[moqt-22,moqt-18\][\s\S]*protocols=\[moqt-16\][\s\S]*retry without protocols/);
+    expect(constructed).toHaveLength(3);
   });
 
   // A pinned draft-16+ session negotiates its version only via WT-Protocol;

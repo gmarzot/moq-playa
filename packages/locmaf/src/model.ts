@@ -2,7 +2,7 @@
  * LOCMAF Object model: the two payload shapes, genBoxes, and the header
  * field map in wire form.
  *
- * @see draft-einarsson-moq-locmaf-01 sections 7, 8, 9
+ * @see draft-einarsson-moq-locmaf-02 sections 7, 8, 9
  * @module
  */
 

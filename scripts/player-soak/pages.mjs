@@ -14,6 +14,7 @@ export function playerPageQuery(c, extra = '') {
   if (latency) query.set('latency', latency);
   if (c.auto) query.set('auto', '1');
   if (c.level !== undefined) query.set('level', String(c.level));
+  if (c.pauseWhenHidden) query.set('pauseWhenHidden', '1');
   for (const [k, v] of new URLSearchParams(extra)) query.set(k, v);
   return query;
 }

@@ -4,7 +4,7 @@ import { LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, serializeLocm
 import { observeLocmafDelivery, assessLocmafDelivery, observeConnectionObjects } from '../../examples/_tests/player-acceptance/received.js';
 import { buildChunk, videoInit, SYNC_FLAGS } from '../../packages/locmaf/test-support/cmaf.js';
 
-const catalog = { version: '1', tracks: ['video', 'audio'].map((name) => ({ name, packaging: 'locmaf', locmafVersion: '0.3', initRef: name })),
+const catalog = { version: '1', tracks: ['video', 'audio'].map((name) => ({ name, packaging: 'locmaf', packagingMetadata: 'version=0.4', initRef: name })),
   initDataList: ['video', 'audio'].map((id) => ({ id, type: 'inline', data: 'AAAA' })) };
 const data = (alias: number, group: number, object: number, payload: Uint8Array): MoqtObject => ({
   kind: 'data', trackAlias: varint(alias), groupId: varint(group), subgroupId: varint(0), objectId: varint(object), publisherPriority: 128, payload,
@@ -57,7 +57,7 @@ describe('browser-received LOCMAF qualification', () => {
     expect(assessLocmafDelivery(observed(true))).toEqual(['locmaf-subgroup-mapping']);
   });
   it('rejects missing init references and incorrect packaging/version', () => {
-    for (const change of [{ initResolved: false }, { packaging: 'cmaf' }, { locmafVersion: '0.2' }]) {
+    for (const change of [{ initResolved: false }, { packaging: 'cmaf' }, { packagingMetadata: 'version=0.3' }]) {
       const evidence = observed();
       Object.assign(evidence.catalog!.tracks[0]!, change);
       expect(assessLocmafDelivery(evidence)).toEqual(['locmaf-catalog']);

@@ -321,7 +321,9 @@ export type PlayerRecoveryAction =
      * @see draft-ietf-moq-transport-18 §15.10.3 (renumbered)
      */
     readonly type: 'track_resubscribe';
-    readonly trigger: 'too_far_behind';
+    readonly trigger: 'too_far_behind' | 'internal_error' | 'excessive_load' | 'update_failed' | 'expired';
+    /** The publisher's Error Reason, when it gave one. */
+    readonly reason?: string;
     readonly trackName: string;
     readonly mediaType: 'video' | 'audio';
   };

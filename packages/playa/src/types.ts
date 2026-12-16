@@ -131,7 +131,7 @@ export interface PlayerOptions {
  */
 export type PlaybackUpdate = {
   readonly [K in 'targetLatencyMs' | 'latencyMode' | 'smoothFloorMs' | 'smoothCeilingMs'
-    | 'renderCushionFloorMs' | 'renderCushionMaxMs' | 'maxCatchUpRate' | 'logLevel']?: MoqtPlayerConfig[K] | undefined;
+    | 'renderCushionFloorMs' | 'renderCushionMaxMs' | 'maxCatchUpRate' | 'logLevel' | 'deliveryTimeoutMs' | 'analytics']?: MoqtPlayerConfig[K] | undefined;
 };
 
 /** Quality level exposed to UI (e.g., for a quality selector menu). */

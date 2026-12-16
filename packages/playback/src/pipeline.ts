@@ -53,6 +53,10 @@ export interface PipelineOptions {
      * it: a frame the cushion still covers plays on time.
      */
     readonly getPlaybackDelayUs?: () => number;
+    /** The playout cushion in force (µs): an audio frame's slot is its render time plus this. Default: `getPlaybackDelayUs`. */
+    readonly getCushionUs?: () => number;
+    /** An audio frame came after its slot, once its group had been left: its slack (µs), negative. */
+    readonly onLateAudio?: (slackUs: number) => void;
 }
 
 /**
@@ -69,6 +73,7 @@ export class PlaybackPipeline {
     private readonly recovery: RecoveryController | undefined;
 
     private readonly buffer: JitterBuffer;
+    private readonly maxBufferDepth: number;
     private readonly gapDetector: GapDetector;
     private readonly decoderState: DecoderStateMachine;
 
@@ -91,6 +96,9 @@ export class PlaybackPipeline {
 
     /** Timestamp when we first started waiting for active group completion. */
     private activeGroupWaitStartUs: number | null = null;
+
+    /** When the next video frame was found missing; null again once a frame is released. */
+    private missingVideoSinceUs: number | null = null;
 
     /**
  * Minimum group ID accepted by pushObject().
@@ -130,6 +138,15 @@ export class PlaybackPipeline {
     private _lastAudioReanchorUs = Number.NEGATIVE_INFINITY;
     private _lateAudioDrops = 0;
     private readonly getPlaybackDelayUs: (() => number) | undefined;
+    private readonly getCushionUs: (() => number) | undefined;
+    private readonly onLateAudio: ((slackUs: number) => void) | undefined;
+    /** Audio frame length (µs), from consecutive objects of a group; null with one-frame groups. */
+    private audioFrameUs: bigint | null = null;
+    /** Audio groups left unfinished, each with the next object it owed. */
+    private readonly leftAudioGroups = new Map<bigint, bigint>();
+    private static readonly MAX_LEFT_AUDIO_GROUPS = 16;
+    /** Time a released audio frame needs to reach the output: a tick and the decode. */
+    private static readonly AUDIO_RELEASE_LEAD_US = 30_000;
     /** Sustained audio lateness before re-anchoring (one jittery frame must not). */
     /** How long video waits on an advertised audio track to anchor the shared
      *  reference before anchoring itself. */
@@ -178,6 +195,8 @@ export class PlaybackPipeline {
         this.recovery = opts.recovery;
         this._videoOnly = opts.videoOnly ?? false;
         this.getPlaybackDelayUs = opts.getPlaybackDelayUs;
+        this.getCushionUs = opts.getCushionUs ?? opts.getPlaybackDelayUs;
+        this.onLateAudio = opts.onLateAudio;
         this.isLive = opts.isLive ?? true;
 
         // Bounded release: live video defaults to 5 objects/tick + 3 max
@@ -192,6 +211,7 @@ export class PlaybackPipeline {
             : 0;
 
         this.buffer = new JitterBuffer(opts.config.maxBufferDepth);
+        this.maxBufferDepth = opts.config.maxBufferDepth;
         this.configuredGapTimeoutUs = opts.config.gapTimeoutUs;
         this.gapDetector = new GapDetector({
             gapTimeoutUs: opts.config.gapTimeoutUs,
@@ -241,6 +261,12 @@ export class PlaybackPipeline {
     /** Last consumed group ID — for track switch subscription filters. */
     get currentGroupId(): bigint {
         return this.lastConsumedGroupId;
+    }
+
+    /** Interarrival jitter from capture timestamps (ms); null until measured or without adaptive tolerance. */
+    get arrivalJitterMs(): number | null {
+        const t = this.adaptiveTolerance;
+        return t && t.jitterSamples > 0 ? t.jitterEmaMs : null;
     }
 
     /** Number of distinct groups currently in the jitter buffer. */
@@ -354,6 +380,8 @@ export class PlaybackPipeline {
             return;
         }
 
+        if (this.dropLeftAudio(obj, headers)) return;
+
         // Reject stale objects: both from before skip/reset targets AND
         // from groups already consumed during normal forward progress.
         // Late-arriving old groups from QUIC reordering can poison decode
@@ -443,8 +471,10 @@ export class PlaybackPipeline {
         this.minAcceptGroupId = firstGroupId;
         this.lastKeyframeWaitingGroupId = -1n;
         this.lastCaptureUs = null;
+        this.forgetAudioGroups();
         this._throttled = false;
         this.activeGroupWaitStartUs = null;
+        this.missingVideoSinceUs = null;
         this.gapDetector.reset();
         // The new track is not ended, and its configuration must reach the
         // decoder even when its bytes equal the old track's.
@@ -500,11 +530,13 @@ export class PlaybackPipeline {
         this.minAcceptGroupId = targetGroupId ?? -1n;
         this.lastKeyframeWaitingGroupId = -1n;
         this.lastCaptureUs = null;
+        this.forgetAudioGroups();
         this.resetPending = true;
         this._throttled = false;
         this._trackEnded = false;
         this.endedGroups.clear();
         this.activeGroupWaitStartUs = null;
+        this.missingVideoSinceUs = null;
         this._lateAudioSinceUs = null;
         this.gapDetector.reset();
         this.adaptiveTolerance?.reset();
@@ -534,9 +566,12 @@ export class PlaybackPipeline {
         if (this.resetPending && this.buffer.size > 0) {
             const top = this.buffer.peek()!;
             // Only accept a group that starts with objectId 0 (keyframe).
-            // Stale mid-group objects from the old subscription are
-            // discarded by extracting + dropping them.
+            // Mid-group objects are dropped; video first waits for the head.
             if (top.objectId !== 0n) {
+                if (this.mediaType === 'video') {
+                    if (!this.missingVideoMayArrive(top.groupId, true)) this.discardBefore(top.groupId + 1n);
+                    return;
+                }
                 this.buffer.extract();
                 this.decrementGroupCount(top.groupId);
                 return; // wait for a keyframe-starting group
@@ -565,6 +600,7 @@ export class PlaybackPipeline {
                 } as PlaybackEvent);
             }
             this.onEvent({ type: 'timeline_jump', fromGroupId, toGroupId: jump.groupId, jumpUs: jump.jumpUs });
+            this.forgetAudioGroups();
             this.moveToGroup(jump.groupId);
         }
 
@@ -616,6 +652,7 @@ export class PlaybackPipeline {
             // causing a double-reset: audio resets → re-establishes reference →
             // video resets → wipes reference. The caller (MoqtPlayer) coordinates
             // sync reset via handlePipelineEvent, resetting once per tick cycle.
+            this.leaveAudioGroups(target);
             this.moveToGroup(target);
         }
 
@@ -644,17 +681,9 @@ export class PlaybackPipeline {
         if (this.mediaType === 'video' && this.activeGroupWaitStartUs !== null) {
             const elapsed = this.clock.now() - this.activeGroupWaitStartUs;
             if (elapsed > this.gapDetector.gapTimeoutUs) {
-                const nextGroupId = this.lastConsumedGroupId + 1n;
-                this.onEvent({
-                    type: 'partial_group_abandoned',
-                    fromGroupId: this.lastConsumedGroupId,
-                    toGroupId: nextGroupId,
-                    reason: 'intra-group timeout',
-                } as PlaybackEvent);
-                this.endedGroups.add(this.lastConsumedGroupId);
+                this.abandonCurrentGroup('intra-group timeout');
                 const decision = this.decoderState.notifyGap();
                 this.emitFsmDecision(decision);
-                this.activeGroupWaitStartUs = null;
             }
         }
 
@@ -687,14 +716,23 @@ export class PlaybackPipeline {
             // New group boundary: for video, don't silently transition from
             // a partial group. If the current group wasn't ended (END_OF_GROUP),
             // wait for the intra-group timeout to explicitly abandon it.
-            // Audio is independently decodable — transitions are always safe.
+            // Audio is independently decodable, so a transition is always safe, but
+            // a stalled group's missing frames are waited for until their slot.
             if (top.groupId > this.lastConsumedGroupId && this.lastConsumedGroupId >= 0n) {
                 if (this.mediaType === 'video' && !this.endedGroups.has(this.lastConsumedGroupId)) {
                     if (this.activeGroupWaitStartUs === null) {
-                        this.activeGroupWaitStartUs = this.clock.now();
+                        this.activeGroupWaitStartUs = this.missingVideoSinceUs ?? this.clock.now();
                     }
                     break;
                 }
+                if (this.mediaType === 'audio') {
+                    const hole = this.audioHoleBefore(top);
+                    if (hole && this.canStillPlay(hole)) break;
+                    if (hole) this.leaveAudioGroups(top.groupId);
+                    else if (this.nextExpectedObjectId === 1n) this.audioFrameUs = null;
+                }
+                if (this.mediaType === 'video' && top.objectId > 0n
+                    && this.missingVideoMayArrive(top.groupId, true)) break;
                 this.activeGroupWaitStartUs = null;
                 this.endedGroups.delete(this.lastConsumedGroupId);
             }
@@ -705,21 +743,19 @@ export class PlaybackPipeline {
             }
 
             // Intra-group contiguity (video only): if object N is missing
-            // but N+1 is available, skip the rest of this group — decoding
-            // N+1 without N's reference produces artifacts. Audio chunks
-            // are independently decodable (LOC §4.1) so gaps are harmless.
+            // but N+1 is available, wait for N, then skip the rest of this
+            // group — decoding N+1 without N's reference produces artifacts.
+            // Audio chunks are independently decodable (LOC §4.1) so gaps
+            // are harmless.
             if (this.mediaType === 'video' && top.objectId > this.nextExpectedObjectId) {
+                if (this.missingVideoMayArrive(top.groupId, this.nextExpectedObjectId === 0n)) break;
                 // Discard remaining objects in this group — they can't
                 // decode correctly without the missing reference.
-                const skipGroupId = top.groupId;
-                while (this.buffer.size > 0) {
-                    const peek = this.buffer.peek();
-                    if (!peek || peek.groupId !== skipGroupId) break;
-                    this.buffer.extract();
-                    this.decrementGroupCount(skipGroupId);
-                }
-                this.lastConsumedGroupId = skipGroupId;
+                this.discardBefore(top.groupId + 1n);
+                this.lastConsumedGroupId = top.groupId;
                 this.nextExpectedObjectId = 0n;
+                // What is left is a later group: it need not wait for this one.
+                if (this.buffer.size > 0 && !this.endedGroups.has(top.groupId)) this.abandonCurrentGroup('missing frame');
                 // Let decoder know it needs a fresh keyframe
                 const decision = this.decoderState.notifyGap();
                 this.emitFsmDecision(decision);
@@ -734,6 +770,7 @@ export class PlaybackPipeline {
             }
 
             this.nextExpectedObjectId = obj.objectId + 1n;
+            this.missingVideoSinceUs = null;
             released++;
 
             // Track last consumed group
@@ -744,6 +781,92 @@ export class PlaybackPipeline {
     }
 
     // ─── Internal ───────────────────────────────────────────────────
+
+    /** Let the next group start although the current one did not end. */
+    private abandonCurrentGroup(reason: string): void {
+        this.onEvent({
+            type: 'partial_group_abandoned',
+            fromGroupId: this.lastConsumedGroupId,
+            toGroupId: this.lastConsumedGroupId + 1n,
+            reason,
+        } as PlaybackEvent);
+        this.endedGroups.add(this.lastConsumedGroupId);
+        this.activeGroupWaitStartUs = null;
+    }
+
+    /**
+     * Whether to wait for the frames missing before the buffered ones of `groupId`:
+     * a FETCH or fill can deliver them after live frames of the same group. Ends at
+     * the gap timeout (at least the configured one for a join's first group, before
+     * any jitter is measured), when the buffer fills, and, with the head missing,
+     * once a later group can start.
+     */
+    private missingVideoMayArrive(groupId: bigint, headMissing: boolean): boolean {
+        if (!this.isLive || this.buffer.size * 2 >= this.maxBufferDepth) return false;
+        if (headMissing && this.lowestBufferedHead(groupId) !== null) return false;
+        const now = this.clock.now();
+        this.missingVideoSinceUs ??= now;
+        const timeoutUs = this.resetPending
+            ? Math.max(this.gapDetector.gapTimeoutUs, this.configuredGapTimeoutUs)
+            : this.gapDetector.gapTimeoutUs;
+        return now - this.missingVideoSinceUs < timeoutUs;
+    }
+
+    /** Capture times of the first audio frame missing from the current group and of `next`; null when none is missing. */
+    private audioHoleBefore(next: { groupId: bigint; objectId: bigint }): { missingUs: bigint; nextUs: bigint } | null {
+        if (this.audioFrameUs === null || this.lastCaptureUs === null) return null;
+        if (this.endedGroups.has(this.lastConsumedGroupId)) return null;
+        const nextUs = this.headerMap.get(`${next.groupId}:${next.objectId}`)?.captureTimestamp;
+        if (nextUs === undefined) return null;
+        const missingUs = this.lastCaptureUs + this.audioFrameUs;
+        return 2n * (nextUs - missingUs) > this.audioFrameUs ? { missingUs, nextUs } : null;
+    }
+
+    /** The missing frame's slot is still ahead, and waiting neither makes the next group late nor fills the buffer. */
+    private canStillPlay(hole: { missingUs: bigint; nextUs: bigint }): boolean {
+        if (this.buffer.size * 2 >= this.maxBufferDepth) return false;
+        const missing = this.sync.computeAudioRenderTime(hole.missingUs);
+        const next = this.sync.computeAudioRenderTime(hole.nextUs);
+        if (missing === null || next === null) return false;
+        const offsetUs = Math.min(missing.offsetUs, next.offsetUs - PlaybackPipeline.AUDIO_RELEASE_LEAD_US);
+        return offsetUs + (this.getCushionUs?.() ?? 0) > 0;
+    }
+
+    /** Moving on to `target`: remember the audio groups before it that have not ended. */
+    private leaveAudioGroups(target: bigint): void {
+        if (this.audioFrameUs === null || this.lastConsumedGroupId < 0n) return;
+        if (target - this.lastConsumedGroupId > BigInt(PlaybackPipeline.MAX_LEFT_AUDIO_GROUPS)) return;
+        for (let g = this.lastConsumedGroupId; g < target; g++) {
+            if (this.endedGroups.has(g)) continue;
+            this.leftAudioGroups.set(g, g === this.lastConsumedGroupId ? this.nextExpectedObjectId : 0n);
+        }
+        for (const g of this.leftAudioGroups.keys()) {
+            if (this.leftAudioGroups.size <= PlaybackPipeline.MAX_LEFT_AUDIO_GROUPS) break;
+            this.leftAudioGroups.delete(g);
+        }
+    }
+
+    /**
+     * Drop a frame of an audio group already left, and report its lateness.
+     * Not when it is late past the drop limit: no allowed delay would cover it.
+     */
+    private dropLeftAudio(obj: MoqtObjectData, headers?: LocHeaders): boolean {
+        const owed = this.leftAudioGroups.get(obj.groupId);
+        if (owed === undefined || obj.objectId < owed) return false;
+        this.leftAudioGroups.set(obj.groupId, obj.objectId + 1n);
+        this._lateAudioDrops++;
+        const timing = headers?.captureTimestamp !== undefined
+            ? this.sync.computeAudioRenderTime(headers.captureTimestamp) : null;
+        if (timing === null || this.isLate(timing)) return true;
+        const slackUs = timing.offsetUs + (this.getCushionUs?.() ?? 0);
+        if (slackUs < 0) this.onLateAudio?.(slackUs);
+        return true;
+    }
+
+    private forgetAudioGroups(): void {
+        this.audioFrameUs = null;
+        this.leftAudioGroups.clear();
+    }
 
     /**
  * Drop oldest whole groups when backlog exceeds maxBacklogGroups.
@@ -862,7 +985,13 @@ export class PlaybackPipeline {
         const key = `${obj.groupId}:${obj.objectId}`;
         const headers = this.headerMap.get(key) ?? {};
         this.headerMap.delete(key);
-        if (headers.captureTimestamp !== undefined) this.lastCaptureUs = headers.captureTimestamp;
+        if (headers.captureTimestamp !== undefined) {
+            if (this.mediaType === 'audio' && this.lastCaptureUs !== null && headers.captureTimestamp > this.lastCaptureUs
+                && obj.groupId === this.lastConsumedGroupId && obj.objectId === this.nextExpectedObjectId) {
+                this.audioFrameUs = headers.captureTimestamp - this.lastCaptureUs;
+            }
+            this.lastCaptureUs = headers.captureTimestamp;
+        }
 
         // 1. Configure decoder if the object carries codec config for this
         //    media type. DecoderStateMachine.configure dedupes equal bytes.
@@ -916,7 +1045,7 @@ export class PlaybackPipeline {
         let renderTimeUs: number;
         if (headers.captureTimestamp !== undefined) {
             const timing = this.mediaType === 'video'
-                ? this.sync.computeVideoRenderTime(headers.captureTimestamp)
+                ? this.sync.computeVideoDecodeTiming(headers.captureTimestamp)
                 : this.sync.computeAudioRenderTime(headers.captureTimestamp);
 
             if (timing === null) {
@@ -1018,12 +1147,11 @@ export class PlaybackPipeline {
             const decision = this.decoderState.processVideoChunk(chunk, marking);
 
             // Detect live join: NEEDS_KEYFRAME → DECODING (first keyframe decoded)
-            // Apply video join re-anchor to prevent startup stutter.
+            // Video catches up with the audio clock from here.
             if (prevState === 'needs_keyframe' && this.decoderState.state === 'decoding'
                 && headers.captureTimestamp !== undefined) {
-                this.sync.onVideoJoin(headers.captureTimestamp);
-                // Recompute render time with the offset applied
-                const recomputed = this.sync.computeVideoRenderTime(headers.captureTimestamp);
+                this.sync.onVideoJoin();
+                const recomputed = this.sync.computeVideoDecodeTiming(headers.captureTimestamp);
                 if (recomputed) {
                     renderTimeUs = recomputed.renderTimeUs;
                 }
@@ -1066,6 +1194,8 @@ export class PlaybackPipeline {
                 mediaType: this.mediaType,
                 reason: (decision as any).reason ?? 'gap',
             });
+            // The emptied decoder has no output left to clear the throttle.
+            this._throttled = false;
         } else if (decision.action === 'flush') {
             this.onCommand({
                 type: 'flush',
@@ -1134,6 +1264,7 @@ export class PlaybackPipeline {
         this.endedGroups.add(this.lastConsumedGroupId);
         this.nextExpectedObjectId = 0n;
         this.activeGroupWaitStartUs = null;
+        this.missingVideoSinceUs = null;
         this.lastCaptureUs = null;
     }
 

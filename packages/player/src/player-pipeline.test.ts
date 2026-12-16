@@ -1007,6 +1007,47 @@ describe('createPipelines — LOC cushion cap by requested congestion control', 
     expect(lastUs).toBeGreaterThanOrEqual(200_000);
   });
 
+  describe('audio that arrives after its group was left', () => {
+    const FRAME_US = 20_000;
+
+    /** 5 s of 10-frame audio groups; the second half of group 20 arrives 300 ms late. */
+    function stalledTail(overrides: Partial<MoqtPlayerConfig>) {
+      const s = session(overrides);
+      const audio = s.result.audioPipeline!;
+      audio.configure(new Uint8Array([1]));
+      const push = (frame: number) => audio.pushObject({
+        kind: 'data', trackAlias: varint(1), groupId: varint(Math.floor(frame / 10)), subgroupId: varint(0),
+        objectId: varint(frame % 10), publisherPriority: 128, extensions: undefined, payload: new Uint8Array([1]),
+      }, { captureTimestamp: 1_000_000n + BigInt(frame * FRAME_US) });
+      for (let frame = 0; frame < 250; frame++) {
+        s.at(100_000 + frame * FRAME_US);
+        if (frame < 205 || frame >= 210) push(frame);
+        if (frame === 220) for (let f = 205; f < 210; f++) push(f);
+        audio.tick();
+        if (frame % 5 === 0) s.frame(1_000_000 + frame * FRAME_US);
+      }
+      return { ...s, drops: audio.lateAudioDrops };
+    }
+
+    it.each([
+      ['smooth', { latencyMode: 'smooth', smoothFloorMs: 200 }],
+      ['live', {}],
+    ] as const)('%s: raises the cushion by its lateness and realigns audio', (_mode, overrides) => {
+      const s = stalledTail(overrides);
+      expect(s.drops).toBe(5);
+      // Due 300 ms earlier, against a 200 ms cushion.
+      expect(s.cushionUs()).toBe(200_000 + 100_000 + SMOOTH_MARGIN_US);
+      expect(s.realigns()).toBe(1);
+    });
+
+    it('low latency: the cushion stays', () => {
+      const s = stalledTail(cc('low-latency'));
+      expect(s.drops).toBe(5);
+      expect(s.cushionUs()).toBe(200_000);
+      expect(s.realigns()).toBe(0);
+    });
+  });
+
   it('live: a later, larger lateness raises a held cushion again', () => {
     const s = session({});
     s.anchor();
@@ -1069,6 +1110,108 @@ describe('createPipelines — LOC cushion cap by requested congestion control', 
     }
     expect(seen.some((us) => us > 2_000_000 && us < RENDER_CUSHION_BURST_MAX_US)).toBe(true);
     expect(prevUs).toBe(RENDER_CUSHION_BURST_MAX_US);
+  });
+
+  it('smooth: arrivals on a hidden page do not raise the cushion, nor lateness just after it returns', () => {
+    const doc = { visibilityState: 'visible' };
+    vi.stubGlobal('document', doc);
+    try {
+      const s = session({ latencyMode: 'smooth' });
+      const raises = () => s.result.latencyPolicy!.stats.raises;
+      /** A frame whose base render time is 2 s before now. */
+      const lateFrame = (nowUs: number) => { s.at(nowUs); s.frame(nowUs - 1_100_000); };
+      s.anchor();
+      s.at(200_000);
+      s.frame(1_100_000);
+      const startUs = s.cushionUs();
+
+      doc.visibilityState = 'hidden';
+      lateFrame(4_000_000);
+      lateFrame(4_100_000);
+      expect(raises()).toBe(0);
+      expect(s.cushionUs()).toBeLessThanOrEqual(startUs);
+
+      doc.visibilityState = 'visible';
+      lateFrame(4_500_000);
+      expect(raises()).toBe(0);
+      lateFrame(8_000_000);
+      expect(raises()).toBe(1);
+      expect(s.cushionUs()).toBeGreaterThan(startUs);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('a join shows its backlog as it decodes, then plays in step with audio, in every mode', () => {
+    for (const mode of ALL_MODES) {
+      const s = session(cc(mode));
+      s.anchor();
+      s.result.syncController.onVideoJoin();
+      const cushion = s.schedule();
+      // 1 s of backlog decodes at 5 ms a frame, then live frames arrive 40 ms after capture.
+      const captures = Array.from({ length: 90 }, (_, i) => 100_000 + i * 33_333);
+      let nowUs = 100_000;
+      let inStep = 0;
+      for (const capture of captures) {
+        nowUs = Math.max(nowUs + 5_000, baseRenderUs(capture));
+        s.at(nowUs);
+        const slotUs = baseRenderUs(capture) + cushion;
+        expect(s.frame(capture)).toBe(Math.max(nowUs, slotUs));
+        if (slotUs >= nowUs) inStep++;
+      }
+      expect(inStep).toBeGreaterThan(60);
+      expect(s.cushionUs()).toBe(cushion);
+    }
+  });
+
+  it('neither the lateness nor the jitter of a join on a slow link raises the cushion', () => {
+    for (const overrides of [{}, { latencyMode: 'smooth' as const, smoothFloorMs: 0 }]) {
+      const s = session(overrides, () => 2_000_000);
+      s.anchor();
+      s.result.syncController.onVideoJoin();
+      const cushion = s.schedule();
+      expect(cushion).toBe(200_000);
+      // 1 s behind, at 1.2x real time: in step after 5 s, past the startup grace.
+      let joinedUs = 0;
+      for (let t = 0; t < 6_000_000 && s.result.syncController.videoJoining; t += 27_778) {
+        s.at(100_000 + t);
+        s.frame(Math.round(-cushion + 1.2 * t));
+        expect(s.cushionUs()).toBe(cushion);
+        joinedUs = t;
+      }
+      expect(joinedUs).toBeGreaterThan(4_900_000);
+      expect(joinedUs).toBeLessThan(5_100_000);
+    }
+  });
+
+  it('the jitter estimate counts again once its window holds live frames only', () => {
+    const s = session({}, () => 2_000_000);
+    s.anchor();
+    s.result.syncController.onVideoJoin();
+    const cushion = s.schedule();
+    s.at(200_000);
+    s.frame(500_000);
+    const live = (i: number) => {
+      s.at(200_000 + i * 33_333);
+      s.frame(1_100_000 + i * 33_333);
+      return s.cushionUs();
+    };
+    for (let i = 0; i < 128; i++) expect(live(i)).toBe(cushion);
+    live(128);
+    expect(live(129)).toBeGreaterThan(cushion);
+  });
+
+  it('a join that stops gaining on audio raises the cushion like other late video', () => {
+    const s = session({ latencyMode: 'smooth', smoothFloorMs: 0 });
+    s.anchor();
+    s.result.syncController.onVideoJoin();
+    const cushion = s.schedule();
+    for (let t = 0; t < 8_000_000; t += 33_333) {
+      s.at(100_000 + t);
+      s.frame(1_000_000 - cushion - 600_000 + t);
+    }
+    expect(s.result.syncController.videoJoining).toBe(false);
+    expect(s.cushionUs()).toBeGreaterThanOrEqual(cushion + 600_000);
   });
 
   it('a burst arriving inside the cushion presents at even frame spacing, not at arrival, in every mode', () => {
