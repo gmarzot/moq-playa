@@ -142,6 +142,12 @@ const SWITCH_STAGING_TIMEOUT_MS = 3_000;
  */
 const SWITCH_NO_DATA_TIMEOUT_MS = 10_000;
 
+/**
+ * How long a live step down for the link runs beside the old track. With nothing
+ * of the new one by then the old track's backlog fills the link, and it goes.
+ */
+const STEP_DOWN_OVERLAP_MS = 1_000;
+
 /** Pipeline drain cadence (~60fps), for both the timer and the arrival pump. */
 const TICK_INTERVAL_MS = 16;
 const TICK_INTERVAL_US = TICK_INTERVAL_MS * 1_000;
@@ -1052,6 +1058,8 @@ export class MoqtPlayer {
     /** When the held group had to go out (µs): the new track's copy of it comes too late. */
     oldGroupReleasedUs?: number;
     boundariesMissed?: number;
+    /** The old track was unsubscribed ahead of the commit. */
+    oldTrackDropped?: boolean;
   } | null = null;
 
   /**
@@ -1095,6 +1103,8 @@ export class MoqtPlayer {
   private switchStagingTimeout: ReturnType<typeof setTimeout> | null = null;
   /** No-data guard of the pending video switch (see SWITCH_NO_DATA_TIMEOUT_MS). */
   private switchNoDataTimeout: ReturnType<typeof setTimeout> | null = null;
+  /** Drops the old track of a step down that gets nothing of the new one (see STEP_DOWN_OVERLAP_MS). */
+  private stepDownOverlapTimeout: ReturnType<typeof setTimeout> | null = null;
   /** Ends the wait for the second track to reach the group boundary of a switch. */
   private switchBoundaryTimeout: ReturnType<typeof setTimeout> | null = null;
 
@@ -3359,10 +3369,12 @@ export class MoqtPlayer {
     // group (which was already rendered in the old resolution), preventing
     // visual backtrack and A/V desync from past-timestamp bursts.
     // Across views the group IDs are numbered independently, so a live view
-    // switch joins at the new track's next group boundary instead.
+    // switch joins at the new track's next group boundary instead. So does a live
+    // step down for the link: the playing group can be seconds behind live.
     const currentGroup = this.videoPipeline?.currentGroupId ?? -1n;
     const isLive = targetTrack?.isLive === true;
-    const nextGroup = currentGroup >= 0n && !(viewChange && isLive) ? currentGroup + 1n : undefined;
+    const joinsLive = isLive && (viewChange !== undefined || abrAction === 'downshift');
+    const nextGroup = currentGroup >= 0n && !joinsLive ? currentGroup + 1n : undefined;
     const subscribeOptions = nextGroup !== undefined
       ? {
           ...this.mediaSubscribeOptions(isLive),
@@ -3414,6 +3426,16 @@ export class MoqtPlayer {
         this.log.warn('[SWITCH] "%s" delivered nothing in %dms — abandoning the switch', trackName, SWITCH_NO_DATA_TIMEOUT_MS);
         this.abortPendingVideoSwitch(sw, new Error(`no media from "${trackName}" within ${SWITCH_NO_DATA_TIMEOUT_MS} ms`));
       }, SWITCH_NO_DATA_TIMEOUT_MS);
+      if (this.stepDownOverlapTimeout !== null) clearTimeout(this.stepDownOverlapTimeout);
+      this.stepDownOverlapTimeout = isLive && abrAction === 'downshift' ? setTimeout(() => {
+        this.stepDownOverlapTimeout = null;
+        if (this.pendingVideoSwitch !== sw || this.switchInProgress
+            || this.switchStagingBuffer.length > 0 || this.cmafSwitchStagingBuffer.length > 0) return;
+        this.log.warn('[SWITCH] nothing of "%s" in %d ms: dropping "%s" to free the link',
+          trackName, STEP_DOWN_OVERLAP_MS, sw.oldTrackName);
+        this.unsubscribeOldVideoTrack(sw);
+        sw.oldTrackDropped = true;
+      }, STEP_DOWN_OVERLAP_MS) : null;
     }
 
     // Emit "intent" event up-front so the UI can render a transitional
@@ -3621,7 +3643,7 @@ export class MoqtPlayer {
    */
   private unsubscribeOldVideoTrack(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): void {
     this.stopRecoveringTrack('video', sw.oldTrackName);
-    if (!this.connection || !this.subscriptionManager) return;
+    if (!this.connection || !this.subscriptionManager || sw.oldTrackDropped) return;
     this.retireMediaSubscription(sw.oldRequestId, this.connection);
     void this.connection.unsubscribe(varint(sw.oldRequestId)).catch(() => { /* already gone */ });
   }
@@ -3754,6 +3776,8 @@ export class MoqtPlayer {
     this.switchNoDataTimeout = null;
     if (this.switchBoundaryTimeout !== null) clearTimeout(this.switchBoundaryTimeout);
     this.switchBoundaryTimeout = null;
+    if (this.stepDownOverlapTimeout !== null) clearTimeout(this.stepDownOverlapTimeout);
+    this.stepDownOverlapTimeout = null;
   }
 
   // ─── MSE switch at a group boundary ─────────────────────
@@ -7941,14 +7965,25 @@ export class MoqtPlayer {
     return null;
   }
 
+  /** An upshift still waiting for its first media ends here, so that the link's shortfall can step down. */
+  private giveUpUpshift(why: string): void {
+    const sw = this.pendingVideoSwitch;
+    if (!sw || sw.abrAction !== 'upshift' || this.switchInProgress) return;
+    this.log.warn('[SWITCH] upshift to "%s" given up: %s', sw.newTrackName, why);
+    this.abortPendingVideoSwitch(sw, new Error(why), { quiet: true });
+  }
+
   private checkBandwidthAdaptation(): void {
     if (!this.bufferAbrController || !this.qualityController) return;
+    const now = this.clock.now();
+    if (this.videoLagTrack === this.qualityController.currentVideoTrack?.name && this.videoDeliveryLag.isCongested(now)) {
+      this.giveUpUpshift('the link no longer carries the playing quality');
+    }
     // Don't trigger ABR while a switch is in flight — give the current
     // switch time to deliver data before deciding to switch again.
     if (this.pendingVideoSwitch || this.switchInProgress || this.videoSwitchStarting) return;
     if (this.connection === this.drainingConn) return;
 
-    const now = this.clock.now();
     const live = this.qualityController.currentVideoTrack?.isLive === true;
     const upshiftWaitUs = this.abrUpshiftWaitUs(live, now);
     const arrivalKbps = this.videoReceivedKbps();
@@ -10351,6 +10386,7 @@ export class MoqtPlayer {
         // Nor is a hidden page's stall; the buffer check still acts on real starvation.
         if (this.documentHidden()) return;
         this.lastMseStallUs = this.clock.now();
+        this.giveUpUpshift('playback stalled');
 
         // Don't cascade downshifts while a switch is already in flight.
         // Each switch needs time for the relay to deliver the new track's
