@@ -157,6 +157,13 @@ describe('GOAWAY handover', () => {
     await t.player.destroy();
   });
 
+  it('dials a moqt URI over https', async () => {
+    const t = await playing();
+    await t.goaway('moqt://b.example.com:4433/moq-relay');
+    expect(t.urls).toEqual([A, 'https://b.example.com:4433/moq-relay']);
+    await t.player.destroy();
+  });
+
   it('without a URI goes to the address in use', async () => {
     const t = await playing();
     await t.goaway('');

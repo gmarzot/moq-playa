@@ -79,7 +79,7 @@ import { CommandDispatcher } from './command-dispatcher.js';
 import { StatsAccumulator } from './stats.js';
 import type { PlayerStats } from './stats.js';
 import type { CmafAssemblerLike } from './interfaces.js';
-import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason } from './player-connect.js';
+import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason, webTransportUri } from './player-connect.js';
 import { computePlaybackDelayUs,
   createPipelines,
   configurePipelines,
@@ -9098,7 +9098,7 @@ export class MoqtPlayer {
     if (this.catalogTrackAlias !== null) {
       this.quarantinedCatalogAliases.set(conn, this.catalogTrackAlias);
     }
-    const uri = newSessionUri || (this.movedToUrl ?? this.config.url);
+    const uri = webTransportUri(newSessionUri) || (this.movedToUrl ?? this.config.url);
     if (this.currentMigration) {
       // A handoff is in flight (staged-event drain or old-session retirement
       // still holds the single-flight slot). Starting a migration now would be
