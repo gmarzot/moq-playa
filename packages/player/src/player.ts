@@ -143,10 +143,11 @@ const SWITCH_STAGING_TIMEOUT_MS = 3_000;
 const SWITCH_NO_DATA_TIMEOUT_MS = 10_000;
 
 /**
- * How long a live step down for the link runs beside the old track. With nothing
- * of the new one by then the old track's backlog fills the link, and it goes.
+ * How long a live step down for the link runs beside the old track: a 2 s group
+ * and a little. With nothing of the new one by then the old track's backlog fills
+ * the link, and it goes.
  */
-const STEP_DOWN_OVERLAP_MS = 1_000;
+const STEP_DOWN_OVERLAP_MS = 2_500;
 
 /** Pipeline drain cadence (~60fps), for both the timer and the arrival pump. */
 const TICK_INTERVAL_MS = 16;
@@ -3669,6 +3670,8 @@ export class MoqtPlayer {
     this.switchInProgress = false;
     this.lastVideoSwitchCommitUs = this.clock.now();
     this.videoReceivedRate = null;
+    // The new track's first group has only just come: a stall waits for it afresh.
+    if (this.stallParkExpired) this.parkStall(this.stallParkExpired);
 
     // Switch is now committed — commit controllers, record stat, fire event.
     // All mutation is deferred to this point. ABR/recovery initiation paths
@@ -7853,6 +7856,7 @@ export class MoqtPlayer {
   private static readonly RECOVERY_HEALTHY_THRESHOLD = 3;
   /** Pending skip-forward for a detected stall; cleared when a frame renders. */
   private stallParkTimer: ReturnType<typeof setTimeout> | null = null;
+  private stallParkExpired: (() => void) | null = null;
   /** How long a detected stall waits for delivery to resume before skipping
    *  to the next keyframe. */
   private static readonly STALL_PARK_MS = 1_500;
@@ -10178,8 +10182,7 @@ export class MoqtPlayer {
           // A delivery gap usually resumes with the group intact; skipping now
           // would discard it and wait for the next keyframe. Skip only if no
           // frame renders within the bound.
-          this.stallParkTimer = setTimeout(() => {
-            this.stallParkTimer = null;
+          this.parkStall(() => {
             if (this._destroyed || this.isTerminalState()) return;
             // A buffered group start plays now: nothing is flushed or re-requested.
             const buffered = this.videoPipeline?.skipToBufferedGroup() ?? null;
@@ -10190,7 +10193,7 @@ export class MoqtPlayer {
             }
             this.flushVideoForRecovery();
             this.applyStallRecovery(action);
-          }, MoqtPlayer.STALL_PARK_MS);
+          });
           return;
         }
         this.flushVideoForRecovery();
@@ -11435,10 +11438,19 @@ export class MoqtPlayer {
     });
   }
 
+  private parkStall(expired: () => void): void {
+    this.clearStallPark();
+    this.stallParkExpired = expired;
+    this.stallParkTimer = setTimeout(() => {
+      this.clearStallPark();
+      expired();
+    }, MoqtPlayer.STALL_PARK_MS);
+  }
+
   private clearStallPark(): void {
     if (this.stallParkTimer === null) return;
     clearTimeout(this.stallParkTimer);
-    this.stallParkTimer = null;
+    this.stallParkTimer = this.stallParkExpired = null;
   }
 
   /**

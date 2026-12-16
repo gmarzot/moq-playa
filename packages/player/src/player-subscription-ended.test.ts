@@ -229,9 +229,9 @@ describe('a live quality change on a link that has just slowed down', () => {
     return { ...t, old };
   }
 
-  it('a step down drops the old track after 1 s with nothing of the new one', async () => {
+  it('a step down drops the old track once a group has passed with nothing of the new one', async () => {
     const t = await change('lo', 'downshift');
-    await tick(900);
+    await tick(2_400);
     expect(videoNames(t)).toEqual(['hi', 'lo']);
     await tick(200);
     expect(videoNames(t)).toEqual(['lo']);
@@ -247,14 +247,28 @@ describe('a live quality change on a link that has just slowed down', () => {
   it('keeps both while the new one is arriving, and always on a step up', async () => {
     const down = await change('lo', 'downshift');
     (down.player as any).switchStagingBuffer.push({});
-    await tick(1_100);
+    await tick(2_600);
     expect(videoNames(down)).toEqual(['hi', 'lo']);
     (down.player as any).switchStagingBuffer = [];
     await down.player.destroy();
     const up = await change('mid', 'upshift');
-    await tick(1_100);
+    await tick(2_600);
     expect(videoNames(up)).toEqual(['hi', 'mid']);
     await up.player.destroy();
+  });
+
+  it('a stall waits afresh for the group a change has just brought', async () => {
+    const t = await change('lo', 'downshift');
+    const p = t.player as any;
+    const recover = vi.fn();
+    p.parkStall(recover);
+    await tick(1_400);
+    p.completePendingVideoSwitch();
+    await tick(1_400);
+    expect(recover).not.toHaveBeenCalled();
+    await tick(200);
+    expect(recover).toHaveBeenCalledTimes(1);
+    await t.player.destroy();
   });
 
   it('a step down starts at the next live group, whatever group is playing', async () => {
