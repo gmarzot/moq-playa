@@ -339,6 +339,13 @@ describe('validateConfig', () => {
     expect(() => validateConfig(minConfig({ renderCushionFloorMs: 300, renderCushionMaxMs: 200 }))).toThrow(RangeError);
   });
 
+  it('accepts the three congestionControl values and rejects others', () => {
+    for (const cc of ['default', 'throughput', 'low-latency'] as const) {
+      expect(() => validateConfig(minConfig({ congestionControl: cc }))).not.toThrow();
+    }
+    expect(() => validateConfig(minConfig({ congestionControl: 'fast' as any }))).toThrow(RangeError);
+  });
+
   it('accepts a render cushion floor at or below its max', () => {
     expect(() => validateConfig(minConfig({ renderCushionFloorMs: 50, renderCushionMaxMs: 50 }))).not.toThrow();
     expect(() => validateConfig(minConfig({ renderCushionFloorMs: 50, renderCushionMaxMs: 400 }))).not.toThrow();
@@ -400,5 +407,22 @@ describe('catalogBootstrap option', () => {
       url: 'https://relay.example', namespace: 'live/test',
       catalogBootstrap: 'bogus',
     } as unknown as MoqtPlayerConfig)).toThrow(/catalogBootstrap/);
+  });
+});
+
+describe('analyticsReporter configuration', () => {
+  it('accepts application-supplied userId, client and location', () => {
+    expect(() => validateConfig(minConfig({ analyticsReporter: {
+      userId: 'u-1', client: { appName: 'App', deviceType: 'tv' }, location: { country: 'US', region: 'US-AZ' }, detectClient: false,
+    } }))).not.toThrow();
+  });
+
+  it('rejects wrong types and malformed codes', () => {
+    expect(() => validateConfig(minConfig({ analyticsReporter: { userId: 42 as never } }))).toThrow('userId');
+    expect(() => validateConfig(minConfig({ analyticsReporter: { client: { appName: 1 as never } } }))).toThrow('appName');
+    expect(() => validateConfig(minConfig({ analyticsReporter: { client: { deviceType: 'laptop' as never } } }))).toThrow('deviceType');
+    expect(() => validateConfig(minConfig({ analyticsReporter: { location: { country: 'USA' } } }))).toThrow('country');
+    expect(() => validateConfig(minConfig({ analyticsReporter: { location: { country: 'US', region: 'CA-ON' } } }))).toThrow('region');
+    expect(() => validateConfig(minConfig({ analyticsReporter: { location: {} as never } }))).toThrow('country is required');
   });
 });

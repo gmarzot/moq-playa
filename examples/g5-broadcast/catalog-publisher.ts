@@ -20,8 +20,10 @@
 import { varint, SubgroupIdMode, PublishDoneCode } from '@openmoq/transport';
 import type { DraftVersion } from '@openmoq/transport';
 import { isRequestStreamDraft } from '@openmoq/transport';
-import { buildCatalog } from '@openmoq/msf';
-import { LOCMAF_VERSION } from '@openmoq/locmaf';
+import { buildCatalog, locmafVersionFields } from '@openmoq/msf';
+import { LOCMAF_VERSION, type LocmafVersion } from '@openmoq/locmaf';
+import { analyticsPublishTrack } from './analytics.js';
+import type { AnalyticsOptions } from './analytics.js';
 
 /** Bound on EACH step of an error-response transaction (the best-effort stream
  *  close and the terminal/rejection write). A write that never settles must not
@@ -126,6 +128,14 @@ export interface BroadcastCatalogParams {
   /** The clock capture times are on, published at the catalog root as `g5Clock`
    *  (a producer may add fields, MSF-01 §5). */
   clock?: CatalogClock;
+  /** MSF draft release the catalog follows. Default `draft-02`. */
+  msfVersion?: 'draft-01' | 'draft-02';
+  /** Ask viewers to publish Metric Reports for this broadcast namespace (draft-marzot-moq-analytics),
+   *  laid out and timed by the options. */
+  analytics?: { namespace: string } & AnalyticsOptions;
+  /** LOCMAF version of locmaf tracks: 0.4 (default) in packagingMetadata,
+   *  0.3 as locmafVersion. */
+  locmafVersion?: LocmafVersion;
 }
 
 /** The broadcaster's clock reference, so a viewer can tell whether its E2E compares like with like. */
@@ -266,7 +276,7 @@ export function buildCatalogPayload(params: BroadcastCatalogParams): Uint8Array 
   const usesInit = packaging === 'cmaf' || packaging === 'locmaf';
   const cmaf = usesInit ? params.cmaf : undefined;
   if (usesInit && !cmaf) throw new Error('CMAF init segments are not ready yet');
-  const locmaf = packaging === 'locmaf' ? { locmafVersion: LOCMAF_VERSION } : {};
+  const locmaf = packaging === 'locmaf' ? locmafVersionFields(params.locmafVersion ?? LOCMAF_VERSION) : {};
   const videoInit = cmaf ? cmaf.videoInit : packaging === 'loc' ? params.locVideoConfig : undefined;
   if (cmaf && params.audio && !cmaf.audioInit) {
     throw new Error('CMAF catalog has an audio track without an init segment');
@@ -274,8 +284,8 @@ export function buildCatalogPayload(params: BroadcastCatalogParams): Uint8Array 
   const audioInit = !params.audio ? undefined
     : cmaf ? cmaf.audioInit : packaging === 'loc' ? params.locAudioConfig : undefined;
   const bytes = buildCatalog({
-    // MSF-01 §5.1.1: the draft release this catalog follows.
-    version: 'draft-01',
+    // MSF §5.1.1: the draft release this catalog follows.
+    version: params.msfVersion ?? 'draft-02',
     // Initialization data goes in the root initDataList, referenced by initRef:
     // CMAF init segments (CMSF-01 §3.1), or LOC's decoder configuration.
     ...(videoInit || audioInit ? {
@@ -315,6 +325,7 @@ export function buildCatalogPayload(params: BroadcastCatalogParams): Uint8Array 
         renderGroup: 1,
       }] : []),
     ],
+    ...(params.analytics ? { publishTracks: [analyticsPublishTrack(params.analytics.namespace, params.analytics)] } : {}),
   });
   if (!params.clock) return bytes;
   const doc = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;

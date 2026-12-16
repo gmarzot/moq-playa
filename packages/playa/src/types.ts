@@ -35,7 +35,9 @@ export interface PlayerOptions {
   /** Issuer-supplied credentials for SETUP and subsequent requests. */
   readonly authorization?: MoqtPlayerConfig['authorization'];
   /** WebTransport congestion-control hint, which the browser may ignore;
-   *  `Player.congestionControl` reports what it applied. */
+   *  `Player.congestionControl` reports what it applied. `'low-latency'` also
+   *  holds the LOC render cushion at its live cap; otherwise late arrival
+   *  grows it to ride out bursts. */
   readonly congestionControl?: 'default' | 'throughput' | 'low-latency';
   /** Draft-18: incoming streams allowed to await classification or SETUP at
    *  once; at the bound, intake waits. Default: no bound beyond QUIC's
@@ -129,7 +131,7 @@ export interface PlayerOptions {
  */
 export type PlaybackUpdate = {
   readonly [K in 'targetLatencyMs' | 'latencyMode' | 'smoothFloorMs' | 'smoothCeilingMs'
-    | 'renderCushionFloorMs' | 'renderCushionMaxMs' | 'maxCatchUpRate' | 'logLevel']?: MoqtPlayerConfig[K] | undefined;
+    | 'renderCushionFloorMs' | 'renderCushionMaxMs' | 'maxCatchUpRate' | 'logLevel' | 'deliveryTimeoutMs' | 'analytics']?: MoqtPlayerConfig[K] | undefined;
 };
 
 /** Quality level exposed to UI (e.g., for a quality selector menu). */

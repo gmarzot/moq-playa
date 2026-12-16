@@ -1480,9 +1480,7 @@ describe('MoqtPlayer', () => {
       );
     });
 
-    it('UNSUBSCRIBES all active subscriptions on GOAWAY (§9.4 SHOULD)', async () => {
-      // §9.4: "A subscriber SHOULD individually UNSUBSCRIBE for each
-      // existing subscription"
+    it('keeps its subscriptions on GOAWAY until the replacement session delivers', async () => {
       const adapter = createMockAdapter();
       const player = new MoqtPlayer(createConfig(adapter));
       const loadPromise = player.load();
@@ -1525,8 +1523,7 @@ describe('MoqtPlayer', () => {
       // Receive GOAWAY
       adapter._triggerGoawayNotice({ scope: 'session', newSessionUri: 'https://new-relay.example.com/moq' });
 
-      // §9.4 SHOULD: UNSUBSCRIBE called for each active media subscription
-      expect(adapter.unsubscribe).toHaveBeenCalledTimes(2);
+      expect(adapter.unsubscribe).not.toHaveBeenCalled();
     });
 
     it('clears active subscriptions after GOAWAY UNSUBSCRIBE', async () => {
@@ -1647,6 +1644,7 @@ describe('MoqtPlayer', () => {
           action: {
             type: 'track_resubscribe',
             trigger: 'too_far_behind',
+            reason: 'too far behind',
             trackName: 'video',
             mediaType: 'video',
           },
@@ -1654,7 +1652,7 @@ describe('MoqtPlayer', () => {
         expect((adapter.subscribe as any).mock.calls.length).toBe(before + 1);
       });
 
-      it('emits nothing for draft-18 EXPIRED, which reuses 0x06', async () => {
+      it('names draft-18 EXPIRED, which reuses 0x06, as expired', async () => {
         // The tables are swapped: 0x06 is TOO_FAR_BEHIND on draft-14/16 and
         // EXPIRED on draft-18. Comparing against the wrong one both misses the
         // real signal and mis-fires recovery.
@@ -1674,8 +1672,8 @@ describe('MoqtPlayer', () => {
           errorReason: 'expired',
         } as ControlMessage);
 
-        expect(fn).not.toHaveBeenCalled();
-        expect((adapter.subscribe as any).mock.calls.length).toBe(before);
+        expect((fn.mock.calls[0]![0] as any).action.trigger).toBe('expired');
+        expect((adapter.subscribe as any).mock.calls.length).toBe(before + 1);
       });
 
       it('emits track_resubscribe on draft-18 0x05', async () => {
@@ -4564,7 +4562,7 @@ describe('MoqtPlayer', () => {
       const errors: any[] = [];
       player.on('error', (e) => errors.push(e));
 
-      oldAdapter._triggerGoawayNotice({ scope: 'session', newSessionUri: 'http://insecure.example.com/moq' }); // WebTransport requires https
+      oldAdapter._triggerGoawayNotice({ scope: 'session', newSessionUri: 'mailto:relay@example.com' });
       await new Promise((r) => setTimeout(r, 0));
 
       expect(createConnection.mock.calls.length).toBe(baseConnections);
@@ -4574,24 +4572,21 @@ describe('MoqtPlayer', () => {
       expect(migrationErrors[0].error.message).toMatch(/scheme|https/i);
     });
 
-    it.each(['https://new-relay.example.com/moq#fragment', 'https://new-relay.example.com/moq#'])(
-      'GOAWAY URI with a fragment (%s) creates no candidate — WebTransport rejects fragments', async (uri) => {
-        // W3C WebTransport constructor step: a URL whose fragment is non-null
-        // fails — including an empty trailing '#'. Validation must catch it
-        // BEFORE a candidate connection exists.
-        const { player, oldAdapter, createConnection, createTransport, baseConnections, baseTransports } = await loadWithFactories();
-        const errors: any[] = [];
-        player.on('error', (e) => errors.push(e));
+    it.each([
+      'https://new-relay.example.com/moq#fragment', 'https://new-relay.example.com/moq#',
+      'moqt://new-relay.example.com/moq#1:live', 'http://new-relay.example.com/moq',
+    ])('GOAWAY to %s dials that host and path over https', async (uri) => {
+      const { player, oldAdapter, createConnection, createTransport, baseConnections } = await loadWithFactories();
+      const errors: any[] = [];
+      player.on('error', (e) => errors.push(e));
 
-        oldAdapter._triggerGoawayNotice({ scope: 'session', newSessionUri: uri });
-        await new Promise((r) => setTimeout(r, 0));
+      oldAdapter._triggerGoawayNotice({ scope: 'session', newSessionUri: uri });
+      await new Promise((r) => setTimeout(r, 0));
 
-        expect(createConnection.mock.calls.length).toBe(baseConnections);
-        expect(createTransport.mock.calls.length).toBe(baseTransports);
-        const migrationErrors = errors.filter((e) => e.error?.code === PlayerErrorCode.CONNECTION_LOST);
-        expect(migrationErrors).toHaveLength(1);
-        expect(migrationErrors[0].error.message).toMatch(/fragment/i);
-      });
+      expect(createConnection.mock.calls.length).toBe(baseConnections + 1);
+      expect(createTransport).toHaveBeenLastCalledWith('https://new-relay.example.com/moq');
+      expect(errors).toHaveLength(0);
+    });
 
     it('GOAWAY quarantine survives a rejected migration URI: late old-session catalog data stays inert', async () => {
       const { player, oldAdapter, catalogReqId } = await loadWithFactories();
@@ -9141,12 +9136,14 @@ describe('MoqtPlayer', () => {
         changeType: vi.fn(() => Promise.resolve()),
       };
       const selectCmafTrack = vi.fn();
+      const pushes: Array<[string, bigint, bigint | undefined]> = [];
       const cmafAssemblerFactory = (
         options: { onSegment: (mediaType: 'video' | 'audio', segment: Uint8Array, trackName: string) => void },
       ) => {
         const pending = new Map<string, Uint8Array>();
         return {
-          push(mediaType: 'video' | 'audio', trackName: string, groupId: bigint, payload: Uint8Array) {
+          push(mediaType: 'video' | 'audio', trackName: string, groupId: bigint, payload: Uint8Array, subgroupId?: bigint) {
+            pushes.push([trackName, groupId, subgroupId]);
             const key = `${mediaType}:${trackName}:${groupId}`;
             const type = payload.length >= 8
               ? String.fromCharCode(payload[4]!, payload[5]!, payload[6]!, payload[7]!)
@@ -9224,7 +9221,7 @@ describe('MoqtPlayer', () => {
         kind: 'data',
         trackAlias: varint(newAlias),
         groupId: varint(1),
-        subgroupId: varint(0),
+        subgroupId: varint(3),
         objectId: varint(0),
         payload: fakeMoof,
       } as MoqtObject);
@@ -9241,6 +9238,8 @@ describe('MoqtPlayer', () => {
       expect(ctInit).toBeInstanceOf(Uint8Array);
       expect(Array.from(ctInit as Uint8Array)).toEqual([0x10, 0x11, 0x12, 0x13]);
       expect(selectCmafTrack).toHaveBeenCalledWith('video', 'video_hevc');
+      // The staged keyframe replays with its subgroup.
+      expect(pushes).toContainEqual(['video_hevc', 1n, 3n]);
 
       // Commit-time event fired exactly once with the right payload.
       expect(switchedFn).toHaveBeenCalledTimes(1);
@@ -9614,6 +9613,7 @@ describe('MoqtPlayer', () => {
       adapter: ReturnType<typeof createMockAdapter>,
       renderer: ReturnType<typeof createMockRenderer>,
       decoder: ReturnType<typeof createMockVideoDecoder>,
+      overrides: Partial<MoqtPlayerConfig> = {},
     ) {
       clockTimeUs = 0;
       const player = new MoqtPlayer({
@@ -9626,6 +9626,7 @@ describe('MoqtPlayer', () => {
         qualitySwitchCooldownMs: 1,
         createVideoDecoder: () => decoder,
         createRenderer: () => renderer,
+        ...overrides,
       });
 
       const loadPromise = player.load();
@@ -9647,11 +9648,11 @@ describe('MoqtPlayer', () => {
       return player;
     }
 
-    async function setupAbrTest(payloadSize = 2_000_000) {
+    async function setupAbrTest(payloadSize = 2_000_000, overrides: Partial<MoqtPlayerConfig> = {}) {
       const adapter = createMockAdapter();
       const renderer = createMockRenderer();
       const decoder = createMockVideoDecoder();
-      const player = await loadWithAbr(adapter, renderer, decoder);
+      const player = await loadWithAbr(adapter, renderer, decoder, overrides);
 
       const videoReqId = await (adapter.subscribe as any).mock.results[1]?.value;
       const videoAlias = varint(BigInt(videoReqId) + 100n);
@@ -9813,6 +9814,19 @@ describe('MoqtPlayer', () => {
         timeLink(t.player, 1_000);
         feedTimed(t, 8, () => 200_000);
         expect(t.hasSubscribeTo('video-2', subsBefore)).toBe(true);
+        await t.player.destroy();
+      });
+
+      it('carries the configured subscriber priority on media and switch SUBSCRIBEs', async () => {
+        const t = await setupAbrTest(undefined, { subscriberPriority: 64 });
+        const calls = (t.adapter.subscribe as any).mock.calls;
+        const priorityOf = (name: string) => calls
+          .filter((c: any) => { try { return new TextDecoder().decode(c[1]) === name; } catch { return false; } })
+          .at(-1)?.[2]?.subscriberPriority;
+        expect(priorityOf('video-1')).toBe(64n);
+        expect(priorityOf('audio')).toBe(64n);
+        feedTimed(t, 8, (us) => 200_000 + us * 0.15);
+        expect(priorityOf('video-2')).toBe(64n);
         await t.player.destroy();
       });
 
@@ -10418,20 +10432,26 @@ describe('MoqtPlayer', () => {
       await player.destroy();
     });
 
-    it('draft-18: does NOT resubscribe on PUBLISH_DONE(EXPIRED=0x6) — 0x6 is EXPIRED, not TOO_FAR_BEHIND', async () => {
+    it.each([
+      ['EXPIRED', 0x06, 'expired'],
+      ['UPDATE_FAILED', 0x08, 'update_failed'],
+      ['EXCESSIVE_LOAD', 0x09, 'excessive_load'],
+    ])('draft-18: resubscribes on PUBLISH_DONE(%s) and says why', async (_name, code, trigger) => {
       const adapter = createMockAdapter();
       (adapter as any).draftVersion = 18;
       const { player, videoReqId } = await setupVideoSub(adapter);
       const before = (adapter.subscribe as any).mock.calls.length;
+      const seen: string[] = [];
+      player.on('recovery_action', ({ action }) => { if (action.type === 'track_resubscribe') seen.push(action.trigger); });
 
       adapter._triggerMessage({
         type: 'PUBLISH_DONE', requestId: varint(BigInt(videoReqId)),
-        statusCode: varint(0x06), // draft-18 EXPIRED (the LEGACY TOO_FAR_BEHIND value)
-        streamCount: varint(0), errorReason: 'Expired',
+        statusCode: varint(code), streamCount: varint(0), errorReason: '',
       } as any);
       await new Promise(r => setTimeout(r, 0));
 
-      expect((adapter.subscribe as any).mock.calls.length).toBe(before); // NOT mis-fired as TOO_FAR_BEHIND
+      expect((adapter.subscribe as any).mock.calls.length).toBe(before + 1);
+      expect(seen).toEqual([trigger]);
       await player.destroy();
     });
   });
@@ -10568,6 +10588,104 @@ describe('MoqtPlayer', () => {
       );
       expect(downshiftSub).toBeDefined();
 
+      await player.destroy();
+    });
+
+    async function loadCmafAbr(ms: ReturnType<typeof createMockMediaSource>, overrides: Partial<MoqtPlayerConfig> = {}) {
+      const adapter = createMockAdapter();
+      const player = new MoqtPlayer({
+        ...createConfig(adapter),
+        createMediaSource: () => ms as any,
+        createCmafAssembler: () => ({ push: vi.fn(), setInitSegment: vi.fn(), destroy: vi.fn() }),
+        qualitySwitchCooldownMs: 1,
+        ...overrides,
+      } as MoqtPlayerConfig);
+      const loadPromise = player.load();
+      await resolveConnect(adapter);
+      await loadPromise;
+      ackCatalog(adapter);
+      adapter._triggerObject(0n, {
+        kind: 'data', trackAlias: varint(1), groupId: varint(0), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(CMAF_ABR_CATALOG),
+      } as MoqtObject);
+      await new Promise(r => setTimeout(r, 0));
+      return { adapter, player };
+    }
+    const ranges = (...r: [number, number][]) => ({ length: r.length, start: (i: number) => r[i]![0], end: (i: number) => r[i]![1] });
+    const subscribedSince = (adapter: ReturnType<typeof createMockAdapter>, from: number): string[] =>
+      (adapter.subscribe as any).mock.calls.slice(from).map((c: any) => { try { return new TextDecoder().decode(c[1]); } catch { return ''; } });
+
+    it('holds while the playhead sits in a short gap before buffered media', async () => {
+      const ms = { ...createMockMediaSource(0), mediaElement: { currentTime: 10.5, buffered: ranges([8, 10.2], [11, 15]) } };
+      const { adapter, player } = await loadCmafAbr(ms);
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).not.toContain('video-2');
+      // A gap over 2 s is starvation.
+      ms.mediaElement.buffered = ranges([8, 10.2], [13, 15]);
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-2');
+      await player.destroy();
+    });
+
+    it('an emergency steps to the rung the received rate carries, past rungs above it', async () => {
+      const ms = createMockMediaSource(0);
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
+      // 600 kbps received: 0.7 of it is under every lower rung, so the lowest.
+      for (let i = 0; i <= 6; i++) (player as any).bandwidthEstimator.recordGroup(75_000, i * 1_000_000);
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-2');
+      expect(subscribedSince(adapter, before)).not.toContain('video-1');
+      await player.destroy();
+    });
+
+    it('an emergency passes over a rung that does not decode', async () => {
+      const ms = createMockMediaSource(0);
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
+      (player as any).undecodableVideoTracks.add('video-2');
+      for (let i = 0; i <= 6; i++) (player as any).bandwidthEstimator.recordGroup(75_000, i * 1_000_000);
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-1');
+      expect(subscribedSince(adapter, before)).not.toContain('video-2');
+      await player.destroy();
+    });
+
+    it('an emergency retries past a rung canDecodeVideo rejects', async () => {
+      const ms = createMockMediaSource(0);
+      const canDecodeVideo = vi.fn(async (t: { name: string }) => t.name !== 'video-2');
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0, canDecodeVideo } as Partial<MoqtPlayerConfig>);
+      for (let i = 0; i <= 6; i++) (player as any).bandwidthEstimator.recordGroup(75_000, i * 1_000_000);
+      const before = (adapter.subscribe as any).mock.calls.length;
+      player.tick();
+      await new Promise(r => setTimeout(r, 0));
+      expect(canDecodeVideo).toHaveBeenCalledWith(expect.objectContaining({ name: 'video-2' }));
+      for (let i = 0; i < 5; i++) player.tick();
+      await new Promise(r => setTimeout(r, 0));
+      expect(subscribedSince(adapter, before)).toContain('video-1');
+      expect(subscribedSince(adapter, before)).not.toContain('video-2');
+      await player.destroy();
+    });
+
+    it('an emergency without a received rate passes over a rung that does not decode', async () => {
+      const ms = createMockMediaSource(0);
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
+      (player as any).undecodableVideoTracks.add('video-1');
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-2');
+      expect(subscribedSince(adapter, before)).not.toContain('video-1');
+      await player.destroy();
+    });
+
+    it('an emergency without a received rate steps one rung', async () => {
+      const ms = createMockMediaSource(0);
+      const { adapter, player } = await loadCmafAbr(ms, { startLevel: 0 });
+      const before = (adapter.subscribe as any).mock.calls.length;
+      for (let i = 0; i < 5; i++) player.tick();
+      expect(subscribedSince(adapter, before)).toContain('video-1');
+      expect(subscribedSince(adapter, before)).not.toContain('video-2');
       await player.destroy();
     });
 
@@ -13013,7 +13131,7 @@ describe('MSE gap-jump escalation and wiring', () => {
   it('media-gap stalls are counted but exempt from the ABR emergency downshift', async () => {
     const { player, mockMs } = await cmafPlayer();
     const peek = vi.fn(() => null);
-    (player as any).qualityController = { peekLowerVideoQuality: peek };
+    (player as any).qualityController = { peekVideoQualityAtMost: peek };
     (player as any).bufferAbrController = {};
 
     const stallEvents: any[] = [];
@@ -14790,6 +14908,44 @@ describe('updatePlayback', () => {
     expect((player as any).infoLoggingEnabled).toBe(false);
     (player as any).log.info('silent');
     expect(spyInfo).not.toHaveBeenCalled();
+    await player.destroy();
+  });
+
+  it('switches analytics reports off and on', async () => {
+    const adapter = createMockAdapter();
+    const player = new MoqtPlayer(createConfig(adapter));
+    const loadPromise = player.load();
+    await resolveConnect(adapter);
+    await loadPromise;
+    const publish = vi.fn(async (..._args: unknown[]) => 99n);
+    const publishDone = vi.fn(async () => {});
+    Object.assign((player as any).connection, { publish, publishDone });
+    const reporter = () => (player as any).analytics;
+    const accept = () => reporter().onControlMessage({ type: 'PUBLISH_OK', requestId: 99n });
+    (player as any)._catalogState = {
+      tracks: [],
+      publishTracks: [{
+        name: 'analytics', namespace: 'live/analytics/%reporterId%', packaging: 'moqanalytics', role: 'metrics',
+        mimeType: 'application/moq-analytics+json',
+      }],
+    };
+
+    player.updatePlayback({ analytics: false });
+    expect(publish).not.toHaveBeenCalled();
+    player.updatePlayback({ analytics: undefined });
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
+    const first = reporter().reporterId;
+    await vi.waitFor(() => expect(accept()).toBe(true));
+    player.updatePlayback({ latencyMode: 'smooth' });
+    expect(reporter().reporterId).toBe(first);
+
+    player.updatePlayback({ analytics: false });
+    expect(reporter()).toBeNull();
+    await vi.waitFor(() => expect(publishDone).toHaveBeenCalledTimes(1));
+    player.updatePlayback({ analytics: true });
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
+    expect(reporter().reporterId).not.toBe(first);
+    expect(publish.mock.calls.map((c) => c[2])).toEqual([1n, 2n]);
     await player.destroy();
   });
 

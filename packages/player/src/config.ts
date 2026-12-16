@@ -20,6 +20,8 @@ import type { VideoDecoderLike, AudioDecoderLike, VideoRendererLike, AudioOutput
 import type { PlayerError } from './errors.js';
 import type { LogLevel, LoggerLike } from './logger.js';
 import type { LatencyMode } from './latency-policy.js';
+import type { ReporterClient, ReporterLocation } from './analytics/report.js';
+import { DEVICE_TYPES, reporterLocationProblem } from './analytics/report.js';
 
 // ─── Known Track Metadata (TTFF optimization) ────────────────────────
 
@@ -242,8 +244,11 @@ export interface ConnectionConfig {
    * - `'strict'` — standards mode: any fallback off the joining path is a
    *   fatal load error (no emulation, no legacy resubscribe).
    * - `'subscribe'` — the explicitly named COMPATIBILITY escape hatch:
-   *   legacy wire behavior (`AbsoluteStart{0,0}` subscription, no fetch),
-   *   accepting any catalog profile. Forever reachable.
+   *   legacy wire behavior (`AbsoluteStart{0,0}` subscription, no joining
+   *   fetch), accepting any catalog profile. Forever reachable. When nothing
+   *   arrives 1.5 s after a SUBSCRIBE_OK that names a Largest Location, that
+   *   group is fetched once (standalone FETCH); a refused FETCH keeps waiting
+   *   on the subscription.
    * - `'fetch'` — for relays that serve the catalog only by FETCH: no catalog
    *   subscription. TRACK_STATUS finds the latest group, fetched with a standalone
    *   FETCH; failing that, one FETCH of every group newest first. The catalog is
@@ -300,9 +305,11 @@ export interface PlaybackTuningConfig {
   readonly maxBufferDepth?: number;
 
   /**
-   * Delivery timeout in milliseconds to request from the publisher.
-   * If set, included as DELIVERY_TIMEOUT parameter in SUBSCRIBE.
-   * @see draft-ietf-moq-transport-16 §9.2.2.2 (DELIVERY_TIMEOUT)
+   * Delivery timeout in milliseconds for the media tracks: how long a publisher or
+   * relay may hold an object before it gives up on it and the rest of its subgroup.
+   * Sent in SUBSCRIBE, or in REQUEST_UPDATE after a draft-22 fill and when
+   * `updatePlayback` changes it.
+   * @see draft-ietf-moq-transport-22 §5.2 (OBJECT_DELIVERY_TIMEOUT)
    */
   readonly deliveryTimeoutMs?: number;
 
@@ -366,9 +373,19 @@ export interface PlaybackTuningConfig {
 
   /**
    * Cap of the LOC render cushion in milliseconds; bounds how far arrival
-   * jitter can raise the playout delay. Default: 750. Never below the floor.
+   * jitter can raise the playout delay. Never below the floor. Default: 750
+   * (or the target latency, if lower) when `congestionControl` is
+   * `'low-latency'`, else 3000 to ride out bursty arrival.
    */
   readonly renderCushionMaxMs?: number;
+
+  /**
+   * The congestion control requested of the transport. `'low-latency'` holds
+   * the LOC render cushion at the live cap. Anything else, or unset, favors
+   * smooth playback: a late arrival raises the cushion by its lateness, up to
+   * the cap, in live mode too. Set it to what the transport was asked for.
+   */
+  readonly congestionControl?: 'default' | 'throughput' | 'low-latency';
 }
 
 /** Latency and catch-up options. */
@@ -749,6 +766,42 @@ export interface DebugConfig {
    * @see DESIGN-production-readiness.md §6
    */
   readonly logger?: LoggerLike;
+
+  /**
+   * Publish Metric Reports when the catalog asks for them (draft-marzot-moq-analytics).
+   * Default true; false never publishes. `updatePlayback` switches it while playing.
+   */
+  readonly analytics?: boolean;
+
+  /**
+   * Whether to dial an analytics collector the catalog names in `connectionURI`
+   * (MSF-02 §13.6: only endpoints local policy permits). Default: the relay's host only.
+   */
+  readonly analyticsCollectorAllowed?: (uri: string) => boolean;
+
+  /**
+   * The host's capture-to-screen latency in ms, measured against a clock synchronized with the
+   * publisher; null when not measured. Reported as `playback.liveLatency`.
+   */
+  readonly analyticsLiveLatencyMs?: () => number | null;
+
+  /** userId, client and location for Metric Reports, all from the application. */
+  readonly analyticsReporter?: AnalyticsReporterConfig;
+}
+
+/**
+ * Reporter fields an application supplies (draft-marzot-moq-analytics, Client and Location).
+ * The player never generates a userId and never looks a location up.
+ */
+export interface AnalyticsReporterConfig {
+  /** Opaque user id, reported as `reporter.userId`. */
+  readonly userId?: string;
+  /** Client fields such as appName and appVersion; they override detected ones. */
+  readonly client?: ReporterClient;
+  /** Approximate location from the application's own configuration. */
+  readonly location?: ReporterLocation;
+  /** Fill browser, OS and device fields from the browser. Default true. */
+  readonly detectClient?: boolean;
 }
 
 // ─── MoqtPlayerConfig ─────────────────────────────────────────────────────
@@ -862,6 +915,7 @@ export const DEFAULT_PLAYER_CONFIG = {
  * into a stream.
  */
 export function validateConfig(config: MoqtPlayerConfig): void {
+  validateAnalyticsReporter(config.analyticsReporter);
   if (config.videoAltGroup !== undefined) {
     if (!Number.isSafeInteger(config.videoAltGroup)) {
       throw new RangeError('videoAltGroup must be a safe integer');
@@ -940,6 +994,12 @@ export function validateConfig(config: MoqtPlayerConfig): void {
     );
   }
 
+  if (config.congestionControl !== undefined
+      && !['default', 'throughput', 'low-latency'].includes(config.congestionControl)) {
+    throw new RangeError(
+      `congestionControl must be 'default', 'throughput' or 'low-latency', got ${String(config.congestionControl)}`,
+    );
+  }
   if (config.latencyMode !== undefined && config.latencyMode !== 'live' && config.latencyMode !== 'smooth') {
     throw new RangeError(`latencyMode must be 'live' or 'smooth', got ${String(config.latencyMode)}`);
   }
@@ -1056,5 +1116,24 @@ export function validateConfig(config: MoqtPlayerConfig): void {
     if (config.capLevelToResolution.width <= 0 || config.capLevelToResolution.height <= 0) {
       throw new RangeError(`capLevelToResolution dimensions must be > 0, got ${config.capLevelToResolution.width}x${config.capLevelToResolution.height}`);
     }
+  }
+}
+
+/** Wrong types and malformed codes in `analyticsReporter` are configuration errors. */
+function validateAnalyticsReporter(r: AnalyticsReporterConfig | undefined): void {
+  if (r === undefined) return;
+  if (r.userId !== undefined && typeof r.userId !== 'string') throw new TypeError('analyticsReporter.userId must be a string');
+  for (const [key, value] of Object.entries(r.client ?? {})) {
+    if (key === 'deviceType') {
+      if (!DEVICE_TYPES.includes(value as never)) {
+        throw new RangeError(`analyticsReporter.client.deviceType must be one of ${DEVICE_TYPES.join(', ')}`);
+      }
+    } else if (typeof value !== 'string') {
+      throw new TypeError(`analyticsReporter.client.${key} must be a string`);
+    }
+  }
+  if (r.location !== undefined) {
+    const problem = typeof r.location?.country === 'string' ? reporterLocationProblem(r.location) : 'country is required';
+    if (problem) throw new RangeError(`analyticsReporter.location: ${problem}`);
   }
 }

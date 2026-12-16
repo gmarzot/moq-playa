@@ -6,7 +6,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { buildCatalog } from './catalog-builder.js';
+import { buildCatalog, locmafVersionFields } from './catalog-builder.js';
+import { isTrackPackagingSupported } from './selection.js';
 import { parseMsfCatalog } from './catalog-msf00.js';
 import { parseCatalogAuto } from './catalog-detect.js';
 
@@ -197,6 +198,19 @@ describe('buildCatalog — MSF-01/CMSF-01 init-by-reference emission', () => {
     const cat = parseCatalogAuto(payload);
     expect(cat.tracks[0]!.packaging).toBe('locmaf');
     expect(cat.tracks[0]!.locmafVersion).toBe('0.3');
+  });
+
+  it('locmafVersionFields signals 0.3 as locmafVersion and 0.4 in packagingMetadata (draft-einarsson-moq-locmaf-02 §5)', () => {
+    expect(locmafVersionFields('0.3')).toEqual({ locmafVersion: '0.3' });
+    expect(locmafVersionFields('0.4')).toEqual({ packagingMetadata: 'version=0.4' });
+    const payload = buildCatalog({
+      version: 'draft-02',
+      initDataList: [{ id: 'init-video', type: 'inline', data: 'AAAAGGZ0eXA=' }],
+      tracks: [{ name: 'video', packaging: 'locmaf', ...locmafVersionFields('0.4'), isLive: true, role: 'video', codec: 'avc1.640028', initRef: 'init-video' }],
+    });
+    const cat = parseCatalogAuto(payload);
+    expect(cat.tracks[0]!.packagingMetadata).toBe('version=0.4');
+    expect(isTrackPackagingSupported(cat.tracks[0]!)).toBe(true);
   });
 
   it('emits the version "draft-01" as given and parses it as version 1 (MSF-01 §5.1.1)', () => {

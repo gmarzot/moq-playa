@@ -8,8 +8,10 @@
  */
 
 import { Player, pickCaptureTime } from '@openmoq/playa';
+import { findAnalyticsRequest } from '@openmoq/player';
 import type { CaptureTimeSource } from '@openmoq/playa';
 import { initBuildInfo } from '../shared/build-info.js';
+import { analyticsReporterFromQuery } from '../shared/analytics-reporter.js';
 import { namespace, certHash, draftVersion, catalogBootstrap } from '../shared/cert.js';
 import { parseCompat } from '../shared/compat.js';
 import { orderCatalogForDisplay } from '../shared/msf-order.js';
@@ -17,8 +19,23 @@ import {
   FreezeWatch, noteSeq, rebaseSeqs, stallsCell, SETTLE_WINDOW_MS, type ObjSeq,
 } from './counters.js';
 import {
+  catalogIsLive, deliveryTimeoutMs, migrateLatencyQuery, nextLiveState, overlayLine, parseDeliveryTimeout,
+  parseLatencySettings, playbackLatency,
+  postureLabel, reportedLiveLatencyMs, targetText, timeoutSuits, type LiveState,
+} from './latency-settings.js';
+import {
   readMdhdTimescale, readSegmentTimeRanges, readTrexDefaults, type TrexDefaults,
 } from '../../packages/browser/src/mp4-box.js';
+
+/** The retired latency params as they arrived, when the URL was rewritten without them. */
+const migratedLatencyQuery: string | null = (() => {
+  const before = location.search;
+  const next = migrateLatencyQuery(new URLSearchParams(before));
+  if (!next) return null;
+  const qs = next.toString();
+  history.replaceState(history.state, '', location.pathname + (qs ? `?${qs}` : '') + location.hash);
+  return before;
+})();
 
 /** `?status=1` shows the playback state over the picture (off by default). */
 let showStatus = new URLSearchParams(location.search).get('status') === '1';
@@ -28,6 +45,10 @@ const compatParam = parseCompat(new URLSearchParams(location.search).get('compat
 
 /** `?locmaf=frame`: LOCMAF tracks through WebCodecs instead of MSE (the default). */
 const locmafFrame = new URLSearchParams(location.search).get('locmaf') === 'frame';
+/** `?analytics=0`: never publish the Metric Reports a catalog asks for (draft-marzot-moq-analytics). */
+let analyticsOff = new URLSearchParams(location.search).get('analytics') === '0';
+/** `?analyticsUserId=`, `?analyticsCountry=`, `?analyticsRegion=`: reporter fields for Metric Reports. */
+const pageReporter = analyticsReporterFromQuery(new URLSearchParams(location.search), 'G5 Player');
 /** G5 starts from the current group unless `?warmStart=0`. */
 const warmStart = new URLSearchParams(location.search).get('warmStart') !== '0';
 /** Media recovers in a background tab unless `?autoResume=0`. */
@@ -40,15 +61,8 @@ function playbackParams(p: URLSearchParams) {
     return Number.isFinite(v) && v > 0 ? v : undefined;
   };
   const catchUp = Number(p.get('catchUp'));
-  const smoothCeilingMs = positiveMs('latencyMax');
-  const rawMin = p.get('latencyMin');
-  const min = rawMin === null || rawMin.trim() === '' ? NaN : Number(rawMin);
   return {
-    latencyMode: (p.get('latency') === 'smooth' ? 'smooth' : 'live') as 'live' | 'smooth',
-    targetLatencyMs: positiveMs('targetLatency'),
-    smoothCeilingMs,
-    smoothFloorMs: Number.isFinite(min) && min >= 0 && (smoothCeilingMs === undefined || min <= smoothCeilingMs)
-      ? min : undefined,
+    targetLatencyMs: parseLatencySettings(p).targetLatencyMs,
     renderCushionFloorMs: positiveMs('cushion'),
     renderCushionMaxMs: positiveMs('cushionMax'),
     catchUpRate: Number.isFinite(catchUp) && catchUp >= 1 ? catchUp : undefined,
@@ -60,16 +74,16 @@ const initialPlayback = playbackParams(new URLSearchParams(location.search));
 /** `?catchUp=1.1`: max playback rate for chasing the catalog targetLatency (>= 1). */
 let catchUpRate = initialPlayback.catchUpRate;
 
-/** `?latency=live|smooth`; Live edge by default. */
-let latencyMode = initialPlayback.latencyMode;
-
-/** `?targetLatency=MS`: catch-up set point; on CMAF also where live-edge
- *  and gap-jump seeks land. Overrides the catalog's targetLatency. */
+/** `?targetLatency=MS`: Target latency, the catalog's when absent. The catch-up set
+ *  point and the adaptive floor; on CMAF also where live-edge and gap-jump seeks land. */
 let targetLatencyOverrideMs = initialPlayback.targetLatencyMs;
 
 /** `?cushion=MS` / `?cushionMax=MS`: LOC render-cushion floor and cap. */
 let renderCushionFloorMs = initialPlayback.renderCushionFloorMs;
 let renderCushionMaxMs = initialPlayback.renderCushionMaxMs;
+
+/** `?deliveryTimeout=MS`: overrides the delivery timeout the latency settings give; 0 sends none. */
+const deliveryTimeoutOverride = parseDeliveryTimeout(new URLSearchParams(location.search));
 
 /** `?debug=1`: engine debug logging, MSE adapter tracing, and media-element
  *  events mirrored into the on-page log. */
@@ -79,7 +93,7 @@ let debug = initialPlayback.debug;
 let applyPlaybackQuery: ((query: URLSearchParams) => void) | null = null;
 
 /** The gear popup's hooks for quick choices made outside its fields. */
-let gearPopup: { closeUnlessEditing(): void; syncLatencyFields(q: URLSearchParams): void } | null = null;
+let gearPopup: { closeUnlessEditing(): void } | null = null;
 
 /** Fatal media errors only a fresh tune-in recovers: wedged element, unrecoverable gap, dead pipeline. */
 const REJOIN_CODES = new Set([0x1102, 0x1104, 0x1105]);
@@ -104,28 +118,22 @@ const storedAudio: { volume?: number; muted?: boolean } = (() => {
   } catch { return {}; }
 })();
 
-/** `?latencyMax=`: ceiling of the smooth playout delay (ms). */
-let smoothCeilingMs = initialPlayback.smoothCeilingMs;
-/** `?latencyMin=`: floor of the smooth playout delay (ms), where it starts; 0 starts at the target. */
-let smoothFloorMs = initialPlayback.smoothFloorMs;
-
-/** `?congestionControl=low-latency|throughput`: a hint to the browser's QUIC
- *  congestion controller. Unset leaves the browser default. */
-const congestionControl: 'low-latency' | 'throughput' | undefined = (() => {
-  const v = new URLSearchParams(location.search).get('congestionControl');
-  return v === 'low-latency' || v === 'throughput' ? v : undefined;
-})();
+/** `?congestionControl=low-latency|throughput`: the QUIC hint, and the posture
+ *  (latency-settings.ts): Low latency holds the target; Browser default and Smooth
+ *  (`throughput`) let the buffer grow. Unset leaves the browser default. */
+const congestionControl = parseLatencySettings(new URLSearchParams(location.search)).congestionControl;
 import { resolveRelayEndpoint, onDiscoveryAttempt } from '../shared/relay-endpoint.js';
 import { attachRelayPicker, DEFAULT_RELAY } from '../shared/relay-list.js';
 import { attachSettingsPopup, rememberOpen, rememberedOpen } from '../shared/settings-popup.js';
 import '../shared/settings-popup.css';
 import { copyOnClick } from '../shared/copyable.js';
 import { setBadge } from '../shared/status-badge.js';
+import { describeControlMessage } from '../shared/control-message-log.js';
 import type { BadgeTone } from '../shared/status-badge.js';
 import type { SubscriptionStatus } from '@openmoq/playa';
 import type { Level } from '@openmoq/playa';
 import { ClockDriftEstimator, clockAheadMs, shownLatencyMs } from '../shared/clock-drift.js';
-import { ClockReference, describeClockOffset } from '../shared/clock-sync.js';
+import { ClockReference, describeClockOffset, pageTimerLagMs, wallMsAt } from '../shared/clock-sync.js';
 
 // ─── DOM refs & helpers ─────────────────────────────────────────────
 
@@ -201,17 +209,13 @@ function applyTheme(): void {
   prefersLight.addEventListener('change', () => { if (!themeChoice) applyTheme(); });
 }
 const stateBadge = document.getElementById('state')!;
-const statusClock = document.getElementById('status-clock')!;
 const statusStats = document.getElementById('status-stats')!;
 const statusOverlay = document.getElementById('status-overlay')!;
 statusOverlay.hidden = !showStatus;
-/** Starts the overlay's clock loop; main() sets it once the reference clock exists. */
-let startStatusClock = (): void => {};
 /** Shows or hides the status overlay without a reload. */
 function setShowStatus(on: boolean): void {
   showStatus = on;
   statusOverlay.hidden = !on;
-  if (on) startStatusClock();
 }
 const diagGrid = document.getElementById('diag-grid')!;
 const advGrid = document.getElementById('adv-grid')!;
@@ -278,7 +282,7 @@ const CELL_TIPS: Record<string, string> = {
   'underruns': 'Audio ran dry. Small: total silence.',
   'late/snap': 'Audio dropped late before decode / snapped to the live edge.',
   'dropped': "Video frames the browser didn't draw.",
-  'obj lost a/v': 'Objects that never arrived, audio/video. Fixed by FETCH: audio datagrams lost in transit and recovered with FETCH when playing behind live (LIVE(+1s) or LIVE(+2s)); they are not counted as lost.',
+  'obj lost a/v': 'Objects that never arrived, audio/video. Fixed by FETCH: audio datagrams lost in transit and recovered with FETCH when the buffer adapts (Browser default or Smooth); they are not counted as lost.',
   'stalls': 'Time playback was interrupted.',
 };
 
@@ -296,10 +300,10 @@ function log(msg: string): void {
 {
   /** Rewritten on apply. Every other param in the URL is carried over, so
    *  multi-valued and unlisted ones (nsField) survive a round trip. */
-  const MANAGED = ['url', 'ns', 'v', 'targetLatency', 'latencyMin', 'latencyMax', 'cushion', 'cushionMax',
-    'catchUp', 'catalogBootstrap', 'warmStart', 'autoResume', 'congestionControl', 'authority', 'hash', 'status', 'debug'];
+  const MANAGED = ['url', 'ns', 'v', 'targetLatency', 'congestionControl',
+    'catalogBootstrap', 'warmStart', 'autoResume', 'authority', 'hash', 'analytics', 'status', 'debug'];
   /** Applied to the running session without a reload. */
-  const LIVE_KEYS = ['targetLatency', 'latencyMin', 'latencyMax', 'cushion', 'cushionMax', 'catchUp', 'debug', 'status'];
+  const LIVE_KEYS = ['targetLatency', 'analytics', 'debug', 'status'];
 
   const byId = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
   const fUrl = byId<HTMLInputElement>('s-url');
@@ -307,17 +311,13 @@ function log(msg: string): void {
   const fNs = byId<HTMLInputElement>('s-ns');
   const fV = byId<HTMLSelectElement>('s-v');
   const fTarget = byId<HTMLInputElement>('s-target');
-  const fLatencyMin = byId<HTMLInputElement>('s-latency-min');
-  const fLatencyMax = byId<HTMLInputElement>('s-latency-max');
-  const fCushion = byId<HTMLInputElement>('s-cushion');
-  const fCushionMax = byId<HTMLInputElement>('s-cushion-max');
-  const fCatchUp = byId<HTMLInputElement>('s-catchup');
   const fBootstrap = byId<HTMLSelectElement>('s-bootstrap');
   const fWarmStart = byId<HTMLInputElement>('s-warm-start');
   const fAutoResume = byId<HTMLInputElement>('s-auto-resume');
   const fCc = byId<HTMLSelectElement>('s-cc');
   const fAuthority = byId<HTMLInputElement>('s-authority');
   const fHash = byId<HTMLInputElement>('s-hash');
+  const fAnalytics = byId<HTMLInputElement>('s-analytics');
   const fStatus = byId<HTMLInputElement>('s-status');
   const fDebug = byId<HTMLInputElement>('s-debug');
   const advSec = byId<HTMLDetailsElement>('s-adv');
@@ -327,23 +327,22 @@ function log(msg: string): void {
     fUrl.value = p.get('url') ?? '';
     relayPicker.sync();
     fNs.value = p.get('ns') ?? '';
-    fV.value = p.get('v') ?? '';
+    const v = p.get('v') ?? '';
+    // A draft the picker no longer offers stays selected, so applying other settings keeps it.
+    if (v && ![...fV.options].some((o) => o.value === v)) fV.add(new Option(`Draft ${v}`, v));
+    fV.value = v;
     fTarget.value = p.get('targetLatency') ?? '';
-    fLatencyMin.value = p.get('latencyMin') ?? '';
-    fLatencyMax.value = p.get('latencyMax') ?? '';
-    fCushion.value = p.get('cushion') ?? '';
-    fCushionMax.value = p.get('cushionMax') ?? '';
-    fCatchUp.value = p.get('catchUp') ?? '';
     fBootstrap.value = p.get('catalogBootstrap') ?? '';
     fWarmStart.checked = p.get('warmStart') !== '0';
     fAutoResume.checked = p.get('autoResume') !== '0';
     fCc.value = p.get('congestionControl') ?? '';
     fAuthority.value = p.get('authority') ?? '';
     fHash.value = p.get('hash') ?? '';
+    fAnalytics.checked = p.get('analytics') !== '0';
     fStatus.checked = p.get('status') === '1';
     fDebug.checked = p.get('debug') === '1';
     // Unless this tab chose otherwise, Advanced opens when anything in it is set.
-    if (rememberedOpen('g5-settings:advanced') === null && MANAGED.slice(3).some((k) => p.has(k))) advSec.open = true;
+    if (rememberedOpen('g5-settings:advanced') === null && MANAGED.slice(MANAGED.indexOf('targetLatency')).some((k) => p.has(k))) advSec.open = true;
   }
 
   /** The query the fields describe; every unmanaged param carries over. */
@@ -358,17 +357,13 @@ function log(msg: string): void {
     if (ns && ns !== 'live') next.set('ns', ns);
     set('v', fV.value);
     set('targetLatency', fTarget.value.trim());
-    set('latencyMin', fLatencyMin.value.trim());
-    set('latencyMax', fLatencyMax.value.trim());
-    set('cushion', fCushion.value.trim());
-    set('cushionMax', fCushionMax.value.trim());
-    set('catchUp', fCatchUp.value.trim());
     set('catalogBootstrap', fBootstrap.value);
     if (!fWarmStart.checked) next.set('warmStart', '0');
     if (!fAutoResume.checked) next.set('autoResume', '0');
     set('congestionControl', fCc.value);
     set('authority', fAuthority.value.trim());
     set('hash', fHash.value.trim());
+    if (!fAnalytics.checked) next.set('analytics', '0');
     if (fStatus.checked) next.set('status', '1');
     if (fDebug.checked) next.set('debug', '1');
     return next;
@@ -408,13 +403,13 @@ function log(msg: string): void {
     button: menuBtn,
     popup: menu,
     applyButton: byId<HTMLButtonElement>('set-apply'),
+    cancelButton: byId<HTMLButtonElement>('set-cancel'),
     advanced: advSec,
     storageKey: 'g5-settings',
     pending: () => {
       const changed = changedKeys(fieldsQuery());
       return changed.length === 0 ? 'none' : inPlace(changed) ? 'live' : 'reload';
     },
-    reloadLabel: 'Apply · reloads',
     onOpen: populate,
     onApply: (forceReload) => { if (applyQuery(fieldsQuery(), forceReload)) popup.close(); },
   });
@@ -424,22 +419,8 @@ function log(msg: string): void {
       if (changedKeys(fieldsQuery()).length === 0) popup.close();
       else popup.refresh();
     },
-    syncLatencyFields: (q) => {
-      fLatencyMin.value = q.get('latencyMin') ?? '';
-      fLatencyMax.value = q.get('latencyMax') ?? '';
-    },
   };
 
-  // The overlay and verbose logging apply as soon as they are ticked.
-  for (const [box, key] of [[fStatus, 'status'], [fDebug, 'debug']] as const) {
-    box.addEventListener('change', () => {
-      const next = new URLSearchParams(location.search);
-      if (box.checked) next.set(key, '1');
-      else next.delete(key);
-      if (!applyQuery(next, false)) box.checked = !box.checked;
-      popup.refresh();
-    });
-  }
 }
 
 /** Copy to the clipboard, confirming in the button itself. */
@@ -471,6 +452,9 @@ function formatTime(ms: number): string {
 
 async function main(): Promise<void> {
   initBuildInfo(log);
+  if (migratedLatencyQuery !== null) {
+    log(`URL: retired latency params rewritten (${migratedLatencyQuery} → ${location.search || 'none'})`);
+  }
   try {
     const reason = sessionStorage.getItem(REJOIN_REASON_KEY);
     if (reason !== null) {
@@ -507,10 +491,13 @@ async function main(): Promise<void> {
     ...(debug ? { logLevel: 'debug' as const } : {}),
     ...(compatParam.compat.length ? { compat: compatParam.compat } : {}),
     ...(locmafFrame ? { locmafDecoding: 'frame' as const } : {}),
+    ...(analyticsOff ? { analytics: false } : {}),
+    analyticsReporter: pageReporter.reporter,
     // SUB_NS: report the namespace and re-establish when it is published again.
     followNamespace: true,
   };
   if (compatParam.unknown.length) log(`Ignoring unknown compat: ${compatParam.unknown.join(', ')}`);
+  for (const problem of pageReporter.problems) log(`Analytics: ${problem}`);
   /** Compat activity, logged when it changes (the engine's own warnings go to the console). */
   let compatReported = '';
   const reportCompat = (): void => {
@@ -529,6 +516,16 @@ async function main(): Promise<void> {
     compatReported = line;
     log(`compat: ${line}`);
   };
+  /** `?debug=1`: each control message where it crosses the wire. */
+  const noteControlMessage = (e: { type: string; message?: unknown }): void => {
+    if (!debug || (e.type !== 'control_message_created' && e.type !== 'control_message_parsed')) return;
+    log(`MOQT ${e.type === 'control_message_created' ? 'send' : 'recv'}: ${describeControlMessage(e.message)}`);
+  };
+  /** The latency options in force; the catalog target fills an adaptive floor once known. */
+  let latency = playbackLatency({ targetLatencyMs: targetLatencyOverrideMs, congestionControl });
+  const startLatency = latency;
+  /** The e2e latency the status tick last measured, for Metric Reports; null when unmeasured. */
+  let liveLatencyForReportsMs: number | null = null;
   const player = new Player(playerContainer, {
     url: relayUrl,
     namespace,
@@ -538,15 +535,16 @@ async function main(): Promise<void> {
     ...(certHash ? { certHash } : {}),
     ...(draftVersion ? { draftVersion } : {}),
     ...(congestionControl ? { congestionControl } : {}),
-    ...(targetLatencyOverrideMs ? { targetLatencyMs: targetLatencyOverrideMs } : {}),
-    ...(latencyMode === 'smooth' ? { latencyMode } : {}),
-    ...(smoothCeilingMs ? { smoothCeilingMs } : {}),
-    ...(smoothFloorMs !== undefined ? { smoothFloorMs } : {}),
-    moqtPlayerConfig: engineConfig,
+    ...(startLatency.targetLatencyMs ? { targetLatencyMs: startLatency.targetLatencyMs } : {}),
+    ...(startLatency.latencyMode === 'smooth' ? { latencyMode: 'smooth' as const } : {}),
+    ...(startLatency.smoothCeilingMs ? { smoothCeilingMs: startLatency.smoothCeilingMs } : {}),
+    ...(startLatency.smoothFloorMs !== undefined ? { smoothFloorMs: startLatency.smoothFloorMs } : {}),
+    moqtPlayerConfig: {
+      ...engineConfig, onQlogEvent: noteControlMessage, analyticsLiveLatencyMs: () => liveLatencyForReportsMs,
+    },
   });
   const optionSummary = Object.entries({
-    ...engineConfig, targetLatencyMs: targetLatencyOverrideMs,
-    latencyMode: latencyMode === 'smooth' ? latencyMode : undefined, smoothFloorMs, smoothCeilingMs,
+    ...engineConfig, ...startLatency,
   })
     .filter(([, v]) => v !== undefined)
     .map(([k, v]) => `${k}=${String(v)}`)
@@ -564,36 +562,58 @@ async function main(): Promise<void> {
   let pictureFrozenSinceMs: number | null = null;
   /** A return that resumed delivery paused while hidden, until its first frame. */
   let rejoinAtMs: number | null = null;
-  const noteFrameShown = (nowMs: number): void => {
+  /** CMAF: media time of the first frame presented after the return. */
+  let rejoinFirstMediaSec: number | null = null;
+  const noteFrameShown = (nowMs: number, mediaTimeSec?: number): void => {
     if (lastFrameShownMs === null || nowMs - lastFrameShownMs > FRAME_RUN_GAP_MS) frameRunSinceMs = nowMs;
     lastFrameShownMs = nowMs;
     if (rejoinAtMs !== null) {
+      // CMAF presents the old picture again on return: the first new frame has another media time.
+      if (mediaTimeSec !== undefined) {
+        rejoinFirstMediaSec ??= mediaTimeSec;
+        if (mediaTimeSec === rejoinFirstMediaSec) return;
+      }
       log(`Rejoined live: first frame ${((nowMs - rejoinAtMs) / 1000).toFixed(1)} s after return`);
       rejoinAtMs = null;
+      rejoinFirstMediaSec = null;
     }
   };
-  /** The delay the badge shows, in tenths of a second; null when it shows none. */
-  const badgeTenths = (held: { heldMs: number } | null): number | null =>
-    held && latencyMode === 'smooth' && player.state === 'playing' && pictureFrozenSinceMs === null
-      ? Math.round(held.heldMs / 100) : null;
-  let badgeDelayTenths: number | null = null;
+  /** From the catalog's isLive; null before the first catalog. */
+  let liveState: LiveState | null = null;
+  /** The settings log line's target, e.g. "target 205 ms (catalog)". */
+  let targetLabel = targetText(targetLatencyOverrideMs, undefined);
   const renderStateBadge = (): void => {
     const state = player.state;
     const frozen = state === 'playing' && pictureFrozenSinceMs !== null;
-    const held = player.stats.latency;
-    badgeDelayTenths = badgeTenths(held);
-    if (held && badgeDelayTenths !== null) {
-      // "live +1.0 s": the delay in force; it rises when media arrives late.
-      const delay = document.createElement('span');
-      delay.className = 'delay';
-      delay.textContent = `+${(badgeDelayTenths / 10).toFixed(1)} s`;
-      stateBadge.replaceChildren('live ', delay);
-      stateBadge.title = `${Math.round(held.heldMs)} ms behind live; late media raises it up to ${held.ceilingMs} ms`;
-    } else {
-      stateBadge.textContent = frozen ? 'frozen' : state === 'playing' ? 'live' : state;
-      stateBadge.title = '';
+    const ended = liveState === 'ended' && state !== 'error';
+    const vod = liveState === 'vod' && state === 'playing' && !frozen;
+    stateBadge.textContent = ended ? 'ended' : frozen ? 'frozen' : state === 'playing' ? (vod ? 'vod' : 'live') : state;
+    stateBadge.title = ended ? "The catalog's isLive turned false: the broadcast ended"
+      : vod ? "The catalog's isLive is false" : '';
+    // VOD and ENDED stay neutral; green is live playback.
+    stateBadge.className = `state-badge ${ended ? 'ended' : frozen ? 'loading' : vod ? 'vod' : state}`;
+  };
+  /** Audio and video buffered ahead and the target in force (ms), from the UI tick. */
+  let overlayAudioMs: number | null = null;
+  let overlayVideoMs: number | null = null;
+  let overlayTargetMs: number | null = null;
+  /** The player's own starting target, when neither the viewer nor the catalog sets one. */
+  let overlayDefaultInitialMs: number | null = null;
+  const renderOverlayLine = (): void => {
+    if (!showStatus) return;
+    const typed = targetLatencyOverrideMs;
+    const catalogMs = catalogTargetLatencyMs || undefined;
+    let line = overlayLine({
+      targetMs: overlayTargetMs,
+      initialMs: typed ?? catalogMs ?? overlayDefaultInitialMs,
+      initialSource: typed !== undefined ? 'manual' : catalogMs !== undefined ? 'catalog' : 'default',
+      cc: congestionControl, audioMs: overlayAudioMs, videoMs: overlayVideoMs,
+    });
+    const r = repairStats();
+    if (r && r.fetches > 0) {
+      line += ` · repairs: ${r.fetchesFilled}/${r.fetches}${r.fillP50Ms === null ? '' : ` fill ${fmtFillMs(r)}`}`;
     }
-    stateBadge.className = `state-badge ${frozen ? 'loading' : state}`;
+    statusStats.textContent = line;
   };
   /** Per UI tick. `stalledSinceMs`: the freeze watch's verdict (engine stall, MSE playhead). */
   const updatePictureFrozen = (nowMs: number, hidden: boolean, stalledSinceMs: number | null): void => {
@@ -627,7 +647,7 @@ async function main(): Promise<void> {
 
   // ── MoQT state badges ─────────────────────────────────────────────
   // SETUP is the session; each FWD is one SUBSCRIBE: grey none or awaiting
-  // SUBSCRIBE_OK, yellow Forward State 0, green objects arriving, red silent.
+  // SUBSCRIBE_OK, yellow Forward State 0, green objects arriving, grey-green no object for a second.
 
   let setupBadgeState: { tone: BadgeTone; detail: string } = { tone: 'idle', detail: 'No session' };
   /** The catalog SUBSCRIBE can be accepted long before any catalog arrives. */
@@ -679,15 +699,60 @@ async function main(): Promise<void> {
   /** Silence is counted from the resume, not across the pause. */
   let resumedAtMs = -Infinity;
   player.on('play', () => { resumedAtMs = performance.now(); });
+  /** Last arrival of a Forward State 1 subscription silent past SILENT_MS while playing, else null. */
+  const quietSinceMs = (sub: SubscriptionStatus, nowMs: number): number | null => {
+    if (!sub.established || !sub.forward || player.state !== 'playing') return null;
+    const arrived = sub.kind === 'video' || sub.kind === 'audio' ? lastArrivalMs[sub.kind] : undefined;
+    if (arrived === undefined) return null;
+    const last = Math.max(arrived, resumedAtMs);
+    return nowMs - last > SILENT_MS ? last : null;
+  };
+  /** Quiet FWD spells per media type: the first logged as it starts, ended ones summed once a minute. */
+  const QUIET_REPORT_MS = 60_000;
+  const quietSpells = {
+    video: { sinceMs: null as number | null, logged: false, count: 0, longestMs: 0 },
+    audio: { sinceMs: null as number | null, logged: false, count: 0, longestMs: 0 },
+  };
+  let quietReportAtMs = performance.now();
+  const noteQuietSpells = (subs: readonly SubscriptionStatus[], nowMs: number): void => {
+    for (const kind of ['video', 'audio'] as const) {
+      const q = quietSpells[kind];
+      const sub = subs.find((s) => s.kind === kind && s.established && s.forward);
+      const sinceMs = sub ? quietSinceMs(sub, nowMs) : null;
+      if (sinceMs === null) {
+        if (q.sinceMs !== null) {
+          q.count++;
+          q.longestMs = Math.max(q.longestMs, nowMs - q.sinceMs);
+          q.sinceMs = null;
+        }
+      } else if (q.sinceMs === null) {
+        q.sinceMs = sinceMs;
+        if (!q.logged) {
+          q.logged = true;
+          log(`FWD ${kind} quiet: nothing has arrived for ${((nowMs - sinceMs) / 1000).toFixed(1)} s; `
+            + `the subscription is in Forward State 1 (SUBSCRIBE reqId=${sub!.requestId})`);
+        }
+      }
+    }
+    if (nowMs - quietReportAtMs < QUIET_REPORT_MS) return;
+    quietReportAtMs = nowMs;
+    for (const kind of ['video', 'audio'] as const) {
+      const q = quietSpells[kind];
+      if (q.count > 0) {
+        log(`FWD ${kind} quiet ${q.count}× in the last ${QUIET_REPORT_MS / 1000} s, longest ${(q.longestMs / 1000).toFixed(1)} s`);
+      }
+      q.count = 0;
+      q.longestMs = 0;
+    }
+  };
   const subscriptionBadge = (el: HTMLElement, sub: SubscriptionStatus | undefined, nowMs: number): void => {
     if (!sub) { setBadge(el, 'FWD --', 'idle', 'No subscription'); return; }
     const req = `SUBSCRIBE reqId=${sub.requestId}${sub.alias !== null ? ` · alias=${sub.alias}` : ''}`;
     if (!sub.established) { setBadge(el, 'FWD …', 'idle', `${req} sent; awaiting SUBSCRIBE_OK`); return; }
     if (!sub.forward) { setBadge(el, 'FWD 0', 'wait', `${req} · Forward State 0: paused by this player`); return; }
-    const arrived = sub.kind === 'video' || sub.kind === 'audio' ? lastArrivalMs[sub.kind] : undefined;
-    const last = arrived === undefined ? undefined : Math.max(arrived, resumedAtMs);
-    if (last !== undefined && nowMs - last > SILENT_MS && player.state === 'playing') {
-      setBadge(el, 'FWD 1', 'bad',
+    const last = quietSinceMs(sub, nowMs);
+    if (last !== null) {
+      setBadge(el, 'FWD 1', 'quiet',
         `${req} · Forward State 1, but nothing has arrived for ${((nowMs - last) / 1000).toFixed(1)}s`);
       return;
     }
@@ -698,6 +763,7 @@ async function main(): Promise<void> {
     setBadge(setupBadge, 'SETUP', setupBadgeState.tone, setupBadgeState.detail);
     setBadge(nsBadge, 'SUB_NS', nsBadgeState.tone, nsBadgeState.detail);
     const subs = player.subscriptions;
+    noteQuietSpells(subs, nowMs);
     const catSub = subs.find((s) => s.kind === 'catalog');
     const phase = player.catalogBootstrapPhase;
     if (!catalogArrived && phase !== null && phase !== lastCatalogPhase) {
@@ -1003,7 +1069,10 @@ async function main(): Promise<void> {
         ? `Page ${state}`
         : `Page ${state} after ${(awayMs / 1000).toFixed(1)}s away${rejoined ? ': rejoining live' : ''}`);
     }
-    if (rejoined) rejoinAtMs = performance.now();
+    if (rejoined) {
+      rejoinAtMs = performance.now();
+      rejoinFirstMediaSec = null;
+    }
     if (rejoined || (state === 'visible' && (awayMs ?? 0) > CLOCK_DRIFT_WINDOW_MS)) reanchorClock();
   });
   player.on('session_closed', ({ code, reason }) => {
@@ -1113,17 +1182,6 @@ async function main(): Promise<void> {
       stallCount: s.stallCount ?? 0, stallDurationMs: s.stallDurationMs ?? 0,
       ongoingStallMs: s.ongoingStallMs ?? 0, freezes: videoFreezes, frozenSec: videoFrozenSec, locPath,
     });
-    if (showStatus) {
-      const video = playerContainer.querySelector('video');
-      const height = video?.videoHeight || playerContainer.querySelector('canvas')?.height;
-      statusStats.textContent = `E2E ${latScreen.textContent}${latScreen.dataset.clock === 'unshared' ? '*' : ''} · ${height ? `${height}p · ` : ''}`
-        + `stalls ${stallsNow.faults}${stallsNow.sec > 0 ? ` (${stallsNow.sec.toFixed(1)} s)` : ''}`;
-      const r = repairStats();
-      if (r && r.fetches > 0) {
-        statusStats.textContent += ` · repairs ${r.fetchesFilled}/${r.fetches}`
-          + `${r.fillP50Ms === null ? '' : ` · fill ${fmtFillMs(r)}`}`;
-      }
-    }
     // TTFF runs from connection start; the connect share goes in its tooltip.
     const connectMs: number | null = (player as any).engine?.stats?.ttffBreakdown?.setupCompleteMs ?? null;
     noteAudioDatagrams();
@@ -1237,8 +1295,11 @@ async function main(): Promise<void> {
   // figures read this clock uncorrected, and the label's hover says so.
   const clockUrl = new URLSearchParams(location.search).get('clockUrl') ?? new URL('/time', location.href).href;
   let clockMissingLogged = false;
+  /** When the clock offset in force was adopted (performance.now() ms). */
+  let clockAdoptedAtMs = 0;
   const referenceClock = new ClockReference(clockUrl, {
     onAdopt: (o) => {
+      clockAdoptedAtMs = performance.now();
       log(`Clock: ${describeClockOffset(o, clockUrl)}; latency corrected`);
       clockDrift.disturb(performance.now());
     },
@@ -1248,7 +1309,20 @@ async function main(): Promise<void> {
       log(`Clock: no reference at ${clockUrl}; latency uses this machine's clock`);
     },
   });
-  const calibrateClock = (): Promise<void> => referenceClock.calibrate();
+  /** Page timer against Date.now(): logged once when they differ by more than this (ms). */
+  const PAGE_TIMER_LAG_LOG_MS = 100;
+  let pageTimerLagLogged = false;
+  const notePageTimerLag = (): void => {
+    const lagMs = pageTimerLagMs(performance.timeOrigin, performance.now(), Date.now());
+    if (pageTimerLagLogged || Math.abs(lagMs) <= PAGE_TIMER_LAG_LOG_MS) return;
+    pageTimerLagLogged = true;
+    log(`Clock: this page's timer runs ${Math.abs(lagMs).toFixed(0)} ms `
+      + `${lagMs > 0 ? 'behind' : 'ahead of'} the system clock`);
+  };
+  const calibrateClock = (): Promise<void> => {
+    notePageTimerLag();
+    return referenceClock.calibrate();
+  };
   /** Drop the drift fit and measure this clock again. */
   const reanchorClock = (): void => {
     clockDrift.reset();
@@ -1256,6 +1330,8 @@ async function main(): Promise<void> {
   };
   /** The publisher's stated clock error (catalog `g5Clock.uncertaintyMs`). */
   let publisherClockErrMs = 0;
+  /** The catalog names the same reference clock as this page's. */
+  let publisherClockShared = false;
   /** Smallest clock error assumed (ms). */
   const CLOCK_ERR_FLOOR_MS = 20;
   /** Clock error (ms): this page's against the reference plus the publisher's. */
@@ -1267,21 +1343,6 @@ async function main(): Promise<void> {
   const wallNowMs = (): number => referenceClock.nowMs();
   void calibrateClock();
   setInterval(() => { void calibrateClock(); }, 300_000);
-  let statusClockRunning = false;
-  const paintStatusClock = (): void => {
-    if (!showStatus) { statusClockRunning = false; return; }
-    statusClock.textContent = referenceClock.offset !== null
-      ? new Date(referenceClock.nowMs()).toISOString().slice(11, 23) : '';
-    // About 30 updates a second; the timer requests no frames between them.
-    setTimeout(() => requestAnimationFrame(paintStatusClock), 26);
-  };
-  // One loop at a time; it ends at its first tick with the overlay hidden.
-  startStatusClock = (): void => {
-    if (statusClockRunning) return;
-    statusClockRunning = true;
-    requestAnimationFrame(paintStatusClock);
-  };
-  if (showStatus) startStatusClock();
   document.addEventListener('visibilitychange', () => { if (!document.hidden) void calibrateClock(); });
   let clockDriftApplied = false;
   document.addEventListener('visibilitychange', () => {
@@ -1319,9 +1380,12 @@ async function main(): Promise<void> {
     if (!('requestVideoFrameCallback' in video)) return;
     const onFrame = (_now: number, meta: VideoFrameCallbackMetadata): void => {
       if (watchedVideo !== video) return;
-      noteFrameShown(performance.now());
+      // Pair the clocks before any work, so the conversion carries no processing delay.
+      const perfNowMs = performance.now();
+      const wallNowMs = Date.now();
+      noteFrameShown(perfNowMs, meta.mediaTime);
       const captureUs = (player as any).engine?.cmafCaptureUsAt?.(meta.mediaTime) as number | null | undefined;
-      if (captureUs != null) noteFrameDrawn(captureUs, performance.timeOrigin + meta.presentationTime);
+      if (captureUs != null) noteFrameDrawn(captureUs, wallMsAt(meta.presentationTime, perfNowMs, wallNowMs));
       video.requestVideoFrameCallback(onFrame);
     };
     video.requestVideoFrameCallback(onFrame);
@@ -1663,7 +1727,8 @@ async function main(): Promise<void> {
     const prevDur = `previous dur ${ms(prev.end - prev.start)}ms`;
     if (start < prev.start) {
       traceJumpAtMs = nowMs;
-      const fate = e.trackName !== prev.track ? 'another rendition' : 'out of order, dropped';
+      // Arrival order only: the player reorders or drops it (the CMAF order counts say which).
+      const fate = e.trackName !== prev.track ? 'another rendition' : 'arrived out of order';
       traceLog(`trace video: ${where} starts ${ms(prev.start - start)}ms before the previous fragment (${fate}) · dur ${ms(end - start)}ms`);
     } else if (end <= maxEnd) {
       traceLog(`trace video: ${where} ends ${ms(maxEnd - end)}ms inside video already received (overlap, appended) · dur ${ms(end - start)}ms · ${prevDur}`);
@@ -1745,6 +1810,11 @@ async function main(): Promise<void> {
   });
   // A new subscription restarts the track's ids: groups published across the
   // outage or switch were never requested, so they are not loss.
+  (player as any).engine?.on('recovery_action', ({ action }: any) => {
+    if (action.type !== 'track_resubscribe') return;
+    const why = `${String(action.trigger).replaceAll('_', ' ')}${action.reason ? ` ("${action.reason}")` : ''}`;
+    log(`Relay ended "${action.trackName}": ${why}; subscribed again`);
+  });
   (player as any).engine?.on('track_subscribed', (e: any) => {
     rebaseSeqs(objSeq, { dropPending: true, track: e.mediaType });
     // 'ready' precedes track selection, so the pickers are empty until now.
@@ -2118,18 +2188,17 @@ async function main(): Promise<void> {
     drawSpark2(latSpark, tickNowMs, latP50Samples, chartColors.p50, latP95Samples, chartColors.p95, 0, undefined,
       peakAt >= 0 ? { atMs: sampleAtMs[peakAt]!, value: peakMs! } : null);
     drawSpark(jitSpark, tickNowMs, jitSamples, chartColors.jitter);
-    // Smooth moves the delay: show the one in force (the LOC cushion, else the MSE hold).
+    // An adaptive posture moves the buffer: show the one in force (the LOC cushion, else the MSE hold).
     const smooth = player.stats.latency;
     const cushionTargetSec: number | undefined = eng?.mediaSource?.cushionTargetSec;
     const targetNowMs = smooth ? Math.round(renderCushionMs() ?? smooth.heldMs)
       : cushionTargetSec !== undefined ? Math.round(cushionTargetSec * 1000) : targetLatencyMs;
     if (smooth && (smooth.raises !== latencyRaises || smooth.lowers !== latencyLowers)) {
-      log(`Latency: delay ${smooth.raises !== latencyRaises ? 'raised' : 'lowered'} to `
-        + `${Math.round(smooth.heldMs)} ms (limit ${smooth.ceilingMs} ms; ${smooth.raises} raised, ${smooth.lowers} lowered)`);
+      log(`Latency: buffer ${smooth.raises !== latencyRaises ? 'raised' : 'lowered'} to `
+        + `${Math.round(smooth.heldMs)} ms (bound ${smooth.ceilingMs} ms; ${smooth.raises} raised, ${smooth.lowers} lowered)`);
       latencyRaises = smooth.raises;
       latencyLowers = smooth.lowers;
     }
-    if (badgeTenths(smooth) !== badgeDelayTenths) renderStateBadge();
     drawSpark2(cusSpark, tickNowMs, queuedASamples, chartColors.audio, queuedVSamples, chartColors.video,
                targetNowMs, stallMarks);
     cusAVal.textContent = aMs != null ? aMs.toFixed(0) : '—';
@@ -2138,6 +2207,10 @@ async function main(): Promise<void> {
     cusDVal.textContent = (vMs != null && aMs != null)
       ? `${aMs - vMs >= 0 ? '+' : ''}${(aMs - vMs).toFixed(0)}` : '—';
     cusTarget.textContent = targetNowMs ? `${targetNowMs}` : '—';
+    overlayAudioMs = aMs ?? null;
+    overlayVideoMs = vMs ?? null;
+    overlayTargetMs = targetNowMs || null;
+    overlayDefaultInitialMs ??= overlayTargetMs;
     // One measurement (queued) against one setting (target). The render
     // cushion is a third name for the same region and pub_media pins it equal
     // to the target anyway, so it is not shown; rate and chase state are.
@@ -2228,8 +2301,15 @@ async function main(): Promise<void> {
     latScreen.textContent = frozen ? STALLED : relativeDelay ? '—' : clockFault ? CLOCK
       : screenVals.length ? shown(percentile(screenVals, 0.5))
       : cmafPlayoutMs != null ? `≈${shown(cmafPlayoutMs)}` : '—';
+    // Reports carry only frames aged with the offset in force, never the CMAF estimate.
+    const reportVals = screenWindow.filter(([t]) => t >= clockAdoptedAtMs).map(([, v]) => v - driftCorrectionMs);
+    liveLatencyForReportsMs = reportedLiveLatencyMs({
+      medianMs: reportVals.length ? percentile(reportVals, 0.5) : null,
+      clockCalibrated: clockOffset !== null, clockShared: publisherClockShared, clockFault, relativeDelay, frozen,
+    });
     latMax.textContent = frozen ? STALLED : clockFault ? CLOCK : peakMs?.toFixed(0) ?? '—';
     for (const el of [latVal, latP95, latMax, latScreen]) el.style.color = clockFault ? 'var(--warn)' : '';
+    renderOverlayLine();
     // Drift details ride the label's hover; an empty title falls back to the chart's.
     latLabel.title = relativeDelay
       ? 'The stream carries media time, not a capture clock: delay above the lowest seen.'
@@ -2283,6 +2363,47 @@ async function main(): Promise<void> {
     if (dt?.dataset['base'] !== undefined) dt.textContent = audioDetail(dt.dataset['base']);
   }
 
+  let timeoutAllowed = false;
+  let deliveryTimeoutInForce: number | undefined;
+  /** Brings the relay's delivery timeout in line with the latency settings. */
+  function applyDeliveryTimeout(typedMs: number | undefined, catalogMs: number | undefined): void {
+    const ms = deliveryTimeoutMs({ targetLatencyMs: typedMs, congestionControl }, catalogMs, timeoutAllowed, deliveryTimeoutOverride);
+    if (ms === deliveryTimeoutInForce) return;
+    player.updatePlayback({ deliveryTimeoutMs: ms });
+    deliveryTimeoutInForce = ms;
+    log(ms === undefined ? 'Delivery timeout: none' : `Delivery timeout: the relay drops media it has held for ${ms} ms`);
+  }
+
+  /** The catalog's target and isLive: the adaptive floor, the badge, the Target latency placeholder. */
+  function noteCatalogLatency(tracks: any[]): void {
+    const catalogMs = catalogTargetLatencyMs || undefined;
+    targetLabel = targetText(targetLatencyOverrideMs, catalogMs);
+    const targetField = document.getElementById('s-target') as HTMLInputElement | null;
+    if (targetField) targetField.placeholder = catalogMs ? `Catalog (${catalogMs} ms)` : 'Catalog';
+    const next = playbackLatency({ targetLatencyMs: targetLatencyOverrideMs, congestionControl }, catalogMs);
+    if (next.smoothFloorMs !== latency.smoothFloorMs || next.smoothCeilingMs !== latency.smoothCeilingMs) {
+      try {
+        player.updatePlayback({ smoothFloorMs: next.smoothFloorMs, smoothCeilingMs: next.smoothCeilingMs });
+        latency = next;
+        log(`Latency: buffer floor ${next.smoothFloorMs} ms from the catalog, bound ${next.smoothCeilingMs} ms`);
+      } catch (err) {
+        log(`Latency: catalog floor not applied: ${(err as Error).message}`);
+      }
+    }
+    timeoutAllowed = timeoutSuits(tracks);
+    applyDeliveryTimeout(targetLatencyOverrideMs, catalogMs);
+    const isLive = catalogIsLive(tracks);
+    const state = nextLiveState(liveState, isLive);
+    if (state !== liveState) {
+      if (state === 'ended') log("Broadcast ENDED: the catalog's isLive turned false");
+      else if (state === 'vod') log('Catalog isLive false: VOD');
+      else if (liveState !== null) log('Broadcast LIVE again: catalog isLive true');
+      else if (isLive === undefined) log('Catalog tracks carry no isLive; treated as live');
+      liveState = state;
+    }
+    renderStateBadge();
+  }
+
   function renderCatalog(cat: any): void {
     const tracks: any[] = cat?.tracks ?? [];
     const videoTrack = tracks.find((t) => (t.role ?? t.name) === 'video');
@@ -2297,8 +2418,9 @@ async function main(): Promise<void> {
     // The engine runs at the URL override when one is given.
     catalogTargetLatencyMs = Math.max(0, ...tracks.map((t) => Number(t.targetLatency) || 0));
     targetLatencyMs = targetLatencyOverrideMs ?? catalogTargetLatencyMs;
+    noteCatalogLatency(tracks);
     // Same header as the broadcaster's catalog panel.
-    catalogLabelText = catalogLabel(tracks.map((t) => t.packaging), cat?.version);
+    catalogLabelText = catalogLabel(tracks.map((t) => t.packaging), receivedVersion ?? cat?.version);
     renderCatalogStatus();
 
     // Display order only; the catalog keeps its published order.
@@ -2346,6 +2468,8 @@ async function main(): Promise<void> {
   // fields in display order; "parsed" shows the engine's catalog with deltas applied.
   let parsedCatalog: unknown = null;
   let receivedCatalog: string | null = null;
+  /** The last full catalog's `version` as sent; the parsed catalog holds the parser's number. */
+  let receivedVersion: unknown;
   let receivedBytes = 0;
   let deltasSinceReceived = 0;
   let showParsed = false;
@@ -2376,6 +2500,7 @@ async function main(): Promise<void> {
     const full = typeof obj === 'object' && obj !== null && !Array.isArray(obj)
       && 'version' in obj && (obj as { deltaUpdate?: unknown }).deltaUpdate !== true;
     if (full) {
+      receivedVersion = (obj as { version?: unknown }).version;
       receivedCatalog = JSON.stringify(orderCatalogForDisplay(obj), null, 2);
       receivedBytes = bytes;
       deltasSinceReceived = 0;
@@ -2391,17 +2516,28 @@ async function main(): Promise<void> {
   // Periodic catalog refreshes repeat an unchanged catalog; logging each one
   // buries the stall lines. Log and redraw only on a real change.
   let lastCatalogKey = '';
-  const catalogKey = (cat: any): string => JSON.stringify({ ...cat, generatedAt: undefined });
+  let analyticsRequest: ReturnType<typeof findAnalyticsRequest> = null;
+  const logAnalytics = (): void => {
+    if (!analyticsRequest) return;
+    const { namespace, trackName, intervalMs } = analyticsRequest;
+    log(analyticsOff ? 'Analytics: the broadcast asks for reports; off in Settings'
+      : `Analytics: reporting to ${namespace}/${trackName} every ${intervalMs / 1000} s`);
+  };
+  // The version as sent too: draft-01 and draft-02 parse to the same catalog.
+  const catalogKey = (cat: any): string => JSON.stringify({ ...cat, generatedAt: undefined, receivedVersion });
   player.on('catalog_received', ({ catalog }) => {
     catalogArrived = true;
     lastCatalogKey = catalogKey(catalog);
     log(`Catalog received: ${catalog?.tracks?.length ?? 0} track(s)`);
+    analyticsRequest = findAnalyticsRequest(catalog?.publishTracks);
+    logAnalytics();
     renderCatalog(catalog);
   });
   player.on('catalog_updated', ({ catalog }) => {
     const key = catalogKey(catalog);
     if (key === lastCatalogKey) return;
     lastCatalogKey = key;
+    analyticsRequest = findAnalyticsRequest(catalog?.publishTracks);
     log('Catalog changed');
     renderCatalog(catalog);
   });
@@ -2429,7 +2565,9 @@ async function main(): Promise<void> {
     } else {
       log(`Clock: the publisher follows ${source}, this page ${here}; E2E includes the difference between them`);
     }
-    latScreen.dataset.clock = source !== null && source === here ? 'shared' : 'unshared';
+    publisherClockShared = source !== null && source === here;
+    if (!publisherClockShared) liveLatencyForReportsMs = null;
+    latScreen.dataset.clock = publisherClockShared ? 'shared' : 'unshared';
   };
   player.on('catalog_raw', ({ bytes, text }) => {
     rawSeen++;
@@ -2534,72 +2672,38 @@ async function main(): Promise<void> {
   }
   applyPlaybackQuery = (query: URLSearchParams): void => {
     const p = playbackParams(query);
+    const catalogMs = catalogTargetLatencyMs || undefined;
+    const next = playbackLatency({ targetLatencyMs: p.targetLatencyMs, congestionControl }, catalogMs);
     player.updatePlayback({
-      latencyMode: p.latencyMode === 'smooth' ? 'smooth' : undefined,
-      targetLatencyMs: p.targetLatencyMs,
-      smoothFloorMs: p.smoothFloorMs,
-      smoothCeilingMs: p.smoothCeilingMs,
+      latencyMode: next.latencyMode === 'smooth' ? 'smooth' : undefined,
+      targetLatencyMs: next.targetLatencyMs,
+      smoothFloorMs: next.smoothFloorMs,
+      smoothCeilingMs: next.smoothCeilingMs,
       renderCushionFloorMs: p.renderCushionFloorMs,
       renderCushionMaxMs: p.renderCushionMaxMs,
       maxCatchUpRate: p.catchUpRate,
       logLevel: p.debug ? 'debug' : undefined,
+      analytics: query.get('analytics') === '0' ? false : undefined,
     });
-    ({
-      latencyMode, smoothFloorMs, smoothCeilingMs, renderCushionFloorMs, renderCushionMaxMs, catchUpRate, debug,
-      targetLatencyMs: targetLatencyOverrideMs,
-    } = p);
+    latency = next;
+    applyDeliveryTimeout(p.targetLatencyMs, catalogMs);
+    const analyticsWasOff = analyticsOff;
+    analyticsOff = query.get('analytics') === '0';
+    ({ renderCushionFloorMs, renderCushionMaxMs, catchUpRate, debug, targetLatencyMs: targetLatencyOverrideMs } = p);
     targetLatencyMs = targetLatencyOverrideMs ?? catalogTargetLatencyMs;
-    syncLatencySelect(query);
+    targetLabel = targetText(targetLatencyOverrideMs, catalogMs);
     renderStateBadge();
-    const parts = [latencyMode === 'smooth' ? 'latency live + delay' : 'latency live',
-      `target ${targetLatencyMs > 0 ? `${targetLatencyMs} ms` : 'none'}`];
-    if (smoothFloorMs !== undefined) parts.push(`delay start ${smoothFloorMs} ms`);
-    if (smoothCeilingMs !== undefined) parts.push(`delay limit ${smoothCeilingMs} ms`);
+    const parts = [postureLabel(congestionControl), targetLabel];
+    if (latency.latencyMode === 'smooth') {
+      parts.push(`buffer from ${latency.smoothFloorMs} ms up to ${latency.smoothCeilingMs} ms`);
+    }
     if (renderCushionFloorMs !== undefined) parts.push(`cushion ${renderCushionFloorMs} ms`);
     if (renderCushionMaxMs !== undefined) parts.push(`cushion max ${renderCushionMaxMs} ms`);
     if (catchUpRate !== undefined) parts.push(`catch-up ${catchUpRate}x`);
     if (debug) parts.push('debug');
     log(`Playback settings applied: ${parts.join(', ')}`);
+    if (analyticsOff !== analyticsWasOff) logAnalytics();
   };
-  // Latency presets: Live, or a delay starting at 1 s or 2 s with 1 s of headroom.
-  // They apply to the running session and are recorded in the URL.
-  const latencySelect = document.getElementById('latency') as HTMLSelectElement;
-  const customLatency = latencySelect.querySelector<HTMLOptionElement>('option[value="custom"]')!;
-  function syncLatencySelect(q: URLSearchParams): void {
-    let preset = 'custom';
-    if (q.get('latency') !== 'smooth') preset = 'live';
-    else {
-      const min = q.get('latencyMin') ?? '1000';
-      const max = q.get('latencyMax') ?? '2000';
-      if (min === '1000' && max === '2000') preset = '1000';
-      else if (min === '2000' && max === '3000') preset = '2000';
-    }
-    customLatency.hidden = preset !== 'custom';
-    latencySelect.value = preset;
-  }
-  syncLatencySelect(new URLSearchParams(location.search));
-  latencySelect.addEventListener('change', () => {
-    const url = new URL(location.href);
-    const q = url.searchParams;
-    q.delete('latencyMin');
-    q.delete('latencyMax');
-    if (latencySelect.value === 'live') q.delete('latency');
-    else q.set('latency', 'smooth');
-    if (latencySelect.value === '2000') {
-      q.set('latencyMin', '2000');
-      q.set('latencyMax', '3000');
-    }
-    try {
-      applyPlaybackQuery!(q);
-    } catch (err) {
-      log(`Latency not applied: ${(err as Error).message}`);
-      syncLatencySelect(new URLSearchParams(location.search));
-      return;
-    }
-    history.replaceState(history.state, '', url.pathname + url.search + url.hash);
-    gearPopup?.syncLatencyFields(q);
-    gearPopup?.closeUnlessEditing();
-  });
   document.addEventListener('click', (e) => {
     if (!volumeGroup.contains(e.target as Node)) setVolumePopOpen(false);
   });

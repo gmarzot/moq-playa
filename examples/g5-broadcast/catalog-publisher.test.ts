@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { acceptCatalogSubscribe, buildCatalogPayload } from './catalog-publisher.js';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
-import { parseCatalog } from '@openmoq/msf';
+import { isTrackPackagingSupported, locmafVersionOf, parseCatalog, parseCatalogAuto } from '@openmoq/msf';
 
 const PARAMS: BroadcastCatalogParams = {
   videoCodec: 'avc1.42001f',
@@ -211,13 +211,44 @@ describe('broadcast catalog subscription lifecycle', () => {
     expect(parseCatalog(bytes).tracks.map((t) => t.name)).toEqual(parseCatalog(buildCatalogPayload(PARAMS)).tracks.map((t) => t.name));
   });
 
-  it('the catalog version is "draft-01" with and without initialization data (MSF-01 §5.1.1)', () => {
+  it('the catalog version is "draft-02" with and without initialization data, "draft-01" on request (MSF §5.1.1)', () => {
     const version = (params: BroadcastCatalogParams) =>
       JSON.parse(new TextDecoder().decode(buildCatalogPayload(params))).version;
-    expect(version(PARAMS)).toBe('draft-01');
-    expect(version({ ...PARAMS, locVideoConfig: new Uint8Array([1, 2, 3]) })).toBe('draft-01');
+    expect(version(PARAMS)).toBe('draft-02');
+    expect(version({ ...PARAMS, locVideoConfig: new Uint8Array([1, 2, 3]) })).toBe('draft-02');
     expect(version({ ...PARAMS, packaging: 'cmaf', cmaf: { videoInit: new Uint8Array([1]), audioInit: new Uint8Array([2]) } }))
-      .toBe('draft-01');
+      .toBe('draft-02');
+    expect(version({ ...PARAMS, msfVersion: 'draft-01' })).toBe('draft-01');
+  });
+
+  it('LOCMAF: tracks signal version 0.4 in packagingMetadata by default (draft-einarsson-moq-locmaf-02 §5)', () => {
+    const cmaf = { videoInit: new Uint8Array([1]), audioInit: new Uint8Array([2]) };
+    const bytes = buildCatalogPayload({ ...PARAMS, packaging: 'locmaf', cmaf });
+    const json = JSON.parse(new TextDecoder().decode(bytes));
+    for (const t of json.tracks) {
+      expect(t.packagingMetadata).toBe('version=0.4');
+      expect('locmafVersion' in t).toBe(false);
+      expect(typeof t.initRef).toBe('string');
+    }
+    const catalog = parseCatalogAuto(bytes);
+    expect(catalog.tracks.map(locmafVersionOf)).toEqual(['0.4', '0.4']);
+    expect(catalog.tracks.every(isTrackPackagingSupported)).toBe(true);
+  });
+
+  it.each(['draft-01', 'draft-02'] as const)('LOCMAF: locmafVersion 0.3 carries the LOCMAF-01 field (MSF %s)', (msfVersion) => {
+    const cmaf = { videoInit: new Uint8Array([1]), audioInit: new Uint8Array([2]) };
+    const bytes = buildCatalogPayload({ ...PARAMS, packaging: 'locmaf', cmaf, msfVersion, locmafVersion: '0.3' });
+    const json = JSON.parse(new TextDecoder().decode(bytes));
+    for (const t of json.tracks) {
+      expect(t.locmafVersion).toBe('0.3');
+      expect('packagingMetadata' in t).toBe(false);
+    }
+    expect(parseCatalogAuto(bytes).tracks.map(locmafVersionOf)).toEqual(['0.3', '0.3']);
+  });
+
+  it('LOCMAF version fields never reach a LOC or CMAF catalog', () => {
+    const json = JSON.parse(new TextDecoder().decode(buildCatalogPayload({ ...PARAMS, locmafVersion: '0.3' })));
+    for (const t of json.tracks) expect('locmafVersion' in t || 'packagingMetadata' in t).toBe(false);
   });
 
   it('CMAF: an audio track without an init segment is refused', () => {

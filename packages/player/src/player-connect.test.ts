@@ -9,7 +9,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { varint } from '@openmoq/transport';
-import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions } from './player-connect.js';
+import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, webTransportUri } from './player-connect.js';
 import type { MoqtPlayerConfig } from './config.js';
 
 /** Minimal config for testing — only the fields these functions read. */
@@ -208,5 +208,22 @@ describe('buildSubscribeOptions', () => {
     });
     const options = buildSubscribeOptions(config);
     expect(options?.subscriptionFilter).toEqual({ type: 'NextGroupStart' });
+  });
+});
+
+describe('webTransportUri', () => {
+  it.each([
+    ['moqt://relay.example.com:4433/moq?x=1', 'https://relay.example.com:4433/moq?x=1'],
+    ['MOQT://relay.example.com', 'https://relay.example.com'],
+    ['moqt://relay.example.com/app#1:live', 'https://relay.example.com/app'],
+    ['https://relay.example.com/moq', 'https://relay.example.com/moq'],
+    ['https://relay.example.com/moq#', 'https://relay.example.com/moq'],
+    ['wt://relay.example.com:4433/moq', 'https://relay.example.com:4433/moq'],
+    [' moqt://[2001:db8::1]:4433/ ', 'https://[2001:db8::1]:4433/'],
+    ['not a uri: at all', 'not a uri: at all'],
+    ['  ', '  '],
+    ['', ''],
+  ])('%s → %s', (uri, dialled) => {
+    expect(webTransportUri(uri)).toBe(dialled);
   });
 });

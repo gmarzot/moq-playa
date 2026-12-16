@@ -759,6 +759,7 @@ export class Session {
   private _peerMaxRequestId: Varint = varint(0n);
   private _ownMaxRequestUpdates = 0n;
   private _peerMaxRequestUpdates = 0n;
+  private _sessionUid: Uint8Array | undefined;
   /** draft-22 fills still expected: fill Request ID → subscription Request ID. */
   private readonly fillRequests = new Map<bigint, {
     subscriptionId: bigint;
@@ -841,6 +842,11 @@ export class Session {
   /** draft-22 §9.1.7: the peer's MAX_REQUEST_UPDATES (0 = no limit). */
   get peerMaxRequestUpdates(): bigint {
     return this._peerMaxRequestUpdates;
+  }
+
+  /** The ID the relay gave this session in its SETUP. Whoever knows it can report under it: keep it out of logs and UI. */
+  get sessionUid(): Uint8Array | undefined {
+    return this._sessionUid;
   }
 
   private registerFillRequest(requestId: bigint, sub: SubscriptionStateMachine, options: FillOptions, filter?: SubscriptionFilter): void {
@@ -1179,6 +1185,7 @@ export class Session {
         this._state = SessionState.SETUP_PENDING;
       } else if (msg.type === 'SERVER_SETUP') {
         const result = this.setupGate.handleServerSetup(msg as ServerSetup);
+        this._sessionUid = result.sessionUid;
         this._peerMaxRequestId = result.peerMaxRequestId;
         // Only update allocator if MAX_REQUEST_ID was actually provided (> 0)
         if (result.peerMaxRequestId > 0n) {
@@ -1200,6 +1207,7 @@ export class Session {
       } else if (msg.type === 'SETUP') {
         // draft-18 unified SETUP (role-neutral wire; this side interprets it).
         const result = this.setupGate.handleSetup18(msg as Setup);
+        this._sessionUid = result.sessionUid;
         this._peerMaxRequestId = result.peerMaxRequestId; // 0 — draft-18 has no credit
         this._peerMaxRequestUpdates = result.peerMaxRequestUpdates ?? 0n;
         // No MAX_REQUEST_ID in draft-18: do NOT update the request-id allocator credit.

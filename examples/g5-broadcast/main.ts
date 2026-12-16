@@ -15,15 +15,25 @@
 
 import { MoqtConnection } from '@openmoq/webtransport';
 import { initBuildInfo } from '../shared/build-info.js';
+import { analyticsReporterFromQuery } from '../shared/analytics-reporter.js';
 import { varint } from '@openmoq/transport';
 import { BroadcastSession, refusalRetryDelayMs } from './broadcast-session.js';
 import type { BroadcastSessionConnection, CarriedCatalog, TrackStatus } from './broadcast-session.js';
 import { BroadcastAttempt } from './broadcast-attempt.js';
 import type { AttemptResources } from './broadcast-attempt.js';
 import { buildCatalogPayload } from './catalog-publisher.js';
+import { AnalyticsSession, detectClient } from '@openmoq/player';
+import {
+  ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
+  broadcasterRequest,
+} from './analytics.js';
+import type { AnalyticsOptions } from './analytics.js';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
 import type { MediaPublisher, MediaPublisherOptions } from './media-publisher.js';
-import { CMAF_AUDIO_TRACK_ID, CMAF_VIDEO_TRACK_ID } from './media-publisher.js';
+import { UploadBitrate } from './upload-bitrate.js';
+import {
+  CMAF_AUDIO_TRACK_ID, CMAF_VIDEO_TRACK_ID, DEFAULT_AUDIO_FRAMES_PER_GROUP, parseAudioFramesPerGroup,
+} from './media-publisher.js';
 import {
   aacAudioSpecificConfig, buildAudioInit, buildVideoInit, MICROSECOND_TIMESCALE, opusHead,
 } from '../shared/browser/cmaf-mux.js';
@@ -162,10 +172,35 @@ const dynamicGroups = params.get('dynamicGroups') === '1';
 /** `?minGroup=ms`: youngest video group a NEW_GROUP_REQUEST may end. URL only. */
 const minGroupParam = parseInt(params.get('minGroup') ?? '', 10);
 const minGroupMs = Number.isFinite(minGroupParam) && minGroupParam >= 0 ? minGroupParam : 1000;
+/** `?groupBurst=1`: each video group, and the audio sent meanwhile, goes out at once when
+ *  the next group starts. URL only. */
+const groupBurst = params.get('groupBurst') === '1';
+/** `?audioFramesPerGroup=N`: LOC and CMAF audio frames per group on subgroup streams, 1-100.
+ *  URL only. */
+const audioFramesParam = params.get('audioFramesPerGroup');
+const audioFramesPerGroup = (audioFramesParam !== null ? parseAudioFramesPerGroup(audioFramesParam) : null)
+  ?? DEFAULT_AUDIO_FRAMES_PER_GROUP;
 /** Dynamic groups in effect: asked for and draft-18. */
 let videoDynamicGroups = false;
 /** Parameter carrying a NEW_GROUP_REQUEST (§10.2.13). */
 const NEW_GROUP_REQUEST_PARAM = 0x32n;
+/** `?msf=draft-01`: the catalog follows MSF-01, for players that do not read MSF-02. URL only. */
+const msfVersion: 'draft-01' | 'draft-02' = params.get('msf') === 'draft-01' ? 'draft-01' : 'draft-02';
+/** `?analytics=1`: the catalog asks viewers for Metric Reports and the broadcaster reports its
+ *  own (draft-marzot-moq-analytics). */
+const analyticsOn = params.get('analytics') === '1';
+/** With `analytics=1`: `analyticsUserId`, `analyticsCountry` and `analyticsRegion` for the broadcaster's reports. */
+const pageReporter = analyticsReporterFromQuery(params, 'G5 Broadcast');
+/** With `analytics=1`: `analyticsNs` (namespace template, `{ns}` = this namespace, must hold
+ *  `%reporterId%`), `analyticsTrack`, `analyticsInterval` (ms), `analyticsSets` (sets viewers are
+ *  asked for) and `analyticsCollector` (reports go there on their own session, the broadcaster's
+ *  included). They also lay out the broadcaster's own reports. URL only. */
+const analyticsProblems: string[] = [];
+const analyticsOptions: AnalyticsOptions = analyticsOn
+  ? analyticsOptionsFromParams(params, (problem) => analyticsProblems.push(problem)) : {};
+const analyticsCollector = analyticsOptions.collector;
+/** `?locmafVersion=0.3`: LOCMAF 0.3 (draft-einarsson-moq-locmaf-01) instead of 0.4. URL only. */
+const locmafVersion: '0.3' | '0.4' = params.get('locmafVersion') === '0.3' ? '0.3' : '0.4';
 /** `?packaging=cmaf|locmaf`: objects as CMAF chunks (CMSF-01) or LOCMAF Objects instead of LOC. */
 const packagingParam = params.get('packaging');
 const packaging: 'loc' | 'cmaf' | 'locmaf' =
@@ -312,6 +347,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
   const sTarget = document.getElementById('s-target') as HTMLInputElement;
   const sCatalogInterval = document.getElementById('s-catalog-interval') as HTMLInputElement;
   const sCatalogDelivery = document.getElementById('s-catalog-delivery') as HTMLSelectElement;
+  const sAnalytics = document.getElementById('s-analytics') as HTMLInputElement;
   const sStatus = document.getElementById('s-status') as HTMLInputElement;
   const sDebug = document.getElementById('s-debug') as HTMLInputElement;
   const sAudioDatagram = document.getElementById('s-audio-datagram') as HTMLInputElement;
@@ -351,6 +387,8 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     sNs.value = namespace;
     autoNamespace = namedNamespace === null ? namespace : null;
     sHash.value = params.get('hash') ?? '';
+    // A draft the picker no longer offers stays selected, so applying other settings keeps it.
+    if (![...sVersion.options].some((o) => o.value === String(broadcastDraft))) sVersion.add(new Option(`Draft ${broadcastDraft}`, String(broadcastDraft)));
     sVersion.value = String(broadcastDraft);
     sCc.value = congestionControl ?? '';
     sCodec.value = videoCodec;
@@ -369,6 +407,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     sCatalogInterval.value = catalogIntervalMs === null ? '' : String(catalogIntervalMs);
     showCatalogIntervalDefault();
     sCatalogDelivery.value = catalogDelivery;
+    sAnalytics.checked = analyticsOn;
     sStatus.checked = showStatus;
     sDebug.checked = debug;
     sAudioDatagram.checked = audioDatagrams;
@@ -383,7 +422,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
       || (Number.isFinite(bitrateParam) && bitrateParam > 0) || captureFps !== 60 || targetLatencyMs !== 200
       || keyframeSec !== null || keyframeFrames !== null || bitrateMode !== undefined || congestionControl !== undefined
       || catalogIntervalMs !== null || catalogDelivery !== 'both' || params.get('hash') !== null || dynamicGroups || audioDatagrams
-      || selfDescribing || locTimescale || annexbParam || debug || showStatus || voiceProcessing;
+      || selfDescribing || locTimescale || annexbParam || debug || showStatus || voiceProcessing || analyticsOn;
     if (advancedSet && rememberedOpen('g5-broadcast-settings:advanced') === null) sAdvanced.open = true;
     showApplicableFields();
   }
@@ -433,6 +472,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     if (sTarget.value && sTarget.value !== '200') np.set('target', sTarget.value);
     if (sCatalogInterval.value) np.set('catalogInterval', sCatalogInterval.value);
     if (sCatalogDelivery.value !== 'both') np.set('catalogDelivery', sCatalogDelivery.value);
+    if (sAnalytics.checked) np.set('analytics', '1');
     if (sStatus.checked) np.set('status', '1');
     if (sDebug.checked) np.set('debug', '1');
     if (sAudioDatagram.checked && datagramsApply()) np.set('audioDatagram', '1');
@@ -462,7 +502,9 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     const saved = storageSet(() => sessionStorage, SETTINGS_KEY, qs);
     const next = new URLSearchParams(saved ? '' : qs);
     const current = new URLSearchParams(window.location.search);
-    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera']) {
+    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'locmafVersion', 'analyticsCollector',
+      'analyticsNs', 'analyticsTrack', 'analyticsInterval', 'analyticsSets', 'analyticsUserId', 'analyticsCountry',
+      'analyticsRegion', 'audioFramesPerGroup']) {
       const value = current.get(key);
       if (value) next.set(key, value);
     }
@@ -476,6 +518,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     button: settingsBtn,
     popup: settingsMenu,
     applyButton: applyBtn,
+    cancelButton: document.getElementById('settings-cancel') as HTMLButtonElement,
     advanced: sAdvanced,
     storageKey: 'g5-broadcast-settings',
     pending: () => (changed() ? 'reload' : 'none'),
@@ -632,6 +675,8 @@ function setState(label: string, cls: BroadcastState): void {
 // here, never its counters: a superseded attempt must not write into its
 // replacement's UI, so resetBroadcastUi clears it.
 let currentPublisher: MediaPublisher | null = null;
+/** The bitrate the upload carries; kept across reconnects of one broadcast. */
+let uploadBitrate: UploadBitrate | null = null;
 let currentConnection: MoqtConnection | null = null;
 let currentTransport: { close(): void } | null = null;
 let currentSession: BroadcastSession | null = null;
@@ -742,7 +787,7 @@ function renderStatusBadges(): void {
 
 /** Metrics-row hover text. */
 const CELL_TIPS: Record<string, string> = {
-  'bitrate a/v': 'Sent kbps, audio/video.',
+  'bitrate a/v': 'Sent kbps, audio/video. Small: the video target while the upload is slow.',
   'fps enc': 'Video frames encoded per second.',
   'target': 'Target latency in the catalog.',
   'objects a/v': 'Objects sent, audio/video.',
@@ -763,6 +808,8 @@ let fpsEnc = 0, vKbps = 0, aKbps = 0;
 /** When frames went into the encoder, by capture stamp. */
 const encodeStartMs = new Map<number, number>();
 let encodeMsTotal = 0, encodeMsCount = 0, statusStatsAtMs = 0;
+/** Encode time since the page loaded, ms, for the analytics media-source set. */
+let encodeMsCumulative = 0;
 
 function noteEncodeStart(stampUs: number): void {
   // Frames the encoder drops never come back.
@@ -774,7 +821,9 @@ function noteEncodeEnd(stampUs: number): void {
   const startMs = encodeStartMs.get(stampUs);
   if (startMs === undefined) return;
   encodeStartMs.delete(stampUs);
-  encodeMsTotal += performance.now() - startMs;
+  const spentMs = performance.now() - startMs;
+  encodeMsTotal += spentMs;
+  encodeMsCumulative += spentMs;
   encodeMsCount++;
 }
 
@@ -798,6 +847,10 @@ function renderStatusStats(): void {
   encodeMsTotal = 0;
   encodeMsCount = 0;
 }
+
+/** The video target while it is below the chosen bitrate. */
+const loweredTarget = (): string => (uploadBitrate && uploadBitrate.currentBps < uploadBitrate.chosenBps
+  ? ` · target ${Math.round(uploadBitrate.currentBps / 1000)}` : '');
 
 function renderMetrics(): void {
   const p = currentPublisher;
@@ -824,7 +877,7 @@ function renderMetrics(): void {
 
   // Measurements only; relay, namespace and draft are on the title line.
   diagGrid.innerHTML = [
-    cell('bitrate a/v', p ? `${aKbps.toFixed(0)}/${vKbps.toFixed(0)}${u('kbps')}` : '—', p ? 'num' : 'idle'),
+    cell('bitrate a/v', p ? `${aKbps.toFixed(0)}/${vKbps.toFixed(0)}${u(`kbps${loweredTarget()}`)}` : '—', p ? 'num' : 'idle'),
     cell('fps enc', p ? fpsEnc.toFixed(0) : '—', p ? 'num' : 'idle'),
     // A setting published in the catalog, so it reads the same live or idle.
     cell('target', `${targetLatencyMs}${u('ms')}`, 'num'),
@@ -1201,6 +1254,19 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
     }, delayMs);
   }
 
+  /** Give the encoder the bitrate the upload carries; logs when that leaves the chosen one and when it is back. */
+  const followUpload = (ve: WebCodecsVideoEncoder, publisher: MediaPublisher): void => {
+    const upload = uploadBitrate!;
+    const fromBps = upload.currentBps;
+    const toBps = upload.update(performance.now(), publisher.videoBacklog, publisher.videoByteCount);
+    if (toBps === null) return;
+    ve.setBitrate(toBps);
+    const change = `${Math.round(fromBps / 1000)} → ${Math.round(toBps / 1000)} kbps`;
+    if (toBps === upload.chosenBps) log(`Upload recovered: video bitrate ${change}`);
+    else if (fromBps === upload.chosenBps) log(`Upload slow: video bitrate ${change}, following the upload`);
+    else if (debug) log(`Upload: video bitrate ${change}`);
+  };
+
   const attempt: BroadcastAttempt = new BroadcastAttempt({
     // 1. Start capture — audio settings are ATTEMPT-LOCAL, derived from the
     // actual tracks (a screen capture without audio yields none).
@@ -1272,6 +1338,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // encoded while the session drains.
       ctx.onCancel(() => { try { ve.destroy(); } catch { /* already destroyed */ } });
       videoEncoder = ve;
+      uploadBitrate = new UploadBitrate(videoBitrate);
       ve.configure(activeVideoCodec, width, height, {
         bitrate: videoBitrate,
         framerate: fps,
@@ -1384,6 +1451,12 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       if (packaging === 'locmaf' && audioDatagrams) log('LOCMAF: audio stays on subgroups (no datagrams)');
       videoDynamicGroups = dynamicGroups && negotiatedDraft >= 18;
       if (dynamicGroups && !videoDynamicGroups) log(`Dynamic groups need draft 18 or later; off on draft-${negotiatedDraft}`);
+      if (groupBurst) log(`Group burst: each ${describeKeyframes()} group is held and sent when the next starts`);
+      if (audioFramesParam !== null && parseAudioFramesPerGroup(audioFramesParam) === null) {
+        log(`audioFramesPerGroup=${audioFramesParam} ignored: not a whole number 1-100; `
+          + `using ${DEFAULT_AUDIO_FRAMES_PER_GROUP}`);
+      }
+      if (audio && packaging !== 'locmaf' && !audioOnDatagrams) log(`Audio: ${audioFramesPerGroup} frame${audioFramesPerGroup === 1 ? '' : 's'} per group`);
       log(`Congestion control: requested ${congestionControl ?? 'browser default'}, `
         + `browser applied ${transport.congestionControl ?? 'not reported'}`);
 
@@ -1396,6 +1469,9 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         videoBitrate,
         targetLatencyMs,
         packaging,
+        msfVersion,
+        ...(analyticsOn ? { analytics: { namespace, ...analyticsOptions } } : {}),
+        ...(packaging === 'locmaf' ? { locmafVersion } : {}),
         // Opus is decoded at 48 kHz whatever the capture rate (RFC 7845 §5.1); the encoder resamples.
         ...(audio ? { audio: { ...audio, ...(activeAudioCodec === 'opus' ? { sampleRate: 48_000 } : {}),
           codec: activeAudioCodec, bitrate: audioBitrate } } : {}),
@@ -1421,6 +1497,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           draft: negotiatedDraft,
           audioDatagrams,
           packaging,
+          ...(packaging === 'locmaf' ? { locmafVersion } : {}),
           ...(packaging === 'loc' && locTimescale ? { locTimescale: true } : {}),
           ...((packaging === 'loc' || packaging === 'cmaf') && selfDescribing ? {
             selfDescribing: {
@@ -1448,6 +1525,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           onStatus: (track, message) => log(`${track}: ${message}`),
           onKeyframeNeeded: () => videoEncoder?.requestKeyframe(),
           minGroupMs,
+          audioFramesPerGroup,
+          ...(groupBurst ? { groupBurst: { onLog: log } } : {}),
         },
         dynamicGroups: videoDynamicGroups,
         log,
@@ -1488,8 +1567,10 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         const value = msg.parameters.get(NEW_GROUP_REQUEST_PARAM)?.[0];
         if (typeof value === 'bigint') session.handleNewGroupRequest(BigInt(msg.existingRequestId), value);
       };
+      let analytics: AnalyticsSession | null = null;
       // A draft-18 resume must carry the Largest Location (§5.1).
-      conn.setLargestLocationProvider((requestId) => session.largestLocation(requestId));
+      conn.setLargestLocationProvider((requestId) =>
+        session.largestLocation(requestId) ?? analytics?.largestLocation(requestId) ?? null);
       // The relay asks which namespaces we publish under a prefix (§10.18):
       // accept, and report ours when it falls under that prefix.
       conn.onSubscribeNamespace = (requestId, msg) => {
@@ -1501,6 +1582,72 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           .then(() => (under ? conn.sendNamespace(requestId, ours.slice(prefix.length)) : undefined))
           .catch((err: unknown) => log(`SUBSCRIBE_NAMESPACE reqId=${requestId}: ${(err as Error)?.message ?? err}`));
       };
+      if (analyticsOn) {
+        for (const problem of [...analyticsProblems, ...pageReporter.problems]) log(`Analytics: ${problem}`);
+        const metrics = new BroadcastMetrics();
+        const reporterInfo = detectClient().catch(() => ({})).then((client) => ({
+          ...pageReporter.reporter, client: { ...client, ...pageReporter.reporter.client },
+        }));
+        const report = (publishConn: MoqtConnection): AnalyticsSession => {
+          const reporter = ctx.adopt(new AnalyticsSession(publishConn, broadcasterRequest(namespace, analyticsOptions), {
+            role: 'publisher',
+            trackAlias: ANALYTICS_TRACK_ALIAS,
+            reporter: reporterInfo,
+            log: analyticsLog(log),
+            collect: async (now) => {
+              const p = session.publisher;
+              return metrics.sets({
+                now,
+                draftVersion: conn.draftVersion,
+                sessionUid: conn.sessionUid,
+                namespace,
+                transport: await conn.getTransportStats(),
+                counters: {
+                  videoFrames: p.frameCount, keyframes: p.keyframeCount, videoBytes: p.videoByteCount,
+                  audioChunks: p.audioChunkCount, audioBytes: p.audioByteCount,
+                },
+                video: { codec: catalog.videoCodec, width: catalog.width, height: catalog.height },
+                ...(catalog.audio ? { audio: { codec: catalog.audio.codec ?? 'opus' } } : {}),
+                encodeMsTotal: encodeMsCumulative,
+              });
+            },
+          }), (a) => a.stop());
+          analytics = reporter;
+          return reporter;
+        };
+        const target = analyticsCollector
+          ?? `${analyticsNamespaceFor(namespace, analyticsOptions.namespaceTemplate)}/${analyticsOptions.trackName ?? ANALYTICS_TRACK_NAME}`;
+        if (analyticsCollector) {
+          // The collector gets its own session; a failure there leaves the broadcast alone.
+          void (async () => {
+            try {
+              const collectorTransport = ctx.adopt(await transportFactory(analyticsCollector), (t) => {
+                try { (t as unknown as { close(): void }).close(); } catch { /* already closed */ }
+              });
+              const collector = ctx.adopt(new MoqtConnection(broadcastDraft), (c) => c.close());
+              await collector.connect(collectorTransport, { maxRequestId: varint(16) });
+              if (ctx.cancelled) return;
+              const reporter = report(collector);
+              collector.onMessage = (msg) => { reporter.onControlMessage(msg); };
+              collector.onError = (err) => log(`Analytics: collector: ${err.message}`);
+              collector.setLargestLocationProvider((requestId) => reporter.largestLocation(requestId));
+              log(`Analytics: viewers and this broadcaster (${reporter.reporterId}) report to ${target}`);
+              void reporter.start();
+            } catch (err) {
+              if (!ctx.cancelled) log(`Analytics: collector ${analyticsCollector} unreachable: ${(err as Error)?.message ?? err}`);
+            }
+          })();
+        } else {
+          const reporter = report(conn);
+          const routeControl = conn.onMessage;
+          conn.onMessage = (msg) => {
+            reporter.onControlMessage(msg);
+            routeControl?.(msg);
+          };
+          log(`Analytics: viewers report to ${target}; this broadcaster reports as ${reporter.reporterId}`);
+          void reporter.start();
+        }
+      }
       return session;
     },
 
@@ -1559,10 +1706,11 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
     wirePublication: (session) => {
       const mediaPublisher = session.publisher;
       currentPublisher = mediaPublisher;
+      uploadBitrate?.newSession();
       currentSession = session;
       const ve = videoEncoder!;
       ve.onChunk = (data, isKeyframe, timestamp, duration, description) => {
-        if (showStatus) noteEncodeEnd(timestamp);
+        if (showStatus || analyticsOn) noteEncodeEnd(timestamp);
         const videoConfig = description ?? ve.description;
         if (videoConfig) noteVideoDescription(videoConfig);
         mediaPublisher.publishVideo(data, {
@@ -1571,6 +1719,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           ...(videoConfig ? { videoConfig } : {}),
           ...(duration > 0 ? { durationUs: duration } : {}),
         });
+        followUpload(ve, mediaPublisher);
       };
       ve.onError = (err) => log(`[VideoEncoder ERROR] ${err.message}`);
       capture!.onError = (err) => log(`[Capture ERROR] ${err.message}`);
@@ -1588,7 +1737,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // 6. Wire capture → encoder
       capture!.onVideoFrame = (frame) => {
         noteCapture('video', frame.timestamp, ve.queueDepth);
-        if (showStatus) noteEncodeStart(frame.timestamp);
+        if (showStatus || analyticsOn) noteEncodeStart(frame.timestamp);
         ve.encode(frame);
         frame.close();
       };

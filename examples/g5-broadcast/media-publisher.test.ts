@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import type { AnchorReport, DriftReport } from './media-publisher.js';
-import { MediaPublisher, CMAF_VIDEO_TRACK_ID, CMAF_AUDIO_TRACK_ID } from './media-publisher.js';
+import {
+  MediaPublisher, CMAF_VIDEO_TRACK_ID, CMAF_AUDIO_TRACK_ID, parseAudioFramesPerGroup,
+} from './media-publisher.js';
 import type { MediaPublishConnection, MediaPublisherOptions } from './media-publisher.js';
 import { parseLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import { MoqtConnectionError } from '@openmoq/webtransport';
@@ -86,8 +88,9 @@ function recordingConnection(opts: { holdSends?: boolean; holdCloses?: boolean }
 const chunk = (tag: number) => new Uint8Array([tag]);
 const kf = (timestampUs = 1_000) => ({ isKeyframe: true, timestampUs });
 const delta = (timestampUs = 2_000) => ({ isKeyframe: false, timestampUs });
+/** One audio frame per group unless a case sets it; grouped audio has its own cases. */
 const makePublisher = (conn: MediaPublishConnection, opts: Partial<MediaPublisherOptions> = {}) =>
-  new MediaPublisher(conn, { wrapInt, draft: 16, ...opts });
+  new MediaPublisher(conn, { wrapInt, draft: 16, audioFramesPerGroup: 1, ...opts });
 
 async function settle() { await new Promise((r) => setTimeout(r, 0)); }
 
@@ -505,8 +508,7 @@ describe('MediaPublisher — LOC Video Config', () => {
 describe('MediaPublisher — self-describing LOC objects', () => {
   const wall = 1_700_000_000_000_000;
   const selfDescribing = { videoCodec: 'avc1.42001f', audioCodec: 'opus', audioConfig: new Uint8Array([1, 2]) };
-  const codecOf = (h: ReturnType<typeof parseLocHeaders>) =>
-    new TextDecoder().decode(h.unknown?.get(0x11n) as Uint8Array);
+  const codecOf = (h: ReturnType<typeof parseLocHeaders>) => h.codecString;
 
   it.each([16, 18] as const)('draft-%i video and audio carry a wall-clock Timestamp and codec string', async (draft) => {
     const conn = recordingConnection();
@@ -519,6 +521,8 @@ describe('MediaPublisher — self-describing LOC objects', () => {
     const profile = { wireProfile: locWireProfileForDraft(draft) };
     const [video, audio] = [1, 2].map((tag) =>
       parseLocHeaders(conn.sends.find((s) => s.payload[0] === tag)!.extensions!, profile));
+    expect(video!.version).toBe(5);
+    expect(audio!.version).toBe(5);
     expect(video!.timescale).toBeUndefined();
     expect(video!.captureTimestamp).toBe(BigInt(wall));
     expect(codecOf(video!)).toBe('avc1.42001f');
@@ -554,7 +558,7 @@ describe('MediaPublisher — self-describing LOC objects', () => {
     await settle();
     const headers = parseLocHeaders(conn.sends[0]!.extensions!, { wireProfile: locWireProfileForDraft(16) });
     expect(headers.timescale).toBeUndefined();
-    expect(headers.unknown?.has(0x11n)).toBeFalsy();
+    expect(headers.codecString).toBeUndefined();
   });
 });
 
@@ -571,10 +575,12 @@ describe('MediaPublisher — LOCMAF packaging', () => {
   const frame = (isKeyframe: boolean, timestampUs: number) => ({ isKeyframe, timestampUs, durationUs: 40_000 });
 
   /** The same video frames through a CMAF and a LOCMAF publisher. */
-  async function publishBoth(frames: ReturnType<typeof frame>[]) {
+  async function publishBoth(frames: ReturnType<typeof frame>[], locmafVersion?: '0.3' | '0.4') {
     const run = async (packaging: 'cmaf' | 'locmaf') => {
       const conn = recordingConnection();
-      const pub = makePublisher(conn, { packaging, cmafInit, wallClockUs: () => wall });
+      const pub = makePublisher(conn, {
+        packaging, cmafInit, wallClockUs: () => wall, ...(packaging === 'locmaf' && locmafVersion ? { locmafVersion } : {}),
+      });
       pub.addVideoAlias(2n);
       frames.forEach((f, i) => pub.publishVideo(chunk(i), f));
       await settle();
@@ -584,13 +590,13 @@ describe('MediaPublisher — LOCMAF packaging', () => {
   }
 
   /** Rebuild each LOCMAF object of one track, group by group. */
-  function reconstructAll(sends: SendRecord[], init: Uint8Array): Uint8Array[] {
-    const context = parseLocmafTrackContext(init);
+  function reconstructAll(sends: SendRecord[], init: Uint8Array, version: '0.3' | '0.4' = '0.4'): Uint8Array[] {
+    const context = parseLocmafTrackContext(init, version);
     const reconstructor = new LocmafReconstructor();
     let state = new LocmafGroupState();
     return sends.map((sent) => {
       if (sent.objectId === 0n) state = new LocmafGroupState();
-      const rebuilt = reconstructor.reconstruct(deserializeLocmafObject(sent.payload), state, context, sent.objectId);
+      const rebuilt = reconstructor.reconstruct(deserializeLocmafObject(sent.payload, version), state, context, sent.objectId);
       expect(rebuilt.kind).toBe('chunk');
       return rebuilt.bytes;
     });
@@ -612,6 +618,30 @@ describe('MediaPublisher — LOCMAF packaging', () => {
     locmaf.conn.sends.forEach((s, i) => {
       expect(s.payload.byteLength).toBeLessThan(cmaf.conn.sends[i]!.payload.byteLength);
     });
+  });
+
+  it('encodes 0.4 by default and 0.3 on request; each rebuilds under its own version', async () => {
+    const frames = [frame(true, 0), frame(false, 40_000), frame(false, 80_000), frame(true, 120_000)];
+    const mfhdSequence = (c: Uint8Array) => new DataView(c.buffer, c.byteOffset).getUint32(20);
+    const trunVersion = (c: Uint8Array) => c[c.findIndex((_, i) => String.fromCharCode(...c.subarray(i, i + 4)) === 'trun') + 4];
+    const v04 = (await publishBoth(frames)).locmaf.conn.sends;
+    const v03 = (await publishBoth(frames, '0.3')).locmaf.conn.sends;
+    const cmafSends = (await publishBoth(frames)).cmaf.conn.sends;
+    const rebuilt04 = reconstructAll(v04, videoInit, '0.4');
+    const rebuilt03 = reconstructAll(v03, videoInit, '0.3');
+    expect(rebuilt04.map(mfhdSequence)).toEqual(cmafSends.map((s) => mfhdSequence(s.payload)));
+    expect(rebuilt04.map(mfhdSequence).some((n) => n !== 0)).toBe(true);
+    expect(rebuilt03.map(mfhdSequence)).toEqual(frames.map(() => 0));
+    expect(rebuilt04.map(trunVersion)).toEqual(frames.map(() => 1));
+    const samples = (c: Uint8Array) => { const { effective, mdat } = samplesOf(c, videoInit); return { ...effective, sequenceNumber: 0, mdat }; };
+    expect(rebuilt04.map(samples)).toEqual(rebuilt03.map(samples));
+    // Fields 18/20 (mfhd sequence number) appear on the wire only under 0.4.
+    const hasSeqField = (sends: SendRecord[]) => sends.some((s) => {
+      const o = deserializeLocmafObject(s.payload, '0.4');
+      return o.kind === 'moof' && (o.header.has(18) || o.header.has(20));
+    });
+    expect(hasSeqField(v04)).toBe(true);
+    expect(hasSeqField(v03)).toBe(false);
   });
 
   it('starts each group with a full header and chains deltas inside it', async () => {
@@ -968,6 +998,26 @@ describe('MediaPublisher — bounded backpressure', () => {
     expect(conn.sends.length).toBeLessThanOrEqual(15);
   });
 
+  it('video backlog runs from the chunk being sent to the newest one offered, and empties with the queue', async () => {
+    const conn = recordingConnection({ holdSends: true });
+    const pub = makePublisher(conn, { videoQueueMax: 3 });
+    pub.addVideoAlias(2n);
+    expect(pub.videoBacklog).toEqual({ ms: 0, bytes: 0 });
+
+    pub.publishVideo(new Uint8Array(100), kf(0));
+    await settle();
+    expect(pub.videoBacklog).toEqual({ ms: 0, bytes: 100 });
+    for (let i = 1; i <= 3; i++) pub.publishVideo(new Uint8Array(10), delta(i * 40_000));
+    expect(pub.videoBacklog).toEqual({ ms: 120, bytes: 130 });
+
+    // An overflow empties the queue; the chunk being sent still holds the line up.
+    pub.publishVideo(new Uint8Array(10), delta(160_000));
+    expect(pub.videoBacklog).toEqual({ ms: 160, bytes: 100 });
+
+    await conn.releaseAll();
+    expect(pub.videoBacklog).toEqual({ ms: 0, bytes: 0 });
+  });
+
   it('audio: sustained chunks far beyond the cap stay bounded, dropping the OLDEST', async () => {
     const conn = recordingConnection({ holdSends: true });
     const errors: string[] = [];
@@ -1300,6 +1350,122 @@ describe('MediaPublisher — audio over datagrams', () => {
 
     expect(sent).toHaveLength(0);
     expect(conn.opened.length).toBeGreaterThan(0);
+  });
+});
+
+describe('MediaPublisher — audio frames per group', () => {
+  const profile = { wireProfile: locWireProfileForDraft(16) };
+  /** Sends grouped by stream, as [objectId, frame tag] pairs. */
+  const byStream = (conn: ReturnType<typeof recordingConnection>) => conn.opened.map((o) =>
+    conn.sends.filter((x) => x.streamId === o.streamId).map((x) => [x.objectId, x.payload[x.payload.length - 1]]));
+
+  it('defaults to ten LOC frames per group, one subgroup stream each', async () => {
+    const conn = recordingConnection();
+    const pub = new MediaPublisher(conn, { wrapInt, draft: 16 });
+    pub.addAudioAlias(3n);
+    for (let i = 0; i < 21; i++) pub.publishAudio(chunk(i), { timestampUs: i * 20_000 });
+    await settle();
+
+    expect(conn.opened.map((o) => o.groupId - conn.opened[0]!.groupId)).toEqual([0n, 1n, 2n]);
+    expect(byStream(conn)).toEqual([
+      Array.from({ length: 10 }, (_, i) => [BigInt(i), i]),
+      Array.from({ length: 10 }, (_, i) => [BigInt(i), 10 + i]),
+      [[0n, 20]],
+    ]);
+    // A full group closes when the next starts; the open one waits for its next frame.
+    expect(conn.closed).toEqual([conn.opened[0]!.streamId, conn.opened[1]!.streamId]);
+    expect(parseLocHeaders(conn.sends[5]!.extensions!, profile).captureTimestamp).toBeDefined();
+    expect(pub.largestLocation('audio')).toEqual({ group: conn.opened[2]!.groupId, object: 0n });
+    expect(pub.audioChunkCount).toBe(21);
+  });
+
+  it('CMAF: one-frame chunks in a group; only a group\'s first object can carry the in-band header', async () => {
+    const AINIT = new Uint8Array([0, 0, 0, 8, 0x66, 0x72, 0x65, 0x65]);
+    const base = 1_700_000_000_000_000;
+    let wall = base;
+    const conn = recordingConnection();
+    const pub = makePublisher(conn, {
+      packaging: 'cmaf', audioFramesPerGroup: 3, wallClockUs: () => wall,
+      selfDescribing: { videoCodec: 'avc1.42001f' }, cmafInit: () => ({ videoInit: new Uint8Array(8), audioInit: AINIT }),
+    });
+    pub.addAudioAlias(3n);
+    // Object 2 of the first group comes over a second after the header, yet only object 0 of a group carries one.
+    for (const [i, timestampUs] of [0, 20_000, 1_200_000, 1_220_000, 1_240_000, 1_260_000].entries()) {
+      wall = base + timestampUs;
+      pub.publishAudio(chunk(i), { timestampUs, durationUs: 20_000 });
+      await settle();
+    }
+
+    expect(byStream(conn)).toEqual([[[0n, 0], [1n, 1], [2n, 2]], [[0n, 3], [1n, 4], [2n, 5]]]);
+    const headed = conn.sends.map((x) => AINIT.every((v, i) => x.payload[i] === v));
+    expect(headed).toEqual([true, false, false, true, false, false]);
+    for (const x of conn.sends) {
+      const capture = parseLocHeaders(x.extensions!, profile).captureTimestamp!;
+      expect(readSegmentTimeRanges(x.payload)).toEqual([{ startTime: capture, endTime: capture + 20_000n, sampleCount: 1 }]);
+    }
+  });
+
+  it('a subscription added mid-group starts the next group on every subscription', async () => {
+    const conn = recordingConnection();
+    const pub = makePublisher(conn, { audioFramesPerGroup: 10 });
+    pub.addAudioAlias(3n);
+    pub.publishAudio(chunk(0), { timestampUs: 0 });
+    pub.publishAudio(chunk(1), { timestampUs: 20_000 });
+    await settle();
+    pub.addAudioAlias(4n);
+    pub.publishAudio(chunk(2), { timestampUs: 40_000 });
+    await settle();
+
+    expect(conn.opened.map((o) => [o.alias, o.groupId - conn.opened[0]!.groupId])).toEqual([[3n, 0n], [3n, 1n], [4n, 1n]]);
+    expect(conn.closed).toEqual([conn.opened[0]!.streamId]);
+    expect(conn.sends.slice(2).map((x) => x.objectId)).toEqual([0n, 0n]);
+  });
+
+  it('a failed send ends the group; the next frame opens a new one', async () => {
+    const conn = recordingConnection();
+    const realSend = conn.sendObject.bind(conn);
+    let calls = 0;
+    conn.sendObject = (sid, oid, payload, ext) =>
+      ++calls === 2 ? Promise.reject(new Error('audio write blew up')) : realSend(sid, oid, payload, ext);
+    const errors: string[] = [];
+    const pub = makePublisher(conn, {
+      audioFramesPerGroup: 10, onError: (ctx, err) => errors.push(`${ctx}: ${(err as Error).message}`),
+    });
+    pub.addAudioAlias(3n);
+    for (let i = 0; i < 3; i++) pub.publishAudio(chunk(i), { timestampUs: i * 20_000 });
+    await settle();
+
+    expect(errors).toEqual(['audio publish: audio write blew up']);
+    expect(conn.opened).toHaveLength(2);
+    expect(conn.closed).toEqual([conn.opened[0]!.streamId]);
+    expect(byStream(conn)).toEqual([[[0n, 0]], [[0n, 2]]]);
+  });
+
+  it('datagram audio stays one frame per group', async () => {
+    const conn = recordingConnection();
+    const sent: Array<{ groupId: bigint; objectId: bigint }> = [];
+    (conn as unknown as { sendDatagram: unknown }).sendDatagram = async (
+      _alias: bigint, groupId: bigint, objectId: bigint,
+    ) => { sent.push({ groupId, objectId }); };
+    const pub = makePublisher(conn, { draft: 18, audioDatagrams: true, audioFramesPerGroup: 10 });
+    pub.addAudioAlias(3n);
+    for (let i = 0; i < 3; i++) pub.publishAudio(chunk(i), { timestampUs: i * 20_000 });
+    await settle();
+
+    expect(conn.opened).toHaveLength(0);
+    expect(sent.map((x) => [x.groupId - sent[0]!.groupId, x.objectId])).toEqual([[0n, 0n], [1n, 0n], [2n, 0n]]);
+  });
+
+  it('refuses a count outside 1-100', () => {
+    for (const n of [0, 101, 2.5, Number.NaN]) {
+      expect(() => makePublisher(recordingConnection(), { audioFramesPerGroup: n })).toThrow(/audioFramesPerGroup/);
+    }
+    expect(() => makePublisher(recordingConnection(), { audioFramesPerGroup: 100 })).not.toThrow();
+  });
+
+  it('reads the URL value as a whole number 1-100', () => {
+    expect(['1', '10', '100', ' 5 '].map(parseAudioFramesPerGroup)).toEqual([1, 10, 100, 5]);
+    expect(['0', '101', '2.5', '-3', '1e1', 'ten', ''].map(parseAudioFramesPerGroup)).toEqual(Array(7).fill(null));
   });
 });
 
