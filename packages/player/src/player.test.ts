@@ -4458,7 +4458,7 @@ describe('MoqtPlayer', () => {
       const errors: any[] = [];
       player.on('error', (e) => errors.push(e));
 
-      oldAdapter._triggerGoawayNotice({ scope: 'session', newSessionUri: 'http://insecure.example.com/moq' }); // WebTransport requires https
+      oldAdapter._triggerGoawayNotice({ scope: 'session', newSessionUri: 'mailto:relay@example.com' });
       await new Promise((r) => setTimeout(r, 0));
 
       expect(createConnection.mock.calls.length).toBe(baseConnections);
@@ -4468,24 +4468,21 @@ describe('MoqtPlayer', () => {
       expect(migrationErrors[0].error.message).toMatch(/scheme|https/i);
     });
 
-    it.each(['https://new-relay.example.com/moq#fragment', 'https://new-relay.example.com/moq#'])(
-      'GOAWAY URI with a fragment (%s) creates no candidate — WebTransport rejects fragments', async (uri) => {
-        // W3C WebTransport constructor step: a URL whose fragment is non-null
-        // fails — including an empty trailing '#'. Validation must catch it
-        // BEFORE a candidate connection exists.
-        const { player, oldAdapter, createConnection, createTransport, baseConnections, baseTransports } = await loadWithFactories();
-        const errors: any[] = [];
-        player.on('error', (e) => errors.push(e));
+    it.each([
+      'https://new-relay.example.com/moq#fragment', 'https://new-relay.example.com/moq#',
+      'moqt://new-relay.example.com/moq#1:live', 'http://new-relay.example.com/moq',
+    ])('GOAWAY to %s dials that host and path over https', async (uri) => {
+      const { player, oldAdapter, createConnection, createTransport, baseConnections } = await loadWithFactories();
+      const errors: any[] = [];
+      player.on('error', (e) => errors.push(e));
 
-        oldAdapter._triggerGoawayNotice({ scope: 'session', newSessionUri: uri });
-        await new Promise((r) => setTimeout(r, 0));
+      oldAdapter._triggerGoawayNotice({ scope: 'session', newSessionUri: uri });
+      await new Promise((r) => setTimeout(r, 0));
 
-        expect(createConnection.mock.calls.length).toBe(baseConnections);
-        expect(createTransport.mock.calls.length).toBe(baseTransports);
-        const migrationErrors = errors.filter((e) => e.error?.code === PlayerErrorCode.CONNECTION_LOST);
-        expect(migrationErrors).toHaveLength(1);
-        expect(migrationErrors[0].error.message).toMatch(/fragment/i);
-      });
+      expect(createConnection.mock.calls.length).toBe(baseConnections + 1);
+      expect(createTransport).toHaveBeenLastCalledWith('https://new-relay.example.com/moq');
+      expect(errors).toHaveLength(0);
+    });
 
     it('GOAWAY quarantine survives a rejected migration URI: late old-session catalog data stays inert', async () => {
       const { player, oldAdapter, catalogReqId } = await loadWithFactories();
