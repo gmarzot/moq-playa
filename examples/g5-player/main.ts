@@ -46,7 +46,7 @@ const compatParam = parseCompat(new URLSearchParams(location.search).get('compat
 /** `?locmaf=frame`: LOCMAF tracks through WebCodecs instead of MSE (the default). */
 const locmafFrame = new URLSearchParams(location.search).get('locmaf') === 'frame';
 /** `?analytics=0`: never publish the Metric Reports a catalog asks for (draft-marzot-moq-analytics). */
-const analyticsOff = new URLSearchParams(location.search).get('analytics') === '0';
+let analyticsOff = new URLSearchParams(location.search).get('analytics') === '0';
 /** `?analyticsUserId=`, `?analyticsCountry=`, `?analyticsRegion=`: reporter fields for Metric Reports. */
 const pageReporter = analyticsReporterFromQuery(new URLSearchParams(location.search), 'G5 Player');
 /** G5 starts from the current group unless `?warmStart=0`. */
@@ -301,9 +301,9 @@ function log(msg: string): void {
   /** Rewritten on apply. Every other param in the URL is carried over, so
    *  multi-valued and unlisted ones (nsField) survive a round trip. */
   const MANAGED = ['url', 'ns', 'v', 'targetLatency', 'congestionControl',
-    'catalogBootstrap', 'warmStart', 'autoResume', 'authority', 'hash', 'status', 'debug'];
+    'catalogBootstrap', 'warmStart', 'autoResume', 'authority', 'hash', 'analytics', 'status', 'debug'];
   /** Applied to the running session without a reload. */
-  const LIVE_KEYS = ['targetLatency', 'debug', 'status'];
+  const LIVE_KEYS = ['targetLatency', 'analytics', 'debug', 'status'];
 
   const byId = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
   const fUrl = byId<HTMLInputElement>('s-url');
@@ -317,6 +317,7 @@ function log(msg: string): void {
   const fCc = byId<HTMLSelectElement>('s-cc');
   const fAuthority = byId<HTMLInputElement>('s-authority');
   const fHash = byId<HTMLInputElement>('s-hash');
+  const fAnalytics = byId<HTMLInputElement>('s-analytics');
   const fStatus = byId<HTMLInputElement>('s-status');
   const fDebug = byId<HTMLInputElement>('s-debug');
   const advSec = byId<HTMLDetailsElement>('s-adv');
@@ -337,6 +338,7 @@ function log(msg: string): void {
     fCc.value = p.get('congestionControl') ?? '';
     fAuthority.value = p.get('authority') ?? '';
     fHash.value = p.get('hash') ?? '';
+    fAnalytics.checked = p.get('analytics') !== '0';
     fStatus.checked = p.get('status') === '1';
     fDebug.checked = p.get('debug') === '1';
     // Unless this tab chose otherwise, Advanced opens when anything in it is set.
@@ -361,6 +363,7 @@ function log(msg: string): void {
     set('congestionControl', fCc.value);
     set('authority', fAuthority.value.trim());
     set('hash', fHash.value.trim());
+    if (!fAnalytics.checked) next.set('analytics', '0');
     if (fStatus.checked) next.set('status', '1');
     if (fDebug.checked) next.set('debug', '1');
     return next;
@@ -2513,23 +2516,28 @@ async function main(): Promise<void> {
   // Periodic catalog refreshes repeat an unchanged catalog; logging each one
   // buries the stall lines. Log and redraw only on a real change.
   let lastCatalogKey = '';
+  let analyticsRequest: ReturnType<typeof findAnalyticsRequest> = null;
+  const logAnalytics = (): void => {
+    if (!analyticsRequest) return;
+    const { namespace, trackName, intervalMs } = analyticsRequest;
+    log(analyticsOff ? 'Analytics: the broadcast asks for reports; off in Settings'
+      : `Analytics: reporting to ${namespace}/${trackName} every ${intervalMs / 1000} s`);
+  };
   // The version as sent too: draft-01 and draft-02 parse to the same catalog.
   const catalogKey = (cat: any): string => JSON.stringify({ ...cat, generatedAt: undefined, receivedVersion });
   player.on('catalog_received', ({ catalog }) => {
     catalogArrived = true;
     lastCatalogKey = catalogKey(catalog);
     log(`Catalog received: ${catalog?.tracks?.length ?? 0} track(s)`);
-    const analytics = findAnalyticsRequest(catalog?.publishTracks);
-    if (analytics) {
-      log(analyticsOff ? 'Analytics: the broadcast asks for reports; off (?analytics=0)'
-        : `Analytics: reporting to ${analytics.namespace}/${analytics.trackName} every ${analytics.intervalMs / 1000} s`);
-    }
+    analyticsRequest = findAnalyticsRequest(catalog?.publishTracks);
+    logAnalytics();
     renderCatalog(catalog);
   });
   player.on('catalog_updated', ({ catalog }) => {
     const key = catalogKey(catalog);
     if (key === lastCatalogKey) return;
     lastCatalogKey = key;
+    analyticsRequest = findAnalyticsRequest(catalog?.publishTracks);
     log('Catalog changed');
     renderCatalog(catalog);
   });
@@ -2675,9 +2683,12 @@ async function main(): Promise<void> {
       renderCushionMaxMs: p.renderCushionMaxMs,
       maxCatchUpRate: p.catchUpRate,
       logLevel: p.debug ? 'debug' : undefined,
+      analytics: query.get('analytics') === '0' ? false : undefined,
     });
     latency = next;
     applyDeliveryTimeout(p.targetLatencyMs, catalogMs);
+    const analyticsWasOff = analyticsOff;
+    analyticsOff = query.get('analytics') === '0';
     ({ renderCushionFloorMs, renderCushionMaxMs, catchUpRate, debug, targetLatencyMs: targetLatencyOverrideMs } = p);
     targetLatencyMs = targetLatencyOverrideMs ?? catalogTargetLatencyMs;
     targetLabel = targetText(targetLatencyOverrideMs, catalogMs);
@@ -2691,6 +2702,7 @@ async function main(): Promise<void> {
     if (catchUpRate !== undefined) parts.push(`catch-up ${catchUpRate}x`);
     if (debug) parts.push('debug');
     log(`Playback settings applied: ${parts.join(', ')}`);
+    if (analyticsOff !== analyticsWasOff) logAnalytics();
   };
   document.addEventListener('click', (e) => {
     if (!volumeGroup.contains(e.target as Node)) setVolumePopOpen(false);

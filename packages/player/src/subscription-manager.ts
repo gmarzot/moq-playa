@@ -256,6 +256,18 @@ export class SubscriptionManager {
     }
   }
 
+  /** Register `to` as another alias of the track at `from`. */
+  registerAlias(from: bigint, to: bigint): void {
+    const info = this.tracks.get(from);
+    if (!info) return;
+    this.tracks.set(to, info);
+    if (this.objectConfigSeen.has(from)) this.objectConfigSeen.add(to);
+  }
+
+  getTrackName(trackAlias: bigint): string | undefined {
+    return this.tracks.get(trackAlias)?.trackName;
+  }
+
   /** In-flight work received before a reset cannot re-anchor its group afterwards. */
   invalidateLocmafGroup(alias: bigint, groupId: bigint, source?: unknown): void {
     for (const pending of this.pendingLocmafTransforms) {

@@ -154,6 +154,18 @@ describe('AnalyticsTrackPublisher', () => {
     expect(pub.largestLocation(8n)).toBeNull();
   });
 
+  it('stopped during a send, ends the track once the report is out', async () => {
+    const conn = fakeConnection();
+    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'analytics', 1n);
+    await pub.start();
+    pub.onControlMessage(ok(7n));
+    const sending = pub.send(report(1));
+    await pub.stop();
+    expect(conn.calls.some((c) => c.op === 'publishDone')).toBe(false);
+    await sending;
+    expect(conn.calls.slice(-2).map((c) => c.op)).toEqual(['closeSubgroup', 'publishDone']);
+  });
+
   it('ends an accepted track with PUBLISH_DONE and an unaccepted one silently', async () => {
     const conn = fakeConnection();
     const pub = new AnalyticsTrackPublisher(conn, ['a'], 'analytics', 1n);

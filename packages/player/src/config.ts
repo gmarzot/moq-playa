@@ -769,7 +769,7 @@ export interface DebugConfig {
 
   /**
    * Publish Metric Reports when the catalog asks for them (draft-marzot-moq-analytics).
-   * Default true; false never publishes.
+   * Default true; false never publishes. `updatePlayback` switches it while playing.
    */
   readonly analytics?: boolean;
 

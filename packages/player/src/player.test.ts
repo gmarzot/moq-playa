@@ -1480,9 +1480,7 @@ describe('MoqtPlayer', () => {
       );
     });
 
-    it('UNSUBSCRIBES all active subscriptions on GOAWAY (§9.4 SHOULD)', async () => {
-      // §9.4: "A subscriber SHOULD individually UNSUBSCRIBE for each
-      // existing subscription"
+    it('keeps its subscriptions on GOAWAY until the replacement session delivers', async () => {
       const adapter = createMockAdapter();
       const player = new MoqtPlayer(createConfig(adapter));
       const loadPromise = player.load();
@@ -1525,8 +1523,7 @@ describe('MoqtPlayer', () => {
       // Receive GOAWAY
       adapter._triggerGoawayNotice({ scope: 'session', newSessionUri: 'https://new-relay.example.com/moq' });
 
-      // §9.4 SHOULD: UNSUBSCRIBE called for each active media subscription
-      expect(adapter.unsubscribe).toHaveBeenCalledTimes(2);
+      expect(adapter.unsubscribe).not.toHaveBeenCalled();
     });
 
     it('clears active subscriptions after GOAWAY UNSUBSCRIBE', async () => {
@@ -14810,6 +14807,44 @@ describe('updatePlayback', () => {
     expect((player as any).infoLoggingEnabled).toBe(false);
     (player as any).log.info('silent');
     expect(spyInfo).not.toHaveBeenCalled();
+    await player.destroy();
+  });
+
+  it('switches analytics reports off and on', async () => {
+    const adapter = createMockAdapter();
+    const player = new MoqtPlayer(createConfig(adapter));
+    const loadPromise = player.load();
+    await resolveConnect(adapter);
+    await loadPromise;
+    const publish = vi.fn(async (..._args: unknown[]) => 99n);
+    const publishDone = vi.fn(async () => {});
+    Object.assign((player as any).connection, { publish, publishDone });
+    const reporter = () => (player as any).analytics;
+    const accept = () => reporter().onControlMessage({ type: 'PUBLISH_OK', requestId: 99n });
+    (player as any)._catalogState = {
+      tracks: [],
+      publishTracks: [{
+        name: 'analytics', namespace: 'live/analytics/%reporterId%', packaging: 'moqanalytics', role: 'metrics',
+        mimeType: 'application/moq-analytics+json',
+      }],
+    };
+
+    player.updatePlayback({ analytics: false });
+    expect(publish).not.toHaveBeenCalled();
+    player.updatePlayback({ analytics: undefined });
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
+    const first = reporter().reporterId;
+    await vi.waitFor(() => expect(accept()).toBe(true));
+    player.updatePlayback({ latencyMode: 'smooth' });
+    expect(reporter().reporterId).toBe(first);
+
+    player.updatePlayback({ analytics: false });
+    expect(reporter()).toBeNull();
+    await vi.waitFor(() => expect(publishDone).toHaveBeenCalledTimes(1));
+    player.updatePlayback({ analytics: true });
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
+    expect(reporter().reporterId).not.toBe(first);
+    expect(publish.mock.calls.map((c) => c[2])).toEqual([1n, 2n]);
     await player.destroy();
   });
 

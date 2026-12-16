@@ -41,6 +41,8 @@ export class AnalyticsTrackPublisher {
   private requestId: bigint | null = null;
   private lastGroupId = -1;
   private sending = false;
+  /** Stopped during a send: the track ends once it is out. */
+  private endAfterSend = false;
   /** Responses seen before publish() returned the request id: the peer can answer first. */
   private early: ControlMessage[] = [];
   private paused = false;
@@ -123,6 +125,7 @@ export class AnalyticsTrackPublisher {
       return false;
     } finally {
       this.sending = false;
+      if (this.endAfterSend) void this.endTrack();
     }
   }
 
@@ -135,7 +138,13 @@ export class AnalyticsTrackPublisher {
   async stop(): Promise<void> {
     const wasActive = this._state === 'active';
     this._state = 'stopped';
-    if (!wasActive || this.requestId === null || this.sending) return;
+    if (!wasActive) return;
+    if (this.sending) this.endAfterSend = true;
+    else await this.endTrack();
+  }
+
+  private async endTrack(): Promise<void> {
+    if (this.requestId === null) return;
     const code = isRequestStreamDraft(this.conn.draftVersion) ? PublishDoneCode18.TRACK_ENDED : PublishDoneCode.TRACK_ENDED;
     try {
       await this.conn.publishDone(this.requestId, code, 'analytics stopped');
