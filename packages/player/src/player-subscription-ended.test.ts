@@ -231,6 +231,8 @@ describe('a live quality change on a link that has just slowed down', () => {
 
   it('a step down drops the old track once a group has passed with nothing of the new one', async () => {
     const t = await change('lo', 'downshift');
+    // 4 Mbps of which 1.2 arrive.
+    vi.spyOn(t.player as any, 'videoEmergencyKbps').mockReturnValue(1_200);
     await tick(2_400);
     expect(videoNames(t)).toEqual(['hi', 'lo']);
     await tick(200);
@@ -244,8 +246,18 @@ describe('a live quality change on a link that has just slowed down', () => {
     await t.player.destroy();
   });
 
+  it.each([['most of it still arrives', 3_000], ['its rate is not known yet', null]])(
+    'a step down keeps the old track while %s', async (_name, kbps) => {
+      const t = await change('lo', 'downshift');
+      vi.spyOn(t.player as any, 'videoEmergencyKbps').mockReturnValue(kbps);
+      await tick(5_000);
+      expect(videoNames(t)).toEqual(['hi', 'lo']);
+      await t.player.destroy();
+    });
+
   it('keeps both while the new one is arriving, and always on a step up', async () => {
     const down = await change('lo', 'downshift');
+    vi.spyOn(down.player as any, 'videoEmergencyKbps').mockReturnValue(1_200);
     (down.player as any).switchStagingBuffer.push({});
     await tick(2_600);
     expect(videoNames(down)).toEqual(['hi', 'lo']);

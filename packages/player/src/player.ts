@@ -144,10 +144,12 @@ const SWITCH_NO_DATA_TIMEOUT_MS = 10_000;
 
 /**
  * How long a live step down for the link runs beside the old track: a 2 s group
- * and a little. With nothing of the new one by then the old track's backlog fills
- * the link, and it goes.
+ * and a little. With nothing of the new one by then, and less than
+ * STEP_DOWN_CARRIED_SHARE of the old one's bitrate arriving, the old track only
+ * fills the link, and it goes.
  */
 const STEP_DOWN_OVERLAP_MS = 2_500;
+const STEP_DOWN_CARRIED_SHARE = 0.5;
 
 /** Pipeline drain cadence (~60fps), for both the timer and the arrival pump. */
 const TICK_INTERVAL_MS = 16;
@@ -3425,6 +3427,9 @@ export class MoqtPlayer {
         this.stepDownOverlapTimeout = null;
         if (this.pendingVideoSwitch !== sw || this.switchInProgress
             || this.switchStagingBuffer.length > 0 || this.cmafSwitchStagingBuffer.length > 0) return;
+        const oldKbps = (this.qualityController?.currentVideoTrack?.bitrate ?? 0) / 1000;
+        const receivedKbps = this.videoEmergencyKbps();
+        if (receivedKbps === null || receivedKbps >= oldKbps * STEP_DOWN_CARRIED_SHARE) return;
         this.log.warn('[SWITCH] nothing of "%s" in %d ms: dropping "%s" to free the link',
           trackName, STEP_DOWN_OVERLAP_MS, sw.oldTrackName);
         this.unsubscribeOldVideoTrack(sw);
@@ -7793,7 +7798,7 @@ export class MoqtPlayer {
     return r.rate.read(this.clock.now()) ?? 0;
   }
 
-  /** Received rate for an emergency: the lower of the smoothed rate, which lags a capacity drop, and the last second's. Null while warming up. */
+  /** Received rate for an emergency: the lower of the smoothed rate, which lags a capacity drop, and the last half second's. Null while warming up. */
   private videoEmergencyKbps(): number | null {
     const r = this.videoReceivedRate;
     if (!r || r.track !== this.qualityController?.currentVideoTrack?.name) return null;
