@@ -15,8 +15,8 @@ export class ReceivedPayloadRate {
   private estimateKbps: number | null = null;
   private quarterStartUs = 0;
   private quarterBytes = 0;
-  /** [bytes, duration in µs] of the last closed quarters, oldest first. */
-  private quarters: Array<[number, number]> = [];
+  /** The last closed quarters, oldest first. */
+  private quarters: Array<{ readonly bytes: number; readonly fromUs: number; readonly toUs: number }> = [];
 
   /** The first arrival seeds the clock; its transfer began before observation. */
   observe(bytes: number, nowUs: number): void {
@@ -46,10 +46,11 @@ export class ReceivedPayloadRate {
   readLatest(nowUs: number): number | null {
     this.advance(nowUs);
     if (this.observedUs < ReceivedPayloadRate.WARMUP_US) return null;
-    let bytes = 0;
-    let us = 0;
-    for (const [b, d] of this.quarters) { bytes += b; us += d; }
-    return us > 0 ? bytes * 8000 / us : null;
+    const sinceUs = nowUs - ReceivedPayloadRate.WINDOW_US;
+    // A quarter the second reaches only partly into counts by that part.
+    const bytes = this.quarters.reduce((n, q) => n + q.bytes
+      * Math.max(0, q.toUs - Math.max(q.fromUs, sinceUs)) / (q.toUs - q.fromUs), this.quarterBytes);
+    return bytes * 8000 / ReceivedPayloadRate.WINDOW_US;
   }
 
   reset(): void {
@@ -69,12 +70,8 @@ export class ReceivedPayloadRate {
     if (this.startUs === null) return;
     const quarterUs = nowUs - this.quarterStartUs;
     if (quarterUs >= ReceivedPayloadRate.QUARTER_US) {
-      this.quarters.push([this.quarterBytes, quarterUs]);
-      // Only the quarters that the last second still reaches into.
-      let us = 0;
-      let from = this.quarters.length;
-      while (from > 0 && us < ReceivedPayloadRate.WINDOW_US) us += this.quarters[--from]![1];
-      this.quarters.splice(0, from);
+      this.quarters.push({ bytes: this.quarterBytes, fromUs: this.quarterStartUs, toUs: nowUs });
+      while (this.quarters[0]!.toUs <= nowUs - ReceivedPayloadRate.WINDOW_US) this.quarters.shift();
       this.quarterStartUs = nowUs;
       this.quarterBytes = 0;
     }

@@ -10513,11 +10513,15 @@ describe('MoqtPlayer', () => {
       /** video-1 playing with `aheadMs` buffered, a switch to video-0 pending. `feed` delivers one object of a track. */
       async function pendingSwitch(aheadMs = 300, abrAction: 'upshift' | 'downshift' = 'upshift') {
         const pushed: string[] = [];
+        const order: number[] = [];
         const ms = createMockMediaSource(aheadMs * 1000);
         const { player } = await loadCmafAbr(ms, {
           clock: { now: () => performance.now() * 1000 },
           createCmafAssembler: () => ({
-            push: (_mt: string, track: string, group: bigint) => { pushed.push(`${track}/${group}`); },
+            push: (_mt: string, track: string, group: bigint, payload: Uint8Array) => {
+              pushed.push(`${track}/${group}`);
+              order.push(payload[0]!);
+            },
             setInitSegment: vi.fn(), selectTrack: vi.fn(), destroy: vi.fn(),
           }) as any,
         });
@@ -10531,11 +10535,11 @@ describe('MoqtPlayer', () => {
         pushed.length = 0;
         const feed = (trackName: string, group: number, object: number) => p.subscriptionManager.onCmafObject('video', trackName, {
           kind: 'data', trackAlias: varint(5), groupId: varint(group), subgroupId: varint(0), objectId: varint(object),
-          payload: new Uint8Array(8),
+          payload: new Uint8Array(8).fill(object),
         }, {});
         const switched = () => p.pendingVideoSwitch === null;
         const end = async () => { vi.useRealTimers(); await player.destroy(); };
-        return { player: p, ms, pushed, feed, switched, end };
+        return { player: p, ms, pushed, order, feed, switched, end };
       }
 
       it('the old track\'s next group is held back and dropped when the new track\'s copy comes', async () => {
@@ -10571,6 +10575,33 @@ describe('MoqtPlayer', () => {
         expect(t.pushed).toEqual([]);
         vi.advanceTimersByTime(100);
         expect(t.pushed).toEqual(['video-1/5', 'video-1/5']);
+        expect(t.order.slice(-2)).toEqual([0, 1]);
+        await t.end();
+      });
+
+      it('short groups: a new track one group later does not cost the held one', async () => {
+        const t = await pendingSwitch(800);
+        t.feed('video-1', 5, 0);
+        vi.advanceTimersByTime(300);
+        t.feed('video-0', 6, 0);
+        expect(t.pushed).toEqual(['video-1/5']);
+        expect(t.switched()).toBe(false);
+        t.feed('video-1', 6, 0);
+        expect(t.switched()).toBe(true);
+        expect(t.pushed).toEqual(['video-1/5', 'video-0/6']);
+        await t.end();
+      });
+
+      it('after a missed boundary a new track that then stays silent is given up', async () => {
+        const t = await pendingSwitch(200);
+        t.feed('video-1', 5, 0);
+        vi.advanceTimersByTime(100);
+        t.feed('video-0', 5, 0);
+        vi.advanceTimersByTime(9_900);
+        expect(t.switched()).toBe(false);
+        vi.advanceTimersByTime(200);
+        expect(t.switched()).toBe(true);
+        expect(t.player.qualityController.currentVideoTrack?.name).not.toBe('video-0');
         await t.end();
       });
 

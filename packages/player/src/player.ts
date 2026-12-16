@@ -3418,14 +3418,7 @@ export class MoqtPlayer {
         ...(reason === 'program' ? { programLeg: true } : {}),
       };
       const sw = this.pendingVideoSwitch;
-      if (this.switchNoDataTimeout !== null) clearTimeout(this.switchNoDataTimeout);
-      this.switchNoDataTimeout = setTimeout(() => {
-        this.switchNoDataTimeout = null;
-        if (this.pendingVideoSwitch !== sw || this.switchInProgress
-            || this.switchStagingBuffer.length > 0 || this.cmafSwitchStagingBuffer.length > 0) return;
-        this.log.warn('[SWITCH] "%s" delivered nothing in %dms — abandoning the switch', trackName, SWITCH_NO_DATA_TIMEOUT_MS);
-        this.abortPendingVideoSwitch(sw, new Error(`no media from "${trackName}" within ${SWITCH_NO_DATA_TIMEOUT_MS} ms`));
-      }, SWITCH_NO_DATA_TIMEOUT_MS);
+      this.armSwitchNoData(sw);
       if (this.stepDownOverlapTimeout !== null) clearTimeout(this.stepDownOverlapTimeout);
       this.stepDownOverlapTimeout = isLive && abrAction === 'downshift' ? setTimeout(() => {
         this.stepDownOverlapTimeout = null;
@@ -3769,6 +3762,18 @@ export class MoqtPlayer {
   }
 
   /** Clear the staging and no-data timeouts of the pending video switch. */
+  /** Abandon the switch when nothing of the new track is staged SWITCH_NO_DATA_TIMEOUT_MS from now. */
+  private armSwitchNoData(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): void {
+    if (this.switchNoDataTimeout !== null) clearTimeout(this.switchNoDataTimeout);
+    this.switchNoDataTimeout = setTimeout(() => {
+      this.switchNoDataTimeout = null;
+      if (this.pendingVideoSwitch !== sw || this.switchInProgress
+          || this.switchStagingBuffer.length > 0 || this.cmafSwitchStagingBuffer.length > 0) return;
+      this.log.warn('[SWITCH] "%s" delivered nothing in %dms — abandoning the switch', sw.newTrackName, SWITCH_NO_DATA_TIMEOUT_MS);
+      this.abortPendingVideoSwitch(sw, new Error(`no media from "${sw.newTrackName}" within ${SWITCH_NO_DATA_TIMEOUT_MS} ms`));
+    }, SWITCH_NO_DATA_TIMEOUT_MS);
+  }
+
   private clearVideoSwitchTimers(): void {
     if (this.switchStagingTimeout !== null) clearTimeout(this.switchStagingTimeout);
     this.switchStagingTimeout = null;
@@ -3852,7 +3857,11 @@ export class MoqtPlayer {
   private newTrackAtBoundary(): void {
     const sw = this.pendingVideoSwitch;
     if (!sw || this.switchInProgress) return;
-    if (sw.heldOldGroup || !this.waitsForBoundary(sw)) {
+    if (sw.heldOldGroup && this.cmafSwitchStagingBuffer[0]?.groupId === sw.heldOldGroup.groupId + 1n) {
+      // Short groups: the new track starts one later, so the held one plays.
+      if (this.switchBoundaryTimeout !== null) clearTimeout(this.switchBoundaryTimeout);
+      this.releaseHeldOldGroup(sw);
+    } else if (sw.heldOldGroup || !this.waitsForBoundary(sw)) {
       this.completePendingVideoSwitch();
       return;
     }
@@ -3866,6 +3875,7 @@ export class MoqtPlayer {
         this.cmafSwitchStagingBuffer = [];
         if (this.switchStagingTimeout !== null) clearTimeout(this.switchStagingTimeout);
         this.switchStagingTimeout = null;
+        this.armSwitchNoData(sw);
         return;
       }
     }
@@ -8051,8 +8061,9 @@ export class MoqtPlayer {
       } else if (bufferUs < this.bufferAbrController.lowThresholdUs
         && !(bandwidthKbps > currentBitrateKbps * 1.5)) {
         // Live with no link rate yet: arrival alone is the publisher's pace, not a slow link.
+        // Nor does a recording's received rate, 0 while it warms up, show one.
         // An empty buffer or a stall still downshifts.
-        if (live && linkKbps === 0) return;
+        if ((live ? linkKbps : arrivalKbps) === 0) return;
         effectiveBufferUs = bufferUs;
       } else if (live && this.isMseDeliveryHealthy(now, upshiftWaitUs)) {
         // Live holds a sub-second cushion: health and link rate gate the upshift, not depth.

@@ -84,8 +84,16 @@ describe('selected-source received payload rate', () => {
       const us = Math.round(n * 1_000_000 / 30);
       rate.observe(Math.round((us <= 10_500_000 ? 8_000_000 : 2_200_000) / 8 / 30), us);
     }
-    expect(rate.readLatest(11_560_000)).toBeLessThan(3_000);
+    expect(rate.readLatest(11_560_000)).toBeLessThan(2_400);
     expect(rate.read(11_560_000)).toBeGreaterThan(4_000);
+  });
+  it('a burst leaves the last second once it is a second old', () => {
+    const rate = new ReceivedPayloadRate(); rate.observe(1, 0);
+    for (let n = 1; n <= 4; n++) rate.observe(500_000, n * 1_000_000);
+    rate.observe(500_000, 4_010_000);
+    for (let ms = 4_250; ms <= 5_000; ms += 250) rate.advance(ms * 1000);
+    expect(rate.readLatest(5_200_000)).toBeLessThan(1_000);
+    expect(rate.readLatest(5_260_000)).toBe(0);
   });
   it('reset drops unfinished bytes and all prior source evidence', () => {
     const rate = stream(20_000, 20_000); rate.reset();
