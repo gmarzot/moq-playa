@@ -14803,6 +14803,44 @@ describe('updatePlayback', () => {
     await player.destroy();
   });
 
+  it('switches analytics reports off and on', async () => {
+    const adapter = createMockAdapter();
+    const player = new MoqtPlayer(createConfig(adapter));
+    const loadPromise = player.load();
+    await resolveConnect(adapter);
+    await loadPromise;
+    const publish = vi.fn(async (..._args: unknown[]) => 99n);
+    const publishDone = vi.fn(async () => {});
+    Object.assign((player as any).connection, { publish, publishDone });
+    const reporter = () => (player as any).analytics;
+    const accept = () => reporter().onControlMessage({ type: 'PUBLISH_OK', requestId: 99n });
+    (player as any)._catalogState = {
+      tracks: [],
+      publishTracks: [{
+        name: 'analytics', namespace: 'live/analytics/%reporterId%', packaging: 'moqanalytics', role: 'metrics',
+        mimeType: 'application/moq-analytics+json',
+      }],
+    };
+
+    player.updatePlayback({ analytics: false });
+    expect(publish).not.toHaveBeenCalled();
+    player.updatePlayback({ analytics: undefined });
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
+    const first = reporter().reporterId;
+    await vi.waitFor(() => expect(accept()).toBe(true));
+    player.updatePlayback({ latencyMode: 'smooth' });
+    expect(reporter().reporterId).toBe(first);
+
+    player.updatePlayback({ analytics: false });
+    expect(reporter()).toBeNull();
+    await vi.waitFor(() => expect(publishDone).toHaveBeenCalledTimes(1));
+    player.updatePlayback({ analytics: true });
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
+    expect(reporter().reporterId).not.toBe(first);
+    expect(publish.mock.calls.map((c) => c[2])).toEqual([1n, 2n]);
+    await player.destroy();
+  });
+
   it('applies latency and catch-up to running pipelines', async () => {
     const adapter = createMockAdapter();
     const player = new MoqtPlayer(createConfig(adapter));
