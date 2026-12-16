@@ -130,7 +130,7 @@ load to `targetLatency=X`; `latency=` and `latencyMax=` are dropped. The page lo
 | `v=` | draft 16, 18 or 22 | auto: offers 22 and 18, then 16 if both are refused |
 | `targetLatency=` | Target latency (ms); see below | Catalog: the catalog's `targetLatency` |
 | `cushion=` / `cushionMax=` | URL only: LOC render-cushion floor / cap (ms) | 200 (50 under 5 ms RTT) / min(target, 750) |
-| `deliveryTimeout=` | URL only: how long the relay may hold media before dropping it (ms), 0 for no limit; see below | from `congestionControl` |
+| `deliveryTimeout=` | URL only: how long the relay may hold media before dropping it (ms), 0 for no limit; see below | from `congestionControl`; LOC with one quality only |
 | `catchUp=` | URL only: LOC max playback rate chasing the target | 1.0 (off) |
 | `catalogBootstrap=` | auto, joining-fetch, strict, subscribe, fetch | auto |
 | `warmStart=0` | off: LOC no longer fetches the current group, CMAF/LOCMAF no longer ask for a new one | on |
@@ -171,10 +171,10 @@ a reload.
 - The same choice sets the delivery timeout the player asks the relay for: how
   long the relay may keep a piece of media, counted from when it reached the
   relay, before dropping it and the rest of its group. **Low latency** asks for
-  the target plus 1000 ms (LOC only; CMAF asks for none). **Browser default**
-  and **Smooth** ask for the buffer's 3 s bound plus 1000 ms. Without one,
-  aiomoqt-relay sends everything until the viewer is 5 s behind by the same
-  count, then ends the track (TOO_FAR_BEHIND).
+  the target plus 1000 ms, **Browser default** and **Smooth** for the buffer's
+  3 s bound plus 1000 ms. Only LOC broadcasts with one video quality get one.
+  For the rest aiomoqt-relay sends everything until the viewer is 5 s behind by
+  the same count, then ends the track (TOO_FAR_BEHIND).
 - When a relay ends a track that way the player subscribes again at the live
   edge. The log says what the relay gave as the reason.
 - The badge (`status=1`) reads LIVE while the catalog's `isLive` is true,

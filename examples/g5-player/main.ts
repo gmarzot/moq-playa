@@ -19,9 +19,9 @@ import {
   FreezeWatch, noteSeq, rebaseSeqs, stallsCell, SETTLE_WINDOW_MS, type ObjSeq,
 } from './counters.js';
 import {
-  catalogIsLive, deliveryTimeoutMs, locOnly, migrateLatencyQuery, nextLiveState, overlayLine, parseDeliveryTimeout,
+  catalogIsLive, deliveryTimeoutMs, migrateLatencyQuery, nextLiveState, overlayLine, parseDeliveryTimeout,
   parseLatencySettings, playbackLatency,
-  postureLabel, reportedLiveLatencyMs, targetText, type LiveState,
+  postureLabel, reportedLiveLatencyMs, targetText, timeoutSuits, type LiveState,
 } from './latency-settings.js';
 import {
   readMdhdTimescale, readSegmentTimeRanges, readTrexDefaults, type TrexDefaults,
@@ -2360,11 +2360,11 @@ async function main(): Promise<void> {
     if (dt?.dataset['base'] !== undefined) dt.textContent = audioDetail(dt.dataset['base']);
   }
 
-  let catalogLoc = false;
+  let timeoutAllowed = false;
   let deliveryTimeoutInForce: number | undefined;
   /** Brings the relay's delivery timeout in line with the latency settings. */
   function applyDeliveryTimeout(typedMs: number | undefined, catalogMs: number | undefined): void {
-    const ms = deliveryTimeoutMs({ targetLatencyMs: typedMs, congestionControl }, catalogMs, catalogLoc, deliveryTimeoutOverride);
+    const ms = deliveryTimeoutMs({ targetLatencyMs: typedMs, congestionControl }, catalogMs, timeoutAllowed, deliveryTimeoutOverride);
     if (ms === deliveryTimeoutInForce) return;
     player.updatePlayback({ deliveryTimeoutMs: ms });
     deliveryTimeoutInForce = ms;
@@ -2387,7 +2387,7 @@ async function main(): Promise<void> {
         log(`Latency: catalog floor not applied: ${(err as Error).message}`);
       }
     }
-    catalogLoc = locOnly(tracks);
+    timeoutAllowed = timeoutSuits(tracks);
     applyDeliveryTimeout(targetLatencyOverrideMs, catalogMs);
     const isLive = catalogIsLive(tracks);
     const state = nextLiveState(liveState, isLive);

@@ -93,22 +93,26 @@ export function parseDeliveryTimeout(p: URLSearchParams): number | undefined {
  * The delivery timeout the player asks for, or undefined for none: the longest delay the
  * posture plays at plus DELIVERY_PADDING_MS. That is the target in Low latency and the
  * buffer's bound in the others. Without one a relay keeps everything for a viewer that
- * falls behind, until it ends the subscription. Low latency asks for none on CMAF, which
- * waits at the hole a dropped group leaves.
+ * falls behind, until it ends the subscription. `allowed` is false where dropped groups do
+ * more harm than good ({@link timeoutSuits}).
  */
 export function deliveryTimeoutMs(
-  s: LatencySettings, catalogTargetMs: number | undefined, loc: boolean, override?: number,
+  s: LatencySettings, catalogTargetMs: number | undefined, allowed: boolean, override?: number,
 ): number | undefined {
   if (override !== undefined) return override > 0 ? Math.round(override) : undefined;
-  const { smoothCeilingMs } = playbackLatency(s, catalogTargetMs);
-  if (smoothCeilingMs !== undefined) return Math.round(smoothCeilingMs) + DELIVERY_PADDING_MS;
-  return loc ? Math.round(s.targetLatencyMs ?? catalogTargetMs ?? 0) + DELIVERY_PADDING_MS : undefined;
+  if (!allowed) return undefined;
+  const bound = playbackLatency(s, catalogTargetMs).smoothCeilingMs ?? s.targetLatencyMs ?? catalogTargetMs ?? 0;
+  return Math.round(bound) + DELIVERY_PADDING_MS;
 }
 
-/** Whether every media track of the catalog is LOC. */
-export function locOnly(tracks: ReadonlyArray<{ readonly role?: string; readonly name?: string; readonly packaging?: string }>): boolean {
-  const media = tracks.filter((t) => ['video', 'audio'].includes(t.role ?? t.name ?? ''));
-  return media.length > 0 && media.every((t) => t.packaging === 'loc');
+/**
+ * Whether a broadcast takes a delivery timeout: LOC with one video quality. CMAF waits at the
+ * hole a dropped group leaves, and a quality switch can lose the groups it starts with.
+ */
+export function timeoutSuits(tracks: ReadonlyArray<{ readonly role?: string; readonly name?: string; readonly packaging?: string }>): boolean {
+  const of = (kind: string) => tracks.filter((t) => (t.role ?? t.name) === kind);
+  const media = [...of('video'), ...of('audio')];
+  return media.length > 0 && media.every((t) => t.packaging === 'loc') && of('video').length <= 1;
 }
 
 export function postureLabel(cc: CongestionControl | undefined): string {
