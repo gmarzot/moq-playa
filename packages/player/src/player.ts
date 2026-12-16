@@ -122,9 +122,6 @@ interface ReportProbes {
 
 // ─── Constants ──────────────────────────────────────────────────────
 
-/** Track alias of the analytics track; the player publishes no other track. */
-const ANALYTICS_TRACK_ALIAS = 1n;
-
 /** Max objects to stage during make-before-break switch before force-completing. */
 const SWITCH_STAGING_MAX_OBJECTS = 100;
 
@@ -430,7 +427,7 @@ interface MigrationTxn {
 /** Config keys {@link MoqtPlayer.updatePlayback} applies to a running session. */
 const PLAYBACK_KEYS = [
   'targetLatencyMs', 'latencyMode', 'smoothFloorMs', 'smoothCeilingMs',
-  'renderCushionFloorMs', 'renderCushionMaxMs', 'maxCatchUpRate', 'logLevel',
+  'renderCushionFloorMs', 'renderCushionMaxMs', 'maxCatchUpRate', 'logLevel', 'analytics',
 ] as const;
 
 /** Playback settings for {@link MoqtPlayer.updatePlayback}; `undefined` restores a key's default. */
@@ -764,6 +761,8 @@ export class MoqtPlayer {
   private transportBinding: 'webtransport' | 'quic' | undefined;
   /** Metric Reports the catalog requested. */
   private analytics: AnalyticsSession | null = null;
+  /** Alias of the last analytics track; each start takes the next. The player publishes no other track. */
+  private analyticsAlias = 0n;
   /** The media session analytics was started for; set once per session, refused or not. */
   private analyticsConn: MoqtConnection | null = null;
   /** The session to the catalog's collector, when it names one. */
@@ -1644,9 +1643,9 @@ export class MoqtPlayer {
   /**
    * Apply playback settings to the running session in place: the LOC render
    * cushion and smooth policy, catch-up, the MSE target and latency policy,
-   * and the log level. The merged config is validated as at construction; an
-   * invalid one throws and changes nothing. Before pipelines exist the config
-   * alone changes, and they are built from it.
+   * the log level, and whether analytics reports go out. The merged config is
+   * validated as at construction; an invalid one throws and changes nothing.
+   * Before pipelines exist the config alone changes, and they are built from it.
    */
   updatePlayback(settings: PlaybackSettings): void {
     const merged: Record<string, unknown> = { ...this.config };
@@ -1692,6 +1691,10 @@ export class MoqtPlayer {
       this.audioRepair = null;
       this.audioRepairAlias = null;
       this.audioPipeline?.setMinGapTimeoutUs(0);
+    }
+    if ((prev.analytics === false) !== (next.analytics === false)) {
+      if (next.analytics === false) this.stopAnalytics();
+      else if (this._catalogState) this.maybeStartAnalytics(this._catalogState);
     }
   }
 
@@ -6223,7 +6226,7 @@ export class MoqtPlayer {
     this.reportProbes = probes;
     const session = new AnalyticsSession(publishConn, request, {
       role: 'subscriber',
-      trackAlias: ANALYTICS_TRACK_ALIAS,
+      trackAlias: ++this.analyticsAlias,
       reporter: this.analyticsReporterInfo(),
       log: this.log,
       collect: (now) => this.collectMetricSets(now, mediaConn, probes),

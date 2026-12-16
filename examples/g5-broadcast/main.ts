@@ -187,7 +187,7 @@ const NEW_GROUP_REQUEST_PARAM = 0x32n;
 /** `?msf=draft-01`: the catalog follows MSF-01, for players that do not read MSF-02. URL only. */
 const msfVersion: 'draft-01' | 'draft-02' = params.get('msf') === 'draft-01' ? 'draft-01' : 'draft-02';
 /** `?analytics=1`: the catalog asks viewers for Metric Reports and the broadcaster reports its
- *  own (draft-marzot-moq-analytics). URL only. */
+ *  own (draft-marzot-moq-analytics). */
 const analyticsOn = params.get('analytics') === '1';
 /** With `analytics=1`: `analyticsUserId`, `analyticsCountry` and `analyticsRegion` for the broadcaster's reports. */
 const pageReporter = analyticsReporterFromQuery(params, 'G5 Broadcast');
@@ -347,6 +347,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
   const sTarget = document.getElementById('s-target') as HTMLInputElement;
   const sCatalogInterval = document.getElementById('s-catalog-interval') as HTMLInputElement;
   const sCatalogDelivery = document.getElementById('s-catalog-delivery') as HTMLSelectElement;
+  const sAnalytics = document.getElementById('s-analytics') as HTMLInputElement;
   const sStatus = document.getElementById('s-status') as HTMLInputElement;
   const sDebug = document.getElementById('s-debug') as HTMLInputElement;
   const sAudioDatagram = document.getElementById('s-audio-datagram') as HTMLInputElement;
@@ -406,6 +407,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     sCatalogInterval.value = catalogIntervalMs === null ? '' : String(catalogIntervalMs);
     showCatalogIntervalDefault();
     sCatalogDelivery.value = catalogDelivery;
+    sAnalytics.checked = analyticsOn;
     sStatus.checked = showStatus;
     sDebug.checked = debug;
     sAudioDatagram.checked = audioDatagrams;
@@ -420,7 +422,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
       || (Number.isFinite(bitrateParam) && bitrateParam > 0) || captureFps !== 60 || targetLatencyMs !== 200
       || keyframeSec !== null || keyframeFrames !== null || bitrateMode !== undefined || congestionControl !== undefined
       || catalogIntervalMs !== null || catalogDelivery !== 'both' || params.get('hash') !== null || dynamicGroups || audioDatagrams
-      || selfDescribing || locTimescale || annexbParam || debug || showStatus || voiceProcessing;
+      || selfDescribing || locTimescale || annexbParam || debug || showStatus || voiceProcessing || analyticsOn;
     if (advancedSet && rememberedOpen('g5-broadcast-settings:advanced') === null) sAdvanced.open = true;
     showApplicableFields();
   }
@@ -470,6 +472,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     if (sTarget.value && sTarget.value !== '200') np.set('target', sTarget.value);
     if (sCatalogInterval.value) np.set('catalogInterval', sCatalogInterval.value);
     if (sCatalogDelivery.value !== 'both') np.set('catalogDelivery', sCatalogDelivery.value);
+    if (sAnalytics.checked) np.set('analytics', '1');
     if (sStatus.checked) np.set('status', '1');
     if (sDebug.checked) np.set('debug', '1');
     if (sAudioDatagram.checked && datagramsApply()) np.set('audioDatagram', '1');
@@ -499,7 +502,7 @@ function saveLastCatalog(ns: string, catalog: CarriedCatalog): void {
     const saved = storageSet(() => sessionStorage, SETTINGS_KEY, qs);
     const next = new URLSearchParams(saved ? '' : qs);
     const current = new URLSearchParams(window.location.search);
-    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'locmafVersion', 'analytics', 'analyticsCollector',
+    for (const key of ['compat', 'minGroup', 'audioBitrate', 'audio', 'camera', 'msf', 'locmafVersion', 'analyticsCollector',
       'analyticsNs', 'analyticsTrack', 'analyticsInterval', 'analyticsSets', 'analyticsUserId', 'analyticsCountry',
       'analyticsRegion', 'audioFramesPerGroup']) {
       const value = current.get(key);
