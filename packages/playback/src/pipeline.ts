@@ -263,6 +263,11 @@ export class PlaybackPipeline {
         return this.lastConsumedGroupId;
     }
 
+    /** Capture time (µs) of the last frame taken from the buffer; null before one and after a reset. */
+    get lastFrameUs(): bigint | null {
+        return this.lastCaptureUs;
+    }
+
     /** Interarrival jitter from capture timestamps (ms); null until measured or without adaptive tolerance. */
     get arrivalJitterMs(): number | null {
         const t = this.adaptiveTolerance;

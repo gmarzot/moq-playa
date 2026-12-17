@@ -283,13 +283,13 @@ describe('a live quality change on a link that has just slowed down', () => {
     await t.player.destroy();
   });
 
-  it('a step down starts at the next live group, whatever group is playing', async () => {
+  it('a step down starts at the group after the one playing, so that none of it is missed', async () => {
     const t = await boot(LADDER);
     await t.ok('hi');
     vi.spyOn((t.player as any).videoPipeline, 'currentGroupId', 'get').mockReturnValue(40n);
     await t.player.selectVideoTrack('lo', 'bandwidth', 'downshift');
     const options = t.adapter.subscribe.mock.calls.at(-1)![2] as any;
-    expect(options.subscriptionFilter?.type).not.toBe(ABSOLUTE_START);
+    expect(options.subscriptionFilter).toEqual({ type: ABSOLUTE_START, startGroup: varint(41n), startObject: varint(0n) });
     await t.player.destroy();
   });
 
