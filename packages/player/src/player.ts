@@ -9507,7 +9507,8 @@ export class MoqtPlayer {
           this.mediaSubWire.delete(requestId);
           return;
         }
-        this._mediaSubsFailed++;
+        // What a draining session refuses, the next one is asked for.
+        if (conn !== this.drainingConn || !this.config.createConnection) this._mediaSubsFailed++;
         // DOES_NOT_EXIST: the namespace's return resumes the track, or ends a failed resume.
         if (this.config.followNamespace && BigInt(errorCode) === 0x10n) this.follower.noteTrackMissing();
         this.failSwitchForSubscription(BigInt(requestId), trackName,
@@ -9550,8 +9551,7 @@ export class MoqtPlayer {
             + next,
           ));
         }
-        if (this._mediaSubsFailed === this._mediaSubsExpected && this._mediaSubsOk === 0 && this._mediaSubsExpected > 0
-            && (conn !== this.drainingConn || !this.config.createConnection)) {
+        if (this._mediaSubsFailed === this._mediaSubsExpected && this._mediaSubsOk === 0 && this._mediaSubsExpected > 0) {
           this.emitError(createPlayerError(
             'fatal', 'subscription', PlayerErrorCode.ALL_TRACKS_REFUSED,
             'All media track subscriptions refused — no playable content',
@@ -9579,6 +9579,7 @@ export class MoqtPlayer {
         const goingAway = isRequestStreamDraft(conn.draftVersion) && errorCode === BigInt(RequestError18.GOING_AWAY);
         if (this.config.createConnection && (goingAway || conn === this.drainingConn)) {
           this.log.info('%s; the next session asks again', refused);
+          this.drainingConn = conn;
           return;
         }
         if (errorCode !== BigInt(RequestError.DOES_NOT_EXIST)) {

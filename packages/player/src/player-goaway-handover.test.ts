@@ -50,7 +50,7 @@ function relay() {
 }
 
 /** A player loading from relay `a`, its catalog asked for and not answered. */
-async function loading(cfg: Partial<MoqtPlayerConfig> = {}) {
+async function loading(cfg: Partial<MoqtPlayerConfig> = {}, play = true) {
   const relays = Array.from({ length: 9 }, relay);
   const urls: string[] = [];
   let made = 0;
@@ -67,7 +67,7 @@ async function loading(cfg: Partial<MoqtPlayerConfig> = {}) {
   player.on('media_object', (o) => { got.push(`${o.trackName} ${o.groupId}/${o.objectId}`); });
   const [a, b, c] = relays as [any, any, any];
   await player.load();
-  player.play();
+  if (play) player.play();
   const goaway = async (uri = B) => { a.onGoawayNotice({ scope: 'session', newSessionUri: uri }); await tick(5); };
   /** The next `n` relays refuse the session. */
   const refuse = (n = relays.length - 1) => {
@@ -281,8 +281,8 @@ describe('GOAWAY handover', () => {
 });
 
 describe('a player that arrives at a draining relay', () => {
-  const start = async (draft = 18) => {
-    const t = await loading();
+  const start = async (draft = 18, play = true) => {
+    const t = await loading({}, play);
     t.a.draftVersion = draft;
     const fatal: string[] = [];
     t.player.on('error', (e) => { if (e.error.severity === 'fatal') fatal.push(e.error.message); });
@@ -336,6 +336,17 @@ describe('a player that arrives at a draining relay', () => {
     await t.playsOn(t.last());
   });
 
+  it('not told to play yet, and the relay closes before its GOAWAY is in: asks again', async () => {
+    const t = await start(18, false);
+    await t.refused();
+    expect((t.player as any).stateMachine.state).toBe('loading');
+    t.a.onClose(0x10, 'relay draining');
+    await tick(5);
+    expect(t.urls).toEqual([A, A]);
+    t.player.play();
+    await t.playsOn(t.b);
+  });
+
   it('a refusal on a session that is not draining is still final', async () => {
     const t = await start();
     await t.refused(1n);
@@ -343,17 +354,20 @@ describe('a player that arrives at a draining relay', () => {
     await t.player.destroy();
   });
 
-  it('refused media requests are left to the next session', async () => {
+  it('refused media requests are left to the next session, whose refusals count', async () => {
     const t = await start();
     await t.a.catalog();
     slow(t.b);
     await t.goaway();
-    for (const track of ['video', 'audio']) {
-      t.a.onMessage({
-        type: 'REQUEST_ERROR', requestId: await t.a.idOf(track), errorCode: varint(6n), errorReason: 'the session is shutting down', retryInterval: 0n,
-      } as unknown as ControlMessage);
-    }
+    const refuse = async (r: any, track: string) => r.onMessage({
+      type: 'REQUEST_ERROR', requestId: await r.idOf(track), errorCode: varint(6n), errorReason: 'the session is shutting down', retryInterval: 0n,
+    } as unknown as ControlMessage);
+    for (const track of ['video', 'audio']) await refuse(t.a, track);
+    expect(t.fatal).toEqual([]);
     await tick(100);
-    await t.playsOn(t.b);
+    await t.b.catalog();
+    for (const track of ['video', 'audio']) await refuse(t.b, track);
+    expect(t.fatal).toEqual(['All media track subscriptions refused — no playable content']);
+    await t.player.destroy();
   });
 });
