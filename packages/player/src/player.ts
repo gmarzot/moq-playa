@@ -21,7 +21,7 @@
  */
 
 import type { ControlMessage, Parameters, DraftVersion } from '@openmoq/transport';
-import { varint, PublishDoneCode, PublishDoneCode18, RequestError, StreamResetCode18 } from '@openmoq/transport';
+import { varint, PublishDoneCode, PublishDoneCode18, RequestError, RequestError18, StreamResetCode18 } from '@openmoq/transport';
 import { CatalogBootstrap } from './catalog-bootstrap.js';
 import type { CatalogObjectEvent, PublishDoneReason } from './catalog-bootstrap.js';
 import type { BootstrapPhase } from './catalog-bootstrap.js';
@@ -9550,7 +9550,8 @@ export class MoqtPlayer {
             + next,
           ));
         }
-        if (this._mediaSubsFailed === this._mediaSubsExpected && this._mediaSubsOk === 0 && this._mediaSubsExpected > 0) {
+        if (this._mediaSubsFailed === this._mediaSubsExpected && this._mediaSubsOk === 0 && this._mediaSubsExpected > 0
+            && (conn !== this.drainingConn || !this.config.createConnection)) {
           this.emitError(createPlayerError(
             'fatal', 'subscription', PlayerErrorCode.ALL_TRACKS_REFUSED,
             'All media track subscriptions refused — no playable content',
@@ -9574,6 +9575,12 @@ export class MoqtPlayer {
         if (conn !== this.connection) return;
         this.cancelCatalogBootstrap();
         const refused = `catalog SUBSCRIBE refused: ${reason} (code=0x${errorCode.toString(16)})`;
+        // The refusal can overtake the GOAWAY, which comes on another stream.
+        const goingAway = isRequestStreamDraft(conn.draftVersion) && errorCode === BigInt(RequestError18.GOING_AWAY);
+        if (this.config.createConnection && (goingAway || conn === this.drainingConn)) {
+          this.log.info('%s; the next session asks again', refused);
+          return;
+        }
         if (errorCode !== BigInt(RequestError.DOES_NOT_EXIST)) {
           // A nonzero Retry Interval invites a retry, whatever the code.
           if (retryInterval === 0n) this.endRefusedPlayback(conn, refused);
@@ -11593,7 +11600,9 @@ export class MoqtPlayer {
     if (this._destroyed || this.currentMigration) return false;
     if (!this.config.createConnection || !this.config.createTransport) return false;
     const state = this.stateMachine.state;
-    return state === PlayerState.PLAYING || state === PlayerState.PAUSED;
+    // While loading, only where a draining relay turned the player away.
+    return state === PlayerState.PLAYING || state === PlayerState.PAUSED
+      || (state === PlayerState.LOADING && this.connection !== null && this.connection === this.drainingConn);
   }
 
   private attemptReconnect(r: NonNullable<MoqtPlayer['reconnect']>): void {
