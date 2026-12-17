@@ -204,6 +204,23 @@ describe('GOAWAY handover', () => {
     await t.player.destroy();
   });
 
+  it('goes on trying after the application\'s own migration failed', async () => {
+    const t = await playing();
+    t.refuse(1);
+    await t.goaway('');
+    let fail!: (e: Error) => void;
+    const own = relay();
+    own.connect.mockImplementation(() => new Promise((_r, reject) => { fail = reject; }));
+    const migration = t.player.migrate(own as unknown as MoqtConnection).catch(() => {});
+    await tick(1_500);
+    expect(t.last()).toBe(t.b);
+    fail(new Error('unreachable'));
+    await migration;
+    await tick(2_000);
+    expect(t.last()).toBe(t.c);
+    await t.player.destroy();
+  });
+
   it('reconnects when the old relay closes during a try that then fails', async () => {
     const t = await playing();
     let fail!: (e: Error) => void;

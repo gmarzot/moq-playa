@@ -5580,6 +5580,7 @@ export class MoqtPlayer {
     const source = this.connection;
     const newConnection = this.config.createConnection();
     this.migrateToUrl(newConnection, uri).catch((err) => {
+      this.retryGoawayMigration(uri, attempt + 1, source);
       const cause = err instanceof Error ? err.message : String(err);
       if (attempt === 1) {
         this.emitError(createPlayerError(
@@ -5590,7 +5591,6 @@ export class MoqtPlayer {
       } else {
         this.log.warn('GOAWAY migration attempt %d failed: %s', attempt, cause);
       }
-      this.retryGoawayMigration(uri, attempt + 1, source);
     });
   }
 
@@ -5600,14 +5600,16 @@ export class MoqtPlayer {
    * closes, the reconnect takes over.
    */
   private retryGoawayMigration(uri: string, attempt: number, source: MoqtConnection | null): void {
-    const mayMove = (): boolean => source !== null && source === this.connection && source === this.drainingConn
-      && !this._destroyed && !this.isTerminalState() && !this.currentMigration && this.reconnect === null;
-    if (!mayMove()) return;
+    if (source === null || source !== this.connection || source !== this.drainingConn
+        || this._destroyed || this.isTerminalState() || this.reconnect !== null) return;
     const delays = MoqtPlayer.RECONNECT_DELAYS_MS;
     this.clearGoawayRetry();
     this.goawayRetry = setTimeout(() => {
       this.goawayRetry = null;
-      if (mayMove()) this.startGoawayMigration(uri, attempt);
+      if (source !== this.connection || this.reconnect !== null) return;
+      // The application's own migration is under way: wait for how it ends.
+      if (this.currentMigration) this.retryGoawayMigration(uri, attempt, source);
+      else this.startGoawayMigration(uri, attempt);
     }, delays[Math.min(attempt, delays.length) - 1]!);
   }
 
