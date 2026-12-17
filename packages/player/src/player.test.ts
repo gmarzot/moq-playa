@@ -27,7 +27,7 @@ import type { MoqtConnection } from '@openmoq/webtransport';
 import type { ControlMessage, ObjectDatagram, DataStreamHeader, MoqtObject } from '@openmoq/transport';
 import { varint, ObjectStatus } from '@openmoq/transport';
 import { encodeLocHeaders } from '@openmoq/loc';
-import type { ClockSource } from '@openmoq/playback';
+import type { ClockSource, SyncController } from '@openmoq/playback';
 import type { DataStreamTerminal, GoawayNotice } from '@openmoq/webtransport';
 
 // Immediate first resubscribes; the spread has its own test.
@@ -14430,6 +14430,36 @@ describe('MoqtPlayer — video views (altGroups)', () => {
     await landLatestSubscription(adapter, new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67]));
     expect(player.currentView).toBe(1);
     await expect(player.selectView(2)).rejects.toThrow(/does not decode here/);
+    await player.destroy();
+  });
+
+  it.each([
+    ['on the timeline playing: decoded frames and the A/V reference stay', 800_000n, 0, true],
+    ['on another timeline: the decoder, its frames and the reference are reset', 60_000_000n, 1, false],
+  ])('a LOC switch %s', async (_name, aheadUs, resets, referenceKept) => {
+    const adapter = createMockAdapter();
+    const videoDecoder = {
+      configure: vi.fn(), decode: vi.fn(), flush: vi.fn(() => Promise.resolve()),
+      reset: vi.fn(), queueDepth: 0, onFrame: null, onError: null, destroy: vi.fn(),
+    };
+    const renderer = { enqueue: vi.fn(), flush: vi.fn(), destroy: vi.fn(), onFirstFrame: null, onFrameRendered: null, onStall: null };
+    const playingUs = 1_700_000_000_000_000n;
+    const player = await loadWithCatalog(adapter, twoViewCatalog('loc'), {
+      createVideoDecoder: () => videoDecoder, createRenderer: () => renderer,
+      extensionParser: () => ({ captureTimestamp: playingUs + aheadUs }),
+    } as unknown as Partial<MoqtPlayerConfig>);
+    const sync = (player as unknown as { syncController: SyncController }).syncController;
+    sync.setAudioReference(playingUs);
+
+    await player.selectView(2);
+    videoDecoder.reset.mockClear(); renderer.flush.mockClear(); videoDecoder.configure.mockClear();
+    await landLatestSubscription(adapter, new Uint8Array([0, 0, 0, 2, 0x65, 0x88]));
+
+    expect(player.currentView).toBe(2);
+    expect(videoDecoder.configure).toHaveBeenCalled();
+    expect(videoDecoder.reset).toHaveBeenCalledTimes(resets);
+    expect(renderer.flush).toHaveBeenCalledTimes(resets);
+    expect(sync.hasReference).toBe(referenceKept);
     await player.destroy();
   });
 

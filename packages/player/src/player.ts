@@ -134,6 +134,9 @@ const CATALOG_FILL = CURRENT_GROUP_FILL;
 
 /** Max time (ms) to wait for a keyframe during make-before-break switch. */
 const SWITCH_STAGING_TIMEOUT_MS = 3_000;
+
+/** A LOC track whose first frame is due within this of now continues the timeline playing. */
+const SWITCH_SAME_TIMELINE_US = 5_000_000;
 /**
  * How long a track switch waits for the new track's FIRST object before it is
  * abandoned (old track kept). The staging timeout only runs once objects
@@ -3587,8 +3590,14 @@ export class MoqtPlayer {
         ? BigInt(this.switchStagingBuffer[0]!.obj.groupId)
         : 0n);
 
+    // On the old track's timeline the A/V reference holds and what is decoded plays out.
+    const firstCaptureUs = (keyframeEntry ?? this.switchStagingBuffer[0])?.headers?.captureTimestamp;
+    const firstOffsetUs = firstCaptureUs !== undefined
+      ? this.syncController?.computeAudioRenderTime(firstCaptureUs)?.offsetUs : undefined;
+    const continues = firstOffsetUs !== undefined && Math.abs(firstOffsetUs) <= SWITCH_SAME_TIMELINE_US;
+
     // Reset pipeline jitter buffer for new track
-    this.videoPipeline?.resetForTrackSwitch(firstGroupId);
+    this.videoPipeline?.resetForTrackSwitch(firstGroupId, continues);
 
     // Reconfigure pipeline + decoder with new track's codec/initData.
     // The flush-before-reconfigure in WebCodecsVideoDecoder.configure()
@@ -3634,11 +3643,8 @@ export class MoqtPlayer {
 
     this.flushCmafStagedBuffer(sw);
 
-    // Re-anchor A/V sync from the new track's first frame. Without this,
-    // the sync controller keeps the old track's timing reference, and the
-    // keyframe wait gap (decoder in NEEDS_KEYFRAME, audio keeps playing)
-    // becomes a permanent A/V offset.
-    this.syncController?.reset();
+    // Another timeline: re-anchor A/V sync from the new track's first frame.
+    if (!continues) this.syncController?.reset();
 
     this.log.info('[SWITCH] complete (sync): "%s" → "%s" (LOC staged=%d, firstGroup=%s)',
       sw.oldTrackName, sw.newTrackName, staged.length, firstGroupId);
