@@ -2203,6 +2203,33 @@ describe('MoqtPlayer', () => {
         await player.destroy();
       });
 
+      function sendVideo(adapter: ReturnType<typeof createMockAdapter>, streamId: bigint, alias: bigint, groupId: number, objectId: number) {
+        openSubgroup(adapter, streamId, alias, groupId);
+        adapter._triggerObject(streamId, {
+          kind: 'data', trackAlias: varint(alias), groupId: varint(groupId), subgroupId: varint(0), objectId: varint(objectId),
+          publisherPriority: 128, extensions: [], payload: new Uint8Array([1, 2, 3, 4]),
+        } as unknown as MoqtObject);
+      }
+
+      it.each([
+        ['inside a newer group: asks once more, for the group after it', [[14, 5], [14, 6], [15, 3]], [{ newGroupRequest: 15n }]],
+        ['at the start of a newer group: nothing to ask', [[14, 0], [14, 1]], []],
+        ['inside the group it left: the first request stands', [[9, 5], [10, 0], [11, 4]], []],
+      ])('resumed %s', async (_name, objects, asked) => {
+        const adapter = createMockAdapter();
+        const player = await loadCatalogAndSubscribe(adapter, { ack: false });
+        const ids = await ackWithProps(adapter, (name) => (name === 'video' ? dynamic() : undefined));
+        const video = ids.get('video')!;
+        openSubgroup(adapter, 4n, video, 9);
+        expect((await resume(adapter, player)).get(video)).toEqual({ forward: 1, newGroupRequest: 10n });
+        vi.mocked(adapter.requestUpdate).mockClear();
+
+        objects.forEach(([group, object], i) => sendVideo(adapter, BigInt(8 + 4 * i), video, group!, object!));
+        expect(vi.mocked(adapter.requestUpdate).mock.calls.filter((c: any[]) => BigInt(c[0]) === video).map((c: any[]) => c[1]))
+          .toEqual(asked);
+        await player.destroy();
+      });
+
       it('dynamic-group video with no group received asks with 0', async () => {
         const adapter = createMockAdapter();
         const player = await loadCatalogAndSubscribe(adapter, { ack: false });

@@ -2323,6 +2323,7 @@ export class MoqtPlayer {
       this.recordDeliverySpans(obj);
       if (mediaType === 'video' || mediaType === 'audio') {
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
+        if (this.resumeAsks.size > 0) this.askPastCurrentGroup(obj);
       }
       if (mediaType === 'video' && bytes > 0) {
         this.bandwidthEstimator?.recordGroup(bytes, this.clock.now());
@@ -3897,6 +3898,7 @@ export class MoqtPlayer {
         this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
         this.recordDeliverySpans(obj);
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
+        if (this.resumeAsks.size > 0) this.askPastCurrentGroup(obj);
         if (mediaType === 'video' && bytes > 0) {
           const gid = BigInt(obj.groupId);
           if (gid !== this.bwEstimatorGroupId) {
@@ -3982,6 +3984,7 @@ export class MoqtPlayer {
         this.recordDeliverySpans(obj);
         if (mediaType === 'video' || mediaType === 'audio') {
           this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
+          if (this.resumeAsks.size > 0) this.askPastCurrentGroup(obj);
         }
         // CMAF: one moof+mdat per group — each object IS a group
         if (mediaType === 'video' && bytes > 0) {
@@ -4651,6 +4654,27 @@ export class MoqtPlayer {
     }
   }
 
+  /** Resumes that asked for a new group, by track alias, until one starts or {@link askPastCurrentGroup} asks again. */
+  private readonly resumeAsks = new Map<bigint, { requestId: bigint; value: bigint }>();
+
+  /**
+   * A relay drops a resume's NEW_GROUP_REQUEST when its group moved on during the
+   * pause (draft-22 §9.20.19). Where delivery resumes inside such a group, ask for
+   * the one after it.
+   */
+  private askPastCurrentGroup(obj: MoqtObject): void {
+    const alias = BigInt(obj.trackAlias);
+    const ask = this.resumeAsks.get(alias);
+    const group = BigInt(obj.groupId);
+    if (!ask || group < ask.value) return;
+    this.resumeAsks.delete(alias);
+    if (BigInt(obj.objectId) === 0n || !this.connection) return;
+    this.connection.requestUpdate(varint(ask.requestId), { newGroupRequest: group + 1n }).catch((err: unknown) => {
+      this.log.warn('REQUEST_UPDATE for a new group failed for reqId=%s: %s', ask.requestId,
+        err instanceof Error ? err.message : String(err));
+    });
+  }
+
   /** A relay skips a subscriber ahead by resetting a group's stream and resuming at a newer group. */
   private noteGroupSequence(mediaType: 'video' | 'audio', trackName: string, alias: bigint, groupId: bigint): void {
     const abandoned = this.abandonedMediaGroup.get(alias);
@@ -4926,12 +4950,16 @@ export class MoqtPlayer {
    */
   private sendForwardUpdate(forward: 0 | 1): void {
     if (!this.connection) return;
+    this.resumeAsks.clear();
     for (const [requestId, sub] of this.activeSubscriptions) {
       if (!this.isSubscriptionEstablished(requestId)) continue;
       // Resume asks dynamic-group video for a new group, so the next keyframe
       // need not wait out the current group (draft-22 §9.20.19, §10.6).
       const newGroupRequest = forward === 1 && sub.mediaType === 'video' && sub.dynamicGroups
         ? (sub.largestGroup ?? -1n) + 1n : undefined;
+      if (newGroupRequest !== undefined && sub.trackAlias !== null) {
+        this.resumeAsks.set(sub.trackAlias, { requestId, value: newGroupRequest });
+      }
       this.requestForward(requestId, forward, newGroupRequest);
     }
   }
