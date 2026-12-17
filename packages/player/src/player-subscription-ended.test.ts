@@ -149,6 +149,23 @@ describe('the relay ends video as too far behind', () => {
     await t.player.destroy();
   });
 
+  it.each([['too far behind', TOO_FAR, 2_000], ['an internal error', 0x0n, 30_000]])('%s again and again: the wait doubles up to its cap', async (_name, code, capMs) => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const t = await boot(LADDER);
+    const waits: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      await t.ok('hi');
+      const before = t.subs().length;
+      await t.done('hi', code);
+      let waited = 0;
+      while (t.subs().length === before && waited < 40_000) { await tick(500); waited += 500; }
+      waits.push(waited);
+    }
+    expect(waits.slice(0, 3)).toEqual([0, 1_000, 2_000]);
+    expect(Math.max(...waits)).toBe(capMs);
+    await t.player.destroy();
+  });
+
   it('video comes back when the relay ended the old track and a pending switch then fails', async () => {
     const t = await boot(LADDER);
     await t.ok('hi');

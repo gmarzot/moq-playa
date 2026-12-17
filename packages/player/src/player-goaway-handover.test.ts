@@ -1,6 +1,7 @@
 /** A GOAWAY hands playback to the next relay without a gap: the draining session plays on until the new one delivers. */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { MoqtPlayer } from './player.js';
+import type { MoqtPlayerConfig } from './config.js';
 import type { MoqtConnection } from '@openmoq/webtransport';
 import type { ControlMessage, MoqtObject } from '@openmoq/transport';
 import { varint } from '@openmoq/transport';
@@ -47,8 +48,8 @@ function relay() {
   return a;
 }
 
-async function playing() {
-  const relays = [relay(), relay(), relay()];
+async function playing(cfg: Partial<MoqtPlayerConfig> = {}) {
+  const relays = Array.from({ length: 9 }, relay);
   const urls: string[] = [];
   let made = 0;
   const player = new MoqtPlayer({
@@ -58,6 +59,7 @@ async function playing() {
     createVideoDecoder: () => ({ configure: vi.fn(), decode: vi.fn(), flush: vi.fn(async () => {}), reset: vi.fn(), destroy: vi.fn(), queueDepth: 0 }) as never,
     createAudioDecoder: () => ({ configure: vi.fn(), decode: vi.fn(), flush: vi.fn(async () => {}), reset: vi.fn(), destroy: vi.fn(), queueDepth: 0 }) as never,
     createRenderer: () => ({ enqueue: vi.fn(), flush: vi.fn(), destroy: vi.fn() }) as never,
+    ...cfg,
   });
   const got: string[] = [];
   player.on('media_object', (o) => { got.push(`${o.trackName} ${o.groupId}/${o.objectId}`); });
@@ -71,7 +73,11 @@ async function playing() {
   a.object(11n, 70n);
   const reset = vi.spyOn((player as any).videoPipeline, 'reset');
   const goaway = async (uri = B) => { a.onGoawayNotice({ scope: 'session', newSessionUri: uri }); await tick(5); };
-  return { player, a, b, c, got, urls, reset, goaway };
+  /** The next `n` relays refuse the session. */
+  const refuse = (n = relays.length - 1) => {
+    for (const r of relays.slice(1, n + 1)) r.connect.mockRejectedValue(new Error('relay draining'));
+  };
+  return { player, a, b, c, got, urls, reset, goaway, refuse, last: () => relays[made - 1]! };
 }
 
 beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance', 'Date'] }); });
@@ -154,6 +160,65 @@ describe('GOAWAY handover', () => {
     t.a.onClose(0x10, 'GOAWAY_TIMEOUT');
     await tick(500);
     expect(t.urls).toEqual([A, B, B]);
+    await t.player.destroy();
+  });
+
+  it('tries again while the old relay stays open, 1, 2, 4, 8 and then 15 s apart', async () => {
+    const t = await playing();
+    t.refuse();
+    const errors: string[] = [];
+    t.player.on('error', (e) => { errors.push(e.error.message); });
+    await t.goaway('');
+    for (const [waitMs, dials] of [[1_000, 2], [2_000, 3], [4_000, 4], [8_000, 5], [15_000, 6], [15_000, 7]] as const) {
+      t.a.object(10n, 10n + BigInt(dials));
+      t.a.object(11n, 80n + BigInt(dials));
+      await tick(waitMs - 100);
+      expect(t.urls.length).toBe(dials);
+      await tick(100);
+      expect(t.urls.length).toBe(dials + 1);
+    }
+    expect(new Set(t.urls)).toEqual(new Set([A]));
+    expect(errors).toEqual(['Automatic GOAWAY migration failed: relay draining']);
+    expect(t.a.close).not.toHaveBeenCalled();
+    await t.player.destroy();
+    await tick(60_000);
+    expect(t.urls.length).toBe(8);
+  });
+
+  it('a cancelled drain: moves on the next try, also when its tracks had ended, and plays on', async () => {
+    const t = await playing({ followNamespace: true });
+    t.refuse(2);
+    await t.goaway('');
+    const ids = await Promise.all((t.a.subscribe.mock.results as any[]).slice(1).map((r) => r.value));
+    for (const requestId of ids) {
+      t.a.onMessage({ type: 'PUBLISH_DONE', requestId, statusCode: varint(2), streamCount: varint(0), errorReason: 'track ended' } as unknown as ControlMessage);
+    }
+    await tick(3_100);
+    const next = t.last();
+    await next.catalog();
+    await next.ok('video', 20n);
+    next.object(20n, 9n);
+    expect(t.got.at(-1)).toBe('video 9/0');
+    await tick(60_000);
+    expect(t.urls.length).toBe(4);
+    await t.player.destroy();
+  });
+
+  it('reconnects when the old relay closes during a try that then fails', async () => {
+    const t = await playing();
+    let fail!: (e: Error) => void;
+    t.b.connect.mockImplementation(() => new Promise((_r, reject) => { fail = reject; }));
+    await t.goaway('');
+    t.a.onClose(0x10, 'GOAWAY_TIMEOUT');
+    fail(new Error('relay draining'));
+    await tick(5);
+    expect(t.urls.length).toBe(3);
+    await t.c.catalog();
+    await t.c.ok('video', 20n);
+    t.c.object(20n, 9n);
+    expect(t.got.at(-1)).toBe('video 9/0');
+    await tick(60_000);
+    expect(t.urls.length).toBe(3);
     await t.player.destroy();
   });
 
