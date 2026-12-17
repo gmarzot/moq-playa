@@ -2653,7 +2653,7 @@ export class MoqtPlayer {
 
   /**
    * After a migration, subscribe the new session to the tracks the old one
-   * played, or to the current selection where none played.
+   * played, or to the current selection where none played or they are gone.
    */
   private resumeMigratedMedia(selected: SelectedTracks): void {
     if (this.holdWhileHidden()) {
@@ -2673,9 +2673,35 @@ export class MoqtPlayer {
       if (name === undefined) continue;
       if (mediaType === 'video') this.qualityController?.commitVideoTrack(name);
       else this.qualityController?.commitAudioTrack(name);
+      if (name !== kept) this.pointCmafAt(mediaType, name);
       this.replaceSubscription(name, 'migration', () => this.scheduleResubscribe(name, 'migration'));
     }
     this.syncBufferAbrController();
+  }
+
+  /**
+   * Have the CMAF path take `trackName` up without a switch: the assembler drops
+   * other tracks' objects, and the SourceBuffer needs this one's init.
+   */
+  private pointCmafAt(mediaType: 'video' | 'audio', trackName: string): void {
+    const track = this._catalogState?.tracks.find((t: CatalogTrack) => t.name === trackName);
+    if (!this.cmafInitialized || !track || !isMsePackaging(mediaTrackPackaging(track.packaging))) return;
+    this.cmafAssembler?.selectTrack?.(mediaType, trackName);
+    let init: Uint8Array | undefined;
+    try {
+      init = this.decodeResolvedInlineInitData(track)
+        ?? (track.initTrack ? this.initSegmentByTrack.get(track.initTrack) : undefined);
+    } catch (err) {
+      this.log.warn('[CMAF] "%s": %s', trackName, err instanceof Error ? err.message : String(err));
+    }
+    if (!init) return;
+    const codec = track.codec ?? '';
+    this.cmafAssembler?.setInitSegment?.(mediaType, init);
+    if (this.cmafPendingInit?.[mediaType]) this.cmafPendingInit[mediaType] = { codec, bytes: init };
+    if (mediaType === 'video') this.currentVideoCodec = codec;
+    this.mediaSource?.changeType?.(mediaType, codec, init).catch((err: unknown) => {
+      this.log.warn('[CMAF] init of "%s" refused: %s', trackName, err instanceof Error ? err.message : String(err));
+    });
   }
 
   /**
@@ -5541,7 +5567,12 @@ export class MoqtPlayer {
     // them once the new session's catalog arrives.
     this.endBridge();
     this.startBridge();
-    this.migratedMedia = this.retireSessionMedia();
+    // A relay that ends the tracks before it closes leaves none active: take the last ones played.
+    const playing = this.retireSessionMedia();
+    this.migratedMedia = {
+      video: playing.video ?? this.qualityController?.currentVideoTrack?.name,
+      audio: playing.audio ?? this.qualityController?.currentAudioTrack?.name,
+    };
     this.connection = newConnection;
     if (this.subscriptionManager) this.subscriptionManager.draftVersion = newConnection.draftVersion;
     void this.followNamespace(newConnection);
@@ -7495,7 +7526,7 @@ export class MoqtPlayer {
     // INTERNAL_ERROR(0x0), EXPIRED/TOO_FAR_BEHIND (0x5/0x6, either draft
     // orientation), UPDATE_FAILED(0x8), d18/22 EXCESSIVE_LOAD(0x9), unknown.
     if (code !== 0x0n && code !== 0x5n && code !== 0x6n && code !== 0x8n && code !== 0x9n) {
-      this.log.warn('[catalog-bootstrap] unknown PUBLISH_DONE status 0x%s — treated as retriable', code.toString(16));
+      this.log.warn('Unknown PUBLISH_DONE status 0x%s: treated as an internal error', code.toString(16));
     }
     return 'retriable';
   }
@@ -9598,7 +9629,7 @@ export class MoqtPlayer {
         const d18Codes = isRequestStreamDraft(this.connection?.draftVersion);
         // The others end the subscription, not the track: a send-side condition
         // (e.g. no stream credit toward us), a refused update, an expiry.
-        const trigger = new Map<bigint, ResubscribeTrigger>(d18Codes ? [
+        const known = new Map<bigint, ResubscribeTrigger>(d18Codes ? [
           [BigInt(PublishDoneCode18.TOO_FAR_BEHIND), 'too_far_behind'],
           [BigInt(PublishDoneCode18.INTERNAL_ERROR), 'internal_error'],
           [BigInt(PublishDoneCode18.EXCESSIVE_LOAD), 'excessive_load'],
@@ -9610,6 +9641,9 @@ export class MoqtPlayer {
           [BigInt(PublishDoneCode.UPDATE_FAILED), 'update_failed'],
           [BigInt(PublishDoneCode.EXPIRED), 'expired'],
         ]).get(BigInt(statusCode));
+        // An unknown code counts as INTERNAL_ERROR (draft-22 §13).
+        const trigger = known
+          ?? (this.normalizePublishDoneStatus(BigInt(statusCode)) === 'retriable' ? 'internal_error' : undefined);
         if (trigger) {
           this.onSubscriptionEnded(trackName, trigger, errorReason);
           return;

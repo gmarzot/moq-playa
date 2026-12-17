@@ -109,6 +109,31 @@ const TOO_FAR = BigInt(PublishDoneCode18.TOO_FAR_BEHIND);
 beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance', 'Date'] }); });
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
+describe('which ended subscriptions are made again', () => {
+  it.each([
+    ['a code of the relay\'s own', 0xffffffffn, 18, true],
+    ['a grease value', 0x9dn, 22, true],
+    ['an unknown code on draft 16', 0x55n, 16, true],
+    ['track ended', 0x2n, 18, false],
+    ['subscription ended, a code up to draft 21', 0x3n, 18, false],
+    ['subscription ended, gone in draft 22', 0x3n, 22, true],
+    ['going away: the new session resumes it', 0x4n, 18, false],
+    ['unauthorized', 0x1n, 18, false],
+    ['malformed track', 0x12n, 18, false],
+  ])('%s', async (_name, code, draft, again) => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const t = await boot(LADDER, { followNamespace: true }, draft);
+    await t.ok('hi');
+    const before = t.subs().length;
+    await t.done('hi', code, 'why');
+    expect(t.subs().slice(before).map((s) => s.name)).toEqual(again ? ['hi'] : []);
+    expect(t.actions).toEqual(again ? [{
+      type: 'track_resubscribe', trigger: 'internal_error', reason: 'why', trackName: 'hi', mediaType: 'video',
+    }] : []);
+    await t.player.destroy();
+  });
+});
+
 describe('the relay ends video as too far behind', () => {
   it.each([['Auto', false], ['a quality picked by hand', true]])('rejoins the same track at the next live group: %s', async (_name, manual) => {
     vi.spyOn(Math, 'random').mockReturnValue(0);

@@ -13730,7 +13730,7 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
   /** A loaded player in PLAYING whose later connections come from `next`. */
   async function loaded(
     first: ReturnType<typeof createMockAdapter>,
-    opts: { playing: boolean; createTransport?: MoqtPlayerConfig['createTransport'] },
+    opts: { playing: boolean; createTransport?: MoqtPlayerConfig['createTransport']; config?: Partial<MoqtPlayerConfig> },
   ) {
     const next: ReturnType<typeof createMockAdapter>[] = [];
     const createConnection = vi.fn(() =>
@@ -13740,6 +13740,7 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
       ...createConfig(first),
       createConnection,
       ...(opts.createTransport ? { createTransport: opts.createTransport } : {}),
+      ...opts.config,
     });
     const loading = player.load();
     await resolveConnect(first);
@@ -13821,12 +13822,14 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
   });
 
   /** A playing player with catalog, video and audio established on `first`. */
-  async function playingWithMedia(first: ReturnType<typeof createMockAdapter>) {
-    const ctx = await loaded(first, { playing: true });
+  async function playingWithMedia(
+    first: ReturnType<typeof createMockAdapter>, catalog = CATALOG_JSON, config: Partial<MoqtPlayerConfig> = {},
+  ) {
+    const ctx = await loaded(first, { playing: true, config });
     ackCatalog(first);
     first._triggerObject(0n, {
       kind: 'data', trackAlias: varint(1), groupId: varint(0), subgroupId: varint(0), objectId: varint(0),
-      payload: new TextEncoder().encode(CATALOG_JSON),
+      payload: new TextEncoder().encode(catalog),
     } as MoqtObject);
     await vi.waitFor(() => expect(vi.mocked(first.subscribe).mock.calls.length).toBeGreaterThanOrEqual(3));
     await ackMedia(first);
@@ -13841,6 +13844,7 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
   /** Reconnect onto `second` and deliver its catalog. */
   async function reconnectOnto(
     player: MoqtPlayer, second: ReturnType<typeof createMockAdapter>, close: () => void, beforeCatalog?: () => void,
+    catalog = CATALOG_JSON,
   ): Promise<void> {
     const migrated = vi.fn();
     player.on('session_migrated', migrated);
@@ -13854,7 +13858,7 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
     ackCatalog(second);
     second._triggerObject(0n, {
       kind: 'data', trackAlias: varint(1), groupId: varint(0), subgroupId: varint(0), objectId: varint(0),
-      payload: new TextEncoder().encode(CATALOG_JSON),
+      payload: new TextEncoder().encode(catalog),
     } as MoqtObject);
   }
 
@@ -13946,6 +13950,72 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
 
     await vi.waitFor(() => expect(subscribedNames(second).sort()).toEqual(['audio', 'catalog', 'video']));
     await player.destroy();
+  });
+
+  describe('a ladder whose quality had changed', () => {
+    const LADDER = [['hi', 3_000_000, 'avc1.640028'], ['mid', 1_500_000, 'avc1.64001f'], ['lo', 500_000, 'avc1.64001e']] as const;
+    const ladder = (names: readonly string[]) => JSON.stringify({
+      version: 1,
+      tracks: [
+        ...LADDER.filter(([name]) => names.includes(name)).map(([name, bitrate, codec]) => ({
+          name, packaging: 'cmaf', isLive: true, role: 'video', altGroup: 1, codec, bitrate, width: 1280, height: 720, initData: btoa(`init ${name}`),
+        })),
+        { name: 'audio', packaging: 'cmaf', isLive: true, role: 'audio', codec: 'mp4a.40.2', samplerate: 48000, initData: btoa('init audio') },
+      ],
+    });
+
+    /** On `hi` after a change from `mid`; ends as `close` says, and comes back with `names` in the catalog. */
+    async function comeBack(close: 'session closes' | 'tracks end, then the session closes', names: readonly string[]) {
+      const assembler = {
+        push: vi.fn(), selectTrack: vi.fn(), setInitSegment: vi.fn(), getEpoch: () => null, reset: vi.fn(), destroy: vi.fn(),
+        clearPending: vi.fn(), resetGroupOrder: vi.fn(),
+      };
+      const changeType = vi.fn(() => Promise.resolve());
+      const first = createMockAdapter();
+      const { player, next, media } = await playingWithMedia(first, ladder(['hi', 'mid', 'lo']), {
+        startLevel: 1,
+        createMediaSource: () => ({
+          initialize: vi.fn(), appendChunk: vi.fn(), endOfStream: vi.fn(), reset: vi.fn(), destroy: vi.fn(),
+          mediaElement: null, onFirstFrame: null, onError: null, onStall: null, clearGroupFloor: vi.fn(), changeType,
+        }),
+        createCmafAssembler: () => assembler,
+      } as unknown as Partial<MoqtPlayerConfig>);
+      const video = [...(player as any).activeSubscriptions.values()].find((s: any) => s.mediaType === 'video');
+      expect(video.trackName).toBe('mid');
+      video.trackName = 'hi';
+      (player as any).qualityController.commitVideoTrack('hi');
+      const second = createMockAdapter();
+      next.push(second);
+      await reconnectOnto(player, second, () => {
+        if (close === 'session closes') { first._triggerClose(0x2, 'Connection lost.'); return; }
+        for (const requestId of media) {
+          first._triggerMessage({
+            type: 'PUBLISH_DONE', requestId, statusCode: varint(0x2), streamCount: varint(0), errorReason: 'track ended',
+          } as unknown as ControlMessage);
+        }
+      }, undefined, ladder(names));
+      await vi.waitFor(() => expect(subscribedNames(second)).toHaveLength(3));
+      return { player, video: subscribedNames(second).filter((n) => n !== 'catalog' && n !== 'audio'), assembler, changeType };
+    }
+
+    it.each(['session closes', 'tracks end, then the session closes'] as const)('resumes the quality playing: %s', async (close) => {
+      const { player, video, assembler, changeType } = await comeBack(close, ['hi', 'mid', 'lo']);
+      expect(video).toEqual(['hi']);
+      expect((player as any).qualityController.currentVideoTrack.name).toBe('hi');
+      expect(assembler.selectTrack).not.toHaveBeenCalled();
+      expect(changeType).not.toHaveBeenCalled();
+      await player.destroy();
+    });
+
+    it('has the CMAF path take up another quality when the one playing is gone', async () => {
+      const { player, video, assembler, changeType } = await comeBack('session closes', ['mid', 'lo']);
+      expect(video).toHaveLength(1);
+      const bytes = new TextEncoder().encode(`init ${video[0]}`);
+      expect(assembler.selectTrack).toHaveBeenCalledWith('video', video[0]);
+      expect(assembler.setInitSegment).toHaveBeenLastCalledWith('video', bytes);
+      expect(changeType).toHaveBeenCalledWith('video', LADDER.find(([name]) => name === video[0])![2], bytes);
+      await player.destroy();
+    });
   });
 
   it('retries a media re-subscription that fails', async () => {
