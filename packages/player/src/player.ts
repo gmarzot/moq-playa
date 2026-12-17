@@ -7357,7 +7357,7 @@ export class MoqtPlayer {
     // INTERNAL_ERROR(0x0), EXPIRED/TOO_FAR_BEHIND (0x5/0x6, either draft
     // orientation), UPDATE_FAILED(0x8), d18/22 EXCESSIVE_LOAD(0x9), unknown.
     if (code !== 0x0n && code !== 0x5n && code !== 0x6n && code !== 0x8n && code !== 0x9n) {
-      this.log.warn('[catalog-bootstrap] unknown PUBLISH_DONE status 0x%s — treated as retriable', code.toString(16));
+      this.log.warn('Unknown PUBLISH_DONE status 0x%s: treated as an internal error', code.toString(16));
     }
     return 'retriable';
   }
@@ -9400,7 +9400,7 @@ export class MoqtPlayer {
         const d18Codes = isRequestStreamDraft(this.connection?.draftVersion);
         // The others end the subscription, not the track: a send-side condition
         // (e.g. no stream credit toward us), a refused update, an expiry.
-        const trigger = new Map<bigint, ResubscribeTrigger>(d18Codes ? [
+        const known = new Map<bigint, ResubscribeTrigger>(d18Codes ? [
           [BigInt(PublishDoneCode18.TOO_FAR_BEHIND), 'too_far_behind'],
           [BigInt(PublishDoneCode18.INTERNAL_ERROR), 'internal_error'],
           [BigInt(PublishDoneCode18.EXCESSIVE_LOAD), 'excessive_load'],
@@ -9412,6 +9412,9 @@ export class MoqtPlayer {
           [BigInt(PublishDoneCode.UPDATE_FAILED), 'update_failed'],
           [BigInt(PublishDoneCode.EXPIRED), 'expired'],
         ]).get(BigInt(statusCode));
+        // An unknown code counts as INTERNAL_ERROR (draft-22 §13).
+        const trigger = known
+          ?? (this.normalizePublishDoneStatus(BigInt(statusCode)) === 'retriable' ? 'internal_error' : undefined);
         if (trigger) {
           this.onSubscriptionEnded(trackName, trigger, errorReason);
           return;
