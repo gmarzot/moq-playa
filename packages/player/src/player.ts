@@ -140,6 +140,7 @@ const SWITCH_SAME_TIMELINE_US = 5_000_000;
 const SWITCH_TAIL_MIN_AHEAD_MS = 150;
 /** Capture time between two frames past which some are missing. */
 const SWITCH_TAIL_HOLE_US = 100_000n;
+
 /**
  * How long a track switch waits for the new track's FIRST object before it is
  * abandoned (old track kept). The staging timeout only runs once objects
@@ -267,15 +268,6 @@ interface PendingProgramSwitch {
   readonly prevAudio: string | undefined;
   /** The tracks that change, and how each one ended. */
   readonly legs: Map<'video' | 'audio', 'pending' | 'ok' | 'failed'>;
-}
-
-/** A CMAF chunk kept out of the assembler while a switch settles. */
-interface StagedCmafObject {
-  readonly trackName: string;
-  readonly mediaType: 'video' | 'audio';
-  readonly groupId: bigint;
-  readonly subgroupId: bigint | undefined;
-  readonly payload: Uint8Array;
 }
 
 /** An in-flight audio track switch (see `selectAudioTrack`). */
@@ -1047,13 +1039,6 @@ export class MoqtPlayer {
     viewChange?: { readonly from: number | undefined; readonly to: number | undefined };
     /** This switch is the video leg of the pending program switch. */
     programLeg?: boolean;
-    /** MSE: the old track's next group, held back for the new track's. */
-    heldOldGroup?: { readonly groupId: bigint; readonly objects: StagedCmafObject[] };
-    /** The new track's keyframe came before the old track's next group. */
-    newTrackReady?: boolean;
-    /** When the held group had to go out (µs): the new track's copy of it comes too late. */
-    oldGroupReleasedUs?: number;
-    boundariesMissed?: number;
   } | null = null;
 
   /**
@@ -1091,14 +1076,18 @@ export class MoqtPlayer {
    * overlap window — the resulting splice churn evicts decoder reference
    * frames and only keyframes from the new track decode.
    */
-  private cmafSwitchStagingBuffer: StagedCmafObject[] = [];
+  private cmafSwitchStagingBuffer: Array<{
+    trackName: string;
+    mediaType: 'video' | 'audio';
+    groupId: bigint;
+    subgroupId: bigint | undefined;
+    payload: Uint8Array;
+  }> = [];
 
   /** Timeout for keyframe arrival during make-before-break switch. */
   private switchStagingTimeout: ReturnType<typeof setTimeout> | null = null;
   /** No-data guard of the pending video switch (see SWITCH_NO_DATA_TIMEOUT_MS). */
   private switchNoDataTimeout: ReturnType<typeof setTimeout> | null = null;
-  /** Ends the wait for the second track to reach the group boundary of a switch. */
-  private switchBoundaryTimeout: ReturnType<typeof setTimeout> | null = null;
 
   /**
    * True from the moment `completePendingVideoSwitch` starts until its
@@ -2413,8 +2402,6 @@ export class MoqtPlayer {
       BigInt(obj.objectId), obj.payload);
     if (!decoded) return;
 
-    const subgroupId = obj.subgroupId === undefined ? undefined : BigInt(obj.subgroupId);
-
     // Gate: video starts on a sync sample (the chunk's own sample flags).
     if (mediaType === 'video' && !this.cmafVideoSynced) {
       if (!decoded.sync) return;
@@ -2425,8 +2412,8 @@ export class MoqtPlayer {
     // Make-before-break: stage the new track's chunks until a sync chunk, as for CMAF.
     if (this.pendingVideoSwitch && mediaType === 'video'
         && trackName === this.pendingVideoSwitch.newTrackName) {
-      if (this.skipsToNextBoundary(decoded.sync)) return;
-      this.cmafSwitchStagingBuffer.push({ trackName, mediaType, groupId, subgroupId, payload: decoded.bytes });
+      this.cmafSwitchStagingBuffer.push({ trackName, mediaType, groupId,
+        subgroupId: obj.subgroupId === undefined ? undefined : BigInt(obj.subgroupId), payload: decoded.bytes });
       if (this.switchStagingTimeout === null) {
         const stagingFor = this.pendingVideoSwitch;
         this.switchStagingTimeout = setTimeout(() => {
@@ -2436,7 +2423,7 @@ export class MoqtPlayer {
         }, SWITCH_STAGING_TIMEOUT_MS);
       }
       if (decoded.sync) {
-        this.newTrackAtBoundary();
+        this.completePendingVideoSwitch();
       } else if (this.cmafSwitchStagingBuffer.length >= SWITCH_STAGING_MAX_OBJECTS) {
         this.log.warn('[SWITCH] LOCMAF staging overflow (%d objects) — force-completing', SWITCH_STAGING_MAX_OBJECTS);
         this.completePendingVideoSwitch();
@@ -2445,9 +2432,9 @@ export class MoqtPlayer {
     }
 
     if (this.isStaleVideoGroup(mediaType, trackName, groupId)) return;
-    if (this.holdOldTrack({ trackName, mediaType, groupId, subgroupId, payload: decoded.bytes }, () => decoded.sync)) return;
 
-    this.cmafAssembler?.push(mediaType, trackName, groupId, decoded.bytes, subgroupId);
+    this.cmafAssembler?.push(mediaType, trackName, groupId, decoded.bytes,
+      obj.subgroupId === undefined ? undefined : BigInt(obj.subgroupId));
   }
 
   /** Count reconstruction and pre-init rawBoxes validation through the same group-health policy. */
@@ -3445,7 +3432,14 @@ export class MoqtPlayer {
         ...(reason === 'program' ? { programLeg: true } : {}),
       };
       const sw = this.pendingVideoSwitch;
-      this.armSwitchNoData(sw);
+      if (this.switchNoDataTimeout !== null) clearTimeout(this.switchNoDataTimeout);
+      this.switchNoDataTimeout = setTimeout(() => {
+        this.switchNoDataTimeout = null;
+        if (this.pendingVideoSwitch !== sw || this.switchInProgress
+            || this.switchStagingBuffer.length > 0 || this.cmafSwitchStagingBuffer.length > 0) return;
+        this.log.warn('[SWITCH] "%s" delivered nothing in %dms — abandoning the switch', trackName, SWITCH_NO_DATA_TIMEOUT_MS);
+        this.abortPendingVideoSwitch(sw, new Error(`no media from "${trackName}" within ${SWITCH_NO_DATA_TIMEOUT_MS} ms`));
+      }, SWITCH_NO_DATA_TIMEOUT_MS);
     }
 
     // Emit "intent" event up-front so the UI can render a transitional
@@ -3753,7 +3747,6 @@ export class MoqtPlayer {
     this.locmafDecoders.delete(sw.newTrackName);
     this.locmafDecoderInit.delete(sw.newTrackName);
     this.locmafHealth.delete(sw.newTrackName);
-    this.releaseHeldOldGroup(sw);
     this.pendingVideoSwitch = null;
     this.switchInProgress = false;
     this.emitter.emit('quality_switch_failed', {
@@ -3779,26 +3772,12 @@ export class MoqtPlayer {
     }
   }
 
-  /** Abandon the switch when nothing of the new track is staged SWITCH_NO_DATA_TIMEOUT_MS from now. */
-  private armSwitchNoData(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): void {
-    if (this.switchNoDataTimeout !== null) clearTimeout(this.switchNoDataTimeout);
-    this.switchNoDataTimeout = setTimeout(() => {
-      this.switchNoDataTimeout = null;
-      if (this.pendingVideoSwitch !== sw || this.switchInProgress
-          || this.switchStagingBuffer.length > 0 || this.cmafSwitchStagingBuffer.length > 0) return;
-      this.log.warn('[SWITCH] "%s" delivered nothing in %dms — abandoning the switch', sw.newTrackName, SWITCH_NO_DATA_TIMEOUT_MS);
-      this.abortPendingVideoSwitch(sw, new Error(`no media from "${sw.newTrackName}" within ${SWITCH_NO_DATA_TIMEOUT_MS} ms`));
-    }, SWITCH_NO_DATA_TIMEOUT_MS);
-  }
-
-  /** Clear the timers of the pending video switch. */
+  /** Clear the staging and no-data timeouts of the pending video switch. */
   private clearVideoSwitchTimers(): void {
     if (this.switchStagingTimeout !== null) clearTimeout(this.switchStagingTimeout);
     this.switchStagingTimeout = null;
     if (this.switchNoDataTimeout !== null) clearTimeout(this.switchNoDataTimeout);
     this.switchNoDataTimeout = null;
-    if (this.switchBoundaryTimeout !== null) clearTimeout(this.switchBoundaryTimeout);
-    this.switchBoundaryTimeout = null;
     this.switchAwaitsTail = false;
   }
 
@@ -3815,105 +3794,6 @@ export class MoqtPlayer {
     const missingUs = startUs - lastUs;
     return missingUs > SWITCH_TAIL_HOLE_US && missingUs < BigInt(SWITCH_SAME_TIMELINE_US)
       && (this.commandDispatcher?.videoQueuedAheadMs ?? 0) > SWITCH_TAIL_MIN_AHEAD_MS;
-  }
-
-  // ─── MSE switch at a group boundary ─────────────────────
-  //
-  // Once Chrome has read the old track's first frames of a group, the new
-  // track's copy of that group no longer plays: the picture stands still until
-  // the playhead is nudged. So both tracks have to reach the boundary before the
-  // switch commits, within half of what is buffered ahead. A step down to relieve
-  // the link does not wait.
-
-  private static readonly SWITCH_BOUNDARY_WAIT_MIN_MS = 30;
-  private static readonly SWITCH_BOUNDARY_WAIT_MAX_MS = 400;
-  /** The new track's keyframe this soon after the old group went out is of the same group. */
-  private static readonly SWITCH_SAME_BOUNDARY_US = 1_000_000;
-  /** Boundaries to let pass before switching at any price. */
-  private static readonly SWITCH_BOUNDARIES_MAX = 2;
-  /** With this much buffered ahead Chrome has not read that far. */
-  private static readonly SWITCH_DEEP_BUFFER_US = 1_000_000;
-
-  private waitsForBoundary(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): boolean {
-    if (sw.abrAction === 'downshift') return false;
-    const aheadUs = this.mediaSource?.getBufferAheadUs?.() ?? null;
-    return aheadUs !== null && aheadUs < MoqtPlayer.SWITCH_DEEP_BUFFER_US;
-  }
-
-  private armSwitchBoundary(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>, expired: () => void): void {
-    const aheadMs = (this.mediaSource?.getBufferAheadUs?.() ?? 0) / 1000;
-    const waitMs = Math.min(MoqtPlayer.SWITCH_BOUNDARY_WAIT_MAX_MS,
-      Math.max(MoqtPlayer.SWITCH_BOUNDARY_WAIT_MIN_MS, aheadMs / 2));
-    this.switchBoundaryTimeout = setTimeout(() => {
-      this.switchBoundaryTimeout = null;
-      if (this.pendingVideoSwitch === sw && !this.switchInProgress) expired();
-    }, waitMs);
-  }
-
-  /** An object of the old track while a switch is pending; true when it is not to be played now. */
-  private holdOldTrack(object: StagedCmafObject, sync: () => boolean): boolean {
-    const sw = this.pendingVideoSwitch;
-    if (!sw || object.mediaType !== 'video' || object.trackName !== sw.oldTrackName
-        || this.switchInProgress) return false;
-    if (sw.heldOldGroup) {
-      if (object.groupId < sw.heldOldGroup.groupId) return false; // the tail of the group before
-      sw.heldOldGroup.objects.push(object);
-      return true;
-    }
-    if (!this.waitsForBoundary(sw) || !sync()) return false;
-    sw.heldOldGroup = { groupId: object.groupId, objects: [object] };
-    if (sw.newTrackReady) {
-      this.completePendingVideoSwitch();
-      return true;
-    }
-    this.armSwitchBoundary(sw, () => {
-      this.releaseHeldOldGroup(sw);
-      sw.oldGroupReleasedUs = this.clock.now();
-    });
-    return true;
-  }
-
-  private releaseHeldOldGroup(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): void {
-    const held = sw.heldOldGroup?.objects ?? [];
-    delete sw.heldOldGroup;
-    for (const o of held) this.cmafAssembler?.push(o.mediaType, o.trackName, o.groupId, o.payload, o.subgroupId);
-  }
-
-  /** After a missed boundary the rest of that group is not staged: the next keyframe starts over. */
-  private skipsToNextBoundary(sync: boolean): boolean {
-    return !sync && (this.pendingVideoSwitch?.boundariesMissed ?? 0) > 0
-      && this.cmafSwitchStagingBuffer.length === 0 && !this.switchInProgress;
-  }
-
-  /** The new track's keyframe is staged: commit now, with the old track's next group, or at the next boundary. */
-  private newTrackAtBoundary(): void {
-    const sw = this.pendingVideoSwitch;
-    if (!sw || this.switchInProgress) return;
-    if (sw.heldOldGroup && this.cmafSwitchStagingBuffer[0]?.groupId === sw.heldOldGroup.groupId + 1n) {
-      // Short groups: the new track starts one later, so the held one plays.
-      if (this.switchBoundaryTimeout !== null) clearTimeout(this.switchBoundaryTimeout);
-      this.releaseHeldOldGroup(sw);
-    } else if (sw.heldOldGroup || !this.waitsForBoundary(sw)) {
-      this.completePendingVideoSwitch();
-      return;
-    }
-    const missed = sw.boundariesMissed ?? 0;
-    if (sw.oldGroupReleasedUs !== undefined
-        && this.clock.now() - sw.oldGroupReleasedUs < MoqtPlayer.SWITCH_SAME_BOUNDARY_US) {
-      delete sw.oldGroupReleasedUs;
-      sw.boundariesMissed = missed + 1;
-      if (missed < MoqtPlayer.SWITCH_BOUNDARIES_MAX) {
-        this.log.info('[SWITCH] "%s" reached the boundary too late; switching at the next', sw.newTrackName);
-        this.cmafSwitchStagingBuffer = [];
-        if (this.switchStagingTimeout !== null) clearTimeout(this.switchStagingTimeout);
-        this.switchStagingTimeout = null;
-        this.armSwitchNoData(sw);
-        return;
-      }
-    }
-    if (sw.newTrackReady) return;
-    sw.newTrackReady = true;
-    this.armSwitchBoundary(sw, () => this.completePendingVideoSwitch());
   }
 
   // ─── Event API ──────────────────────────────────────────
@@ -4244,15 +4124,15 @@ export class MoqtPlayer {
       // one shot. Without this both tracks would dump overlapping
       // ranges into MSE simultaneously, splicing repeatedly and
       // evicting decoder reference frames.
-      const groupId = BigInt(obj.groupId);
-      const subgroupId = obj.subgroupId === undefined ? undefined : BigInt(obj.subgroupId);
-      const { payload } = obj;
-      const startsWithSync = () => cmafChunkStartsWithSync(payload) ?? BigInt(obj.objectId) === 0n;
       if (this.pendingVideoSwitch && mediaType === 'video'
           && trackName === this.pendingVideoSwitch.newTrackName) {
-        const sync = startsWithSync();
-        if (this.skipsToNextBoundary(sync)) return;
-        this.cmafSwitchStagingBuffer.push({ trackName, mediaType, groupId, subgroupId, payload });
+        this.cmafSwitchStagingBuffer.push({
+          trackName,
+          mediaType,
+          groupId: BigInt(obj.groupId),
+          subgroupId: obj.subgroupId === undefined ? undefined : BigInt(obj.subgroupId),
+          payload: obj.payload,
+        });
 
         if (this.switchStagingTimeout === null) {
           const stagingFor = this.pendingVideoSwitch;
@@ -4268,13 +4148,12 @@ export class MoqtPlayer {
         // mid-group can number a delta frame 0 — so trust the chunk's own
         // sample flags when it carries them, and drop the delta frames
         // staged before it (MSE cannot start a new init on them).
+        const sync = cmafChunkStartsWithSync(obj.payload) ?? BigInt(obj.objectId) === 0n;
         if (sync) {
           // Before the commit only — once it runs (changeType in flight) the
           // staged keyframe group is already the splice and must be kept.
-          if (!this.switchInProgress && !this.pendingVideoSwitch.newTrackReady) {
-            this.cmafSwitchStagingBuffer = this.cmafSwitchStagingBuffer.slice(-1);
-          }
-          this.newTrackAtBoundary();
+          if (!this.switchInProgress) this.cmafSwitchStagingBuffer = this.cmafSwitchStagingBuffer.slice(-1);
+          this.completePendingVideoSwitch();
         } else if (this.cmafSwitchStagingBuffer.length >= SWITCH_STAGING_MAX_OBJECTS) {
           this.log.warn('[SWITCH] CMAF staging overflow (%d objects) — force-completing',
             SWITCH_STAGING_MAX_OBJECTS);
@@ -4283,11 +4162,12 @@ export class MoqtPlayer {
         return;
       }
 
+      const groupId = BigInt(obj.groupId);
       if (this.isStaleVideoGroup(mediaType, trackName, groupId)) return;
-      if (this.holdOldTrack({ trackName, mediaType, groupId, subgroupId, payload }, startsWithSync)) return;
 
       // Feed through assembler: pairs moof+mdat per group, patches tfdt, emits segments.
-      this.cmafAssembler?.push(mediaType, trackName, groupId, payload, subgroupId);
+      this.cmafAssembler?.push(mediaType, trackName, groupId, obj.payload,
+        obj.subgroupId === undefined ? undefined : BigInt(obj.subgroupId));
     };
 
     // §2.4.2: Malformed Track — MUST UNSUBSCRIBE, SHOULD deliver error
