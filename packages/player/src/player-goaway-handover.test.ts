@@ -371,3 +371,53 @@ describe('a player that arrives at a draining relay', () => {
     await t.player.destroy();
   });
 });
+
+describe('a player whose first connection is refused', () => {
+  async function refusedFirst(refusals: number) {
+    const relays = Array.from({ length: 16 }, relay);
+    for (const r of relays.slice(0, refusals)) r.connect.mockRejectedValue(new Error('relay draining'));
+    let made = 0;
+    const player = new MoqtPlayer({
+      url: A, namespace: 'live/x', catalogBootstrap: 'subscribe',
+      createConnection: () => relays[made++]! as unknown as MoqtConnection, createTransport: async () => ({}) as any,
+      createVideoDecoder: () => ({ configure: vi.fn(), decode: vi.fn(), flush: vi.fn(async () => {}), reset: vi.fn(), destroy: vi.fn(), queueDepth: 0 }) as never,
+      createRenderer: () => ({ enqueue: vi.fn(), flush: vi.fn(), destroy: vi.fn() }) as never,
+    });
+    const got: string[] = [];
+    const errors: string[] = [];
+    player.on('media_object', (o) => { got.push(`${o.trackName} ${o.groupId}/${o.objectId}`); });
+    player.on('error', (e) => { errors.push(`${e.error.severity} ${e.error.message}`); });
+    await expect(player.load()).rejects.toThrow('relay draining');
+    return { player, relays, got, errors, dials: () => made };
+  }
+
+  it('goes on trying when asked to, and plays', async () => {
+    const t = await refusedFirst(3);
+    await tick(60_000);
+    expect(t.dials()).toBe(1);
+    expect(t.player.retryLoad('relay draining')).toBe(true);
+    await tick(10);
+    expect(t.dials()).toBe(2);
+    await tick(3_000);
+    expect(t.dials()).toBe(4);
+    const r = t.relays[3] as any;
+    await r.catalog([VIDEO]);
+    t.player.play();
+    await r.ok('video', 20n);
+    r.object(20n, 8n);
+    expect(t.got).toEqual(['video 8/0']);
+    expect(t.errors).toEqual([]);
+    expect(t.player.retryLoad('again')).toBe(false);
+    await t.player.destroy();
+  });
+
+  it('gives up like a reconnect', async () => {
+    const t = await refusedFirst(16);
+    t.player.retryLoad('relay draining');
+    await tick(200_000);
+    expect(t.dials()).toBe(13);
+    expect(t.errors).toEqual(['fatal Session closed (relay draining); reconnect gave up after 12 attempts']);
+    expect(t.player.retryLoad('again')).toBe(false);
+    await t.player.destroy();
+  });
+});

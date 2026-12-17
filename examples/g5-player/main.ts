@@ -1086,7 +1086,7 @@ async function main(): Promise<void> {
     log(delayMs > 0
       ? `Reconnecting (attempt ${attempt} in ${(delayMs / 1000).toFixed(0)}s)`
       : `Reconnecting (attempt ${attempt})`);
-    setupBadgeState = { tone: 'wait', detail: `Session closed; reconnect attempt ${attempt}` };
+    setupBadgeState = { tone: 'wait', detail: `No session; connection attempt ${attempt}` };
     rebaseSeqs(objSeq, { dropPending: true });
   });
   player.on('track_unsubscribed', ({ trackName, reason }) => {
@@ -2779,7 +2779,10 @@ async function main(): Promise<void> {
     if (e.persisted) return;
     void (player as any).engine?.connection?.close().catch(() => { /* already closed */ });
   });
-  player.load().catch((err) => log(`Fatal: ${(err as Error).message}`));
+  player.load().catch((err) => {
+    const { message } = err as Error;
+    log(player.retryLoad(message) ? `No session: ${message}` : `Fatal: ${message}`);
+  });
 }
 
 void main();
