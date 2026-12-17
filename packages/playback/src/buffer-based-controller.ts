@@ -47,8 +47,10 @@ export interface BufferBasedConfig {
 export interface AbrSignals {
     /** Current buffer depth in microseconds. */
     readonly bufferDepthUs: number;
-    /** EWMA bandwidth estimate in kbps (0 = unknown). */
+    /** Bandwidth estimate in kbps (0 = unknown). */
     readonly bandwidthEstimateKbps: number;
+    /** Replaces the configured upshift multiple for this evaluation. */
+    readonly upshiftBandwidthMultiple?: number;
 }
 
 /** ABR decision. */
@@ -108,7 +110,8 @@ export class BufferBasedController {
         if (this.currentIndex > 0 && signals.bufferDepthUs >= this.highThresholdUs) {
             const target = this.ladder[this.currentIndex - 1]!.bitrateKbps;
             // An unknown target bitrate gives the estimate nothing to corroborate.
-            if (Number.isFinite(target) && target > 0 && signals.bandwidthEstimateKbps > target * this.upshiftMultiple) {
+            const multiple = signals.upshiftBandwidthMultiple ?? this.upshiftMultiple;
+            if (Number.isFinite(target) && target > 0 && signals.bandwidthEstimateKbps > target * multiple) {
                 return { action: 'upshift', targetIndex: this.currentIndex - 1 };
             }
         }

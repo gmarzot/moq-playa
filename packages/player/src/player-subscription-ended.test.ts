@@ -240,3 +240,95 @@ describe('delivery timeout', () => {
     await t.player.destroy();
   });
 });
+
+describe('a live quality change on a link that has just slowed down', () => {
+  const ABSOLUTE_START = 'AbsoluteStart';
+  const videoNames = (t: Awaited<ReturnType<typeof boot>>): string[] => [...(t.player as any).activeSubscriptions.values()]
+    .filter((s: any) => s.mediaType === 'video').map((s: any) => s.trackName);
+
+  async function change(to: string, action: 'downshift' | 'upshift') {
+    const t = await boot(LADDER);
+    const old = await t.ok('hi');
+    await t.player.selectVideoTrack(to, 'bandwidth', action);
+    await t.ok(to);
+    return { ...t, old };
+  }
+
+  it('a step down drops the old track once a group has passed with nothing of the new one', async () => {
+    const t = await change('lo', 'downshift');
+    // 4 Mbps of which 1.2 arrive.
+    vi.spyOn(t.player as any, 'videoEmergencyKbps').mockReturnValue(1_200);
+    await tick(2_400);
+    expect(videoNames(t)).toEqual(['hi', 'lo']);
+    await tick(200);
+    expect(videoNames(t)).toEqual(['lo']);
+    expect(t.adapter.unsubscribe.mock.calls.map((c: unknown[]) => BigInt(c[0] as bigint))).toEqual([t.old]);
+    const switched = vi.fn();
+    t.player.on('quality_switched', switched);
+    (t.player as any).completePendingVideoSwitch();
+    expect(switched).toHaveBeenCalledTimes(1);
+    expect(t.adapter.unsubscribe).toHaveBeenCalledTimes(1);
+    await t.player.destroy();
+  });
+
+  it.each([['most of it still arrives', 3_000], ['its rate is not known yet', null]])(
+    'a step down keeps the old track while %s', async (_name, kbps) => {
+      const t = await change('lo', 'downshift');
+      vi.spyOn(t.player as any, 'videoEmergencyKbps').mockReturnValue(kbps);
+      await tick(5_000);
+      expect(videoNames(t)).toEqual(['hi', 'lo']);
+      await t.player.destroy();
+    });
+
+  it('keeps both while the new one is arriving, and always on a step up', async () => {
+    const down = await change('lo', 'downshift');
+    vi.spyOn(down.player as any, 'videoEmergencyKbps').mockReturnValue(1_200);
+    (down.player as any).switchStagingBuffer.push({});
+    await tick(2_600);
+    expect(videoNames(down)).toEqual(['hi', 'lo']);
+    (down.player as any).switchStagingBuffer = [];
+    await down.player.destroy();
+    const up = await change('mid', 'upshift');
+    await tick(2_600);
+    expect(videoNames(up)).toEqual(['hi', 'mid']);
+    await up.player.destroy();
+  });
+
+  it('a stall waits afresh for the group a change has just brought', async () => {
+    const t = await change('lo', 'downshift');
+    const p = t.player as any;
+    const recover = vi.fn();
+    p.parkStall(recover);
+    await tick(1_400);
+    p.completePendingVideoSwitch();
+    await tick(1_400);
+    expect(recover).not.toHaveBeenCalled();
+    await tick(200);
+    expect(recover).toHaveBeenCalledTimes(1);
+    await t.player.destroy();
+  });
+
+  it('a step down starts at the group after the one playing, so that none of it is missed', async () => {
+    const t = await boot(LADDER);
+    await t.ok('hi');
+    vi.spyOn((t.player as any).videoPipeline, 'currentGroupId', 'get').mockReturnValue(40n);
+    await t.player.selectVideoTrack('lo', 'bandwidth', 'downshift');
+    const options = t.adapter.subscribe.mock.calls.at(-1)![2] as any;
+    expect(options.subscriptionFilter).toEqual({ type: ABSOLUTE_START, startGroup: varint(41n), startObject: varint(0n) });
+    await t.player.destroy();
+  });
+
+  it('a step up with nothing yet is given up when the playing quality falls behind', async () => {
+    const t = await change('mid', 'upshift');
+    const p = t.player as any;
+    p.bufferAbrController ??= { currentTrack: undefined, evaluate: () => ({ action: 'hold' }), lowThresholdUs: 0, highThresholdUs: 0 };
+    p.videoLagTrack = 'hi';
+    const congested = vi.spyOn(p.videoDeliveryLag, 'isCongested').mockReturnValue(false);
+    p.checkBandwidthAdaptation();
+    expect(p.pendingVideoSwitch).not.toBeNull();
+    congested.mockReturnValue(true);
+    p.checkBandwidthAdaptation();
+    expect(p.pendingVideoSwitch?.newTrackName).not.toBe('mid');
+    await t.player.destroy();
+  });
+});

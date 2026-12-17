@@ -333,6 +333,7 @@ export class CommandDispatcher {
           this.videoDecoder?.configure(
             cmd.config, this.videoCodec, this.videoWidth, this.videoHeight,
           );
+          this.videoQueuePressureHigh = false; // a fresh decoder
         } else {
           this.audioDecoder?.configure(
             cmd.config, this.audioCodec, this.audioSampleRate, this.audioChannels,

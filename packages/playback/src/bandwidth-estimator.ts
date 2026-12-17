@@ -92,6 +92,11 @@ export class BandwidthEstimator {
         if (this.bursts.length > BandwidthEstimator.BURST_MAX_SAMPLES) this.bursts.shift();
     }
 
+    /** Drop the link-rate samples: the link has changed. */
+    forgetBursts(): void {
+        this.bursts.length = 0;
+    }
+
     /** Lower median link rate over recent large objects in kbps; 0 without enough samples. */
     getBurstKbps(nowUs: number): number {
         while (this.bursts.length > 0 && nowUs - this.bursts[0]!.atUs > BandwidthEstimator.BURST_WINDOW_US) {
