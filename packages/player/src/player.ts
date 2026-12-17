@@ -2616,7 +2616,7 @@ export class MoqtPlayer {
 
   /**
    * After a migration, subscribe the new session to the tracks the old one
-   * played, or to the current selection where none played.
+   * played, or to the current selection where none played or they are gone.
    */
   private resumeMigratedMedia(selected: SelectedTracks): void {
     if (this.holdWhileHidden()) {
@@ -2636,9 +2636,35 @@ export class MoqtPlayer {
       if (name === undefined) continue;
       if (mediaType === 'video') this.qualityController?.commitVideoTrack(name);
       else this.qualityController?.commitAudioTrack(name);
+      if (name !== kept) this.pointCmafAt(mediaType, name);
       this.replaceSubscription(name, 'migration', () => this.scheduleResubscribe(name, 'migration'));
     }
     this.syncBufferAbrController();
+  }
+
+  /**
+   * Have the CMAF path take `trackName` up without a switch: the assembler drops
+   * other tracks' objects, and the SourceBuffer needs this one's init.
+   */
+  private pointCmafAt(mediaType: 'video' | 'audio', trackName: string): void {
+    const track = this._catalogState?.tracks.find((t: CatalogTrack) => t.name === trackName);
+    if (!this.cmafInitialized || !track || !isMsePackaging(mediaTrackPackaging(track.packaging))) return;
+    this.cmafAssembler?.selectTrack?.(mediaType, trackName);
+    let init: Uint8Array | undefined;
+    try {
+      init = this.decodeResolvedInlineInitData(track)
+        ?? (track.initTrack ? this.initSegmentByTrack.get(track.initTrack) : undefined);
+    } catch (err) {
+      this.log.warn('[CMAF] "%s": %s', trackName, err instanceof Error ? err.message : String(err));
+    }
+    if (!init) return;
+    const codec = track.codec ?? '';
+    this.cmafAssembler?.setInitSegment?.(mediaType, init);
+    if (this.cmafPendingInit?.[mediaType]) this.cmafPendingInit[mediaType] = { codec, bytes: init };
+    if (mediaType === 'video') this.currentVideoCodec = codec;
+    this.mediaSource?.changeType?.(mediaType, codec, init).catch((err: unknown) => {
+      this.log.warn('[CMAF] init of "%s" refused: %s', trackName, err instanceof Error ? err.message : String(err));
+    });
   }
 
   /**
@@ -5372,7 +5398,12 @@ export class MoqtPlayer {
     // them once the new session's catalog arrives.
     this.endBridge();
     this.startBridge();
-    this.migratedMedia = this.retireSessionMedia();
+    // A relay that ends the tracks before it closes leaves none active: take the last ones played.
+    const playing = this.retireSessionMedia();
+    this.migratedMedia = {
+      video: playing.video ?? this.qualityController?.currentVideoTrack?.name,
+      audio: playing.audio ?? this.qualityController?.currentAudioTrack?.name,
+    };
     this.connection = newConnection;
     if (this.subscriptionManager) this.subscriptionManager.draftVersion = newConnection.draftVersion;
     void this.followNamespace(newConnection);
