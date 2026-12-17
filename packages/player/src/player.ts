@@ -156,6 +156,8 @@ const TICK_INTERVAL_US = TICK_INTERVAL_MS * 1_000;
 /** PUBLISH_DONE resubscribe backoff: the first retry is immediate, then doubles to the cap. */
 const PUBLISH_DONE_RETRY_BASE_MS = 1_000;
 const PUBLISH_DONE_RETRY_MAX_MS = 30_000;
+/** Cap after "too far behind": the track is fine and only the link is slow, so waiting only blanks the picture. */
+const TOO_FAR_BEHIND_RETRY_MAX_MS = 2_000;
 /** A subscription that lived this long before ending starts the backoff over. */
 const PUBLISH_DONE_RETRY_RESET_MS = 60_000;
 /** Poll cadence for a retry parked while the document is hidden. */
@@ -431,6 +433,8 @@ interface MigrationTxn {
   /** The candidate catalog subscription's terminal drain completed BEFORE
    *  commit: replayed after the staged events flush (never lost). */
   catalogDrainPending?: boolean;
+  /** Why the session being replaced closed meanwhile: a failed handoff then reconnects. */
+  sourceClosed?: string;
 }
 
 // ─── MoqtPlayer ──────────────────────────────────────────────────────
@@ -923,6 +927,8 @@ export class MoqtPlayer {
   private recoveryAttempted = false;
   /** The session that sent GOAWAY: it plays on until its replacement takes over, and takes no new requests. */
   private drainingConn: MoqtConnection | null = null;
+  /** The next try at leaving the draining session, after a failed one. */
+  private goawayRetry: ReturnType<typeof setTimeout> | null = null;
   /** The draining session's media, until the replacement delivers the same tracks. */
   private bridge: { readonly conn: MoqtConnection; readonly media: SessionBridge } | null = null;
   /** How long the old session's last group may trail the new session's first. */
@@ -5239,6 +5245,7 @@ export class MoqtPlayer {
       // The old session was never disturbed and is still current — a GOAWAY it
       // sent while this (failed) handoff held the slot can now be acted on.
       this.processPendingGoaway();
+      if (txn.sourceClosed !== undefined) this.scheduleReconnect(txn.sourceClosed);
       throw err;
     }
 
@@ -5582,7 +5589,7 @@ export class MoqtPlayer {
    * attempted — so a queued/aborted GOAWAY leaks nothing. Failures are surfaced
    * through the error channel rather than left as an unhandled rejection.
    */
-  private startGoawayMigration(uri: string): void {
+  private startGoawayMigration(uri: string, attempt = 1): void {
     if (this._destroyed || this.isTerminalState() || !this.config.createConnection) return;
     // The URI is peer-controlled text — validate BEFORE creating any candidate
     // connection or transport. A non-empty invalid URI must not silently fall
@@ -5598,14 +5605,45 @@ export class MoqtPlayer {
       return;
     }
     this.movedToUrl = uri === this.config.url ? null : uri;
+    const source = this.connection;
     const newConnection = this.config.createConnection();
     this.migrateToUrl(newConnection, uri).catch((err) => {
-      this.emitError(createPlayerError(
-        'degraded', 'connection', PlayerErrorCode.CONNECTION_LOST,
-        `Automatic GOAWAY migration failed: ${err instanceof Error ? err.message : String(err)}`,
-        defined({ cause: err instanceof Error ? err : undefined }),
-      ));
+      this.retryGoawayMigration(uri, attempt + 1, source);
+      const cause = err instanceof Error ? err.message : String(err);
+      if (attempt === 1) {
+        this.emitError(createPlayerError(
+          'degraded', 'connection', PlayerErrorCode.CONNECTION_LOST,
+          `Automatic GOAWAY migration failed: ${cause}`,
+          defined({ cause: err instanceof Error ? err : undefined }),
+        ));
+      } else {
+        this.log.warn('GOAWAY migration attempt %d failed: %s', attempt, cause);
+      }
     });
+  }
+
+  /**
+   * Try again to leave a draining session that is still open: it takes no new
+   * requests, and a relay that cancels its drain never closes it. Once it
+   * closes, the reconnect takes over.
+   */
+  private retryGoawayMigration(uri: string, attempt: number, source: MoqtConnection | null): void {
+    if (source === null || source !== this.connection || source !== this.drainingConn
+        || this._destroyed || this.isTerminalState() || this.reconnect !== null) return;
+    const delays = MoqtPlayer.RECONNECT_DELAYS_MS;
+    this.clearGoawayRetry();
+    this.goawayRetry = setTimeout(() => {
+      this.goawayRetry = null;
+      if (source !== this.connection || this.reconnect !== null) return;
+      // The application's own migration is under way: wait for how it ends.
+      if (this.currentMigration) this.retryGoawayMigration(uri, attempt, source);
+      else this.startGoawayMigration(uri, attempt);
+    }, delays[Math.min(attempt, delays.length) - 1]!);
+  }
+
+  private clearGoawayRetry(): void {
+    if (this.goawayRetry !== null) clearTimeout(this.goawayRetry);
+    this.goawayRetry = null;
   }
 
   /**
@@ -8071,6 +8109,7 @@ export class MoqtPlayer {
     this.stopAnalytics();
     if (this.reconnect?.timer) clearTimeout(this.reconnect.timer);
     this.reconnect = null;
+    this.clearGoawayRetry();
     this.follower.destroy();
     this.clearStallPark();
     this.clearRaiseHold();
@@ -8551,8 +8590,12 @@ export class MoqtPlayer {
           error,
           reason,
         }));
-        this.scheduleReconnect(reason
-          ?? (error !== undefined ? `code 0x${error.toString(16)}` : 'clean close'));
+        const closeReason = reason ?? (error !== undefined ? `code 0x${error.toString(16)}` : 'clean close');
+        this.clearGoawayRetry();
+        if (this.currentMigration && this.currentMigration.conn !== conn) {
+          this.currentMigration.sourceClosed = closeReason;
+        }
+        this.scheduleReconnect(closeReason);
       },
 
       onError: (error) => {
@@ -12056,7 +12099,8 @@ export class MoqtPlayer {
       ? Math.min(REFUSED_RETRY_BASE_MS * 2 ** retry.attempts, REFUSED_RETRY_MAX_MS)
       : retry.attempts === 0
         ? spread
-        : Math.min(PUBLISH_DONE_RETRY_BASE_MS * 2 ** (retry.attempts - 1), PUBLISH_DONE_RETRY_MAX_MS);
+        : Math.min(PUBLISH_DONE_RETRY_BASE_MS * 2 ** (retry.attempts - 1),
+          cause === 'too_far_behind' ? TOO_FAR_BEHIND_RETRY_MAX_MS : PUBLISH_DONE_RETRY_MAX_MS);
     retry.attempts++;
     const state = retry;
     const conn = this.connection;
