@@ -1146,7 +1146,15 @@ export class MoqtPlayer {
    */
   private readonly activeSubscriptions = new Map<
     bigint,
-    { trackName: string; mediaType: 'video' | 'audio' | 'mediatimeline' | 'eventtimeline'; trackAlias: bigint | null }
+    {
+      trackName: string;
+      mediaType: 'video' | 'audio' | 'mediatimeline' | 'eventtimeline';
+      trackAlias: bigint | null;
+      /** DYNAMIC_GROUPS = 1 on the track (draft-22 §10.6). */
+      dynamicGroups?: true;
+      /** Largest Group ID received; kept only for dynamic-group video. */
+      largestGroup?: bigint;
+    }
   >();
 
   /**
@@ -2345,6 +2353,7 @@ export class MoqtPlayer {
       this.recordDeliverySpans(obj);
       if (mediaType === 'video' || mediaType === 'audio') {
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
+        if (this.resumeAsks.size > 0) this.askPastCurrentGroup(obj);
       }
       if (mediaType === 'video' && bytes > 0) this.observeVideoPayload(trackName, bytes);
     } else {
@@ -4048,6 +4057,7 @@ export class MoqtPlayer {
         this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
         this.recordDeliverySpans(obj);
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
+        if (this.resumeAsks.size > 0) this.askPastCurrentGroup(obj);
         if (mediaType === 'video' && bytes > 0) this.observeVideoPayload(trackName, bytes);
       } else {
         this._stats.recordGapObject();
@@ -4120,6 +4130,7 @@ export class MoqtPlayer {
         this.recordDeliverySpans(obj);
         if (mediaType === 'video' || mediaType === 'audio') {
           this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
+          if (this.resumeAsks.size > 0) this.askPastCurrentGroup(obj);
         }
         if (mediaType === 'video' && bytes > 0) this.observeVideoPayload(trackName, bytes);
       } else {
@@ -4775,6 +4786,38 @@ export class MoqtPlayer {
     this.mediaRefusals.delete(trackName);
   }
 
+  /** Largest Group ID received on a dynamic-group video subscription (draft-22 §9.20.19). */
+  private noteVideoGroup(alias: bigint, groupId: bigint): void {
+    for (const sub of this.activeSubscriptions.values()) {
+      if (sub.trackAlias !== alias) continue;
+      if (sub.dynamicGroups && (sub.largestGroup === undefined || groupId > sub.largestGroup)) {
+        sub.largestGroup = groupId;
+      }
+      return;
+    }
+  }
+
+  /** Resumes that asked for a new group, by track alias, until one starts or {@link askPastCurrentGroup} asks again. */
+  private readonly resumeAsks = new Map<bigint, { requestId: bigint; value: bigint }>();
+
+  /**
+   * A relay drops a resume's NEW_GROUP_REQUEST when its group moved on during the
+   * pause (draft-22 §9.20.19). Where delivery resumes inside such a group, ask for
+   * the one after it.
+   */
+  private askPastCurrentGroup(obj: MoqtObject): void {
+    const alias = BigInt(obj.trackAlias);
+    const ask = this.resumeAsks.get(alias);
+    const group = BigInt(obj.groupId);
+    if (!ask || group < ask.value) return;
+    this.resumeAsks.delete(alias);
+    if (BigInt(obj.objectId) === 0n || !this.connection) return;
+    this.connection.requestUpdate(varint(ask.requestId), { newGroupRequest: group + 1n }).catch((err: unknown) => {
+      this.log.warn('REQUEST_UPDATE for a new group failed for reqId=%s: %s', ask.requestId,
+        err instanceof Error ? err.message : String(err));
+    });
+  }
+
   /** A relay skips a subscriber ahead by resetting a group's stream and resuming at a newer group. */
   private noteGroupSequence(mediaType: 'video' | 'audio', trackName: string, alias: bigint, groupId: bigint): void {
     const abandoned = this.abandonedMediaGroup.get(alias);
@@ -4892,9 +4935,11 @@ export class MoqtPlayer {
    * Start playback — begin ticking pipelines.
    *
    * If resuming from paused, sends REQUEST_UPDATE forward:1 to resume
-   * object delivery at the source.
+   * object delivery at the source; on video with DYNAMIC_GROUPS = 1 it also
+   * carries NEW_GROUP_REQUEST so the publisher starts a new group.
    * @see draft-ietf-moq-transport-16 §9.11 (REQUEST_UPDATE)
    * @see draft-ietf-moq-transport-16 §9.2.2.8 (FORWARD parameter)
+   * @see draft-ietf-moq-transport-22 §9.20.19 (NEW_GROUP_REQUEST)
    */
   play(): void {
     this.log.info('play()');
@@ -5048,15 +5093,25 @@ export class MoqtPlayer {
    */
   private sendForwardUpdate(forward: 0 | 1): void {
     if (!this.connection) return;
-    for (const [requestId] of this.activeSubscriptions) {
-      if (this.isSubscriptionEstablished(requestId)) this.requestForward(requestId, forward);
+    this.resumeAsks.clear();
+    for (const [requestId, sub] of this.activeSubscriptions) {
+      if (!this.isSubscriptionEstablished(requestId)) continue;
+      // Resume asks dynamic-group video for a new group, so the next keyframe
+      // need not wait out the current group (draft-22 §9.20.19, §10.6).
+      const newGroupRequest = forward === 1 && sub.mediaType === 'video' && sub.dynamicGroups
+        ? (sub.largestGroup ?? -1n) + 1n : undefined;
+      if (newGroupRequest !== undefined && sub.trackAlias !== null) {
+        this.resumeAsks.set(sub.trackAlias, { requestId, value: newGroupRequest });
+      }
+      this.requestForward(requestId, forward, newGroupRequest);
     }
   }
 
   /** REQUEST_UPDATE with FORWARD for one subscription; a failure is reported, not thrown. */
-  private requestForward(requestId: bigint, forward: 0 | 1): void {
+  private requestForward(requestId: bigint, forward: 0 | 1, newGroupRequest?: bigint): void {
     if (!this.connection) return;
-    this.connection.requestUpdate(varint(requestId), { forward }).catch((err: unknown) => {
+    const options = newGroupRequest === undefined ? { forward } : { forward, newGroupRequest };
+    this.connection.requestUpdate(varint(requestId), options).catch((err: unknown) => {
       const cause = err instanceof Error ? err : new Error(String(err));
       this.log.warn('REQUEST_UPDATE forward:%d failed for reqId=%s: %s', forward, requestId, cause.message);
       this.emitError(createPlayerError(
@@ -9104,6 +9159,7 @@ export class MoqtPlayer {
           // means no state is retained for it.
           const confirmed = this.subscriptionManager?.getMediaType(alias);
           if (confirmed !== 'video') return;
+          this.noteVideoGroup(alias, BigInt(sub.groupId));
           subgroupLifecycle.set(streamId, {
             groupId: sub.groupId,
             endOfGroup: sub.isEndOfGroup,
@@ -9220,6 +9276,7 @@ export class MoqtPlayer {
         const datagramMedia = this.subscriptionManager?.getMediaType(alias);
         if ((datagramMedia === undefined && !bridged) || !this.subscriptionManager) return;
         if (datagramMedia === 'audio' || datagramMedia === 'video') this._datagramObjects[datagramMedia]++;
+        if (datagramMedia === 'video' && !bridged) this.noteVideoGroup(alias, BigInt(datagram.groupId));
         if (datagramMedia === 'audio' && datagram.status === undefined && !bridged) {
           this.noteAudioDatagram(alias, BigInt(datagram.groupId), BigInt(datagram.objectId));
         }
