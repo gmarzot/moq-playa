@@ -28,6 +28,33 @@ function frame(opts: { displayWidth?: number; displayHeight?: number;
 
 const clock = { now: () => 0 };
 
+describe('CanvasRenderer queue order', () => {
+  const at = (timestamp: number, name: string) => ({ timestamp, name, close: vi.fn() });
+
+  it('draws the frames of two decoders in order, the newer copy of a timestamp once', () => {
+    const { drawImage, el } = stubCanvas();
+    const renderer = new CanvasRenderer(el, { clock });
+    const old = [0, 33, 66, 100].map((t) => at(t, `old${t}`));
+    for (const f of [old[0]!, old[2]!, old[3]!]) renderer.enqueue(f, f.timestamp);
+    // The new decoder starts inside what is queued; the old one ends late.
+    for (const f of [at(66, 'new66'), at(100, 'new100'), at(133, 'new133')]) renderer.enqueue(f, f.timestamp);
+    renderer.enqueue(old[1]!, 33);
+
+    expect(old[2]!.close).toHaveBeenCalledOnce();
+    expect(old[3]!.close).toHaveBeenCalledOnce();
+    renderer.renderTick(200);
+    expect(drawImage.mock.calls.map((c) => c[0].name)).toEqual(['old0', 'old33', 'new66', 'new100', 'new133']);
+  });
+
+  it('keeps arrival order among frames due at the same time', () => {
+    const { drawImage, el } = stubCanvas();
+    const renderer = new CanvasRenderer(el, { clock });
+    for (const t of [0, 33, 66]) renderer.enqueue(at(t, `f${t}`), 5);
+    renderer.renderTick(10);
+    expect(drawImage.mock.calls.map((c) => c[0].name)).toEqual(['f0', 'f33', 'f66']);
+  });
+});
+
 /** Enqueue at render time 0 and present it. */
 function present(renderer: CanvasRenderer, f: unknown) {
   renderer.enqueue(f, 0);

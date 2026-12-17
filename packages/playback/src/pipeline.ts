@@ -263,6 +263,11 @@ export class PlaybackPipeline {
         return this.lastConsumedGroupId;
     }
 
+    /** Capture time (µs) of the last frame taken from the buffer; null before one and after a reset. */
+    get lastFrameUs(): bigint | null {
+        return this.lastCaptureUs;
+    }
+
     /** Interarrival jitter from capture timestamps (ms); null until measured or without adaptive tolerance. */
     get arrivalJitterMs(): number | null {
         const t = this.adaptiveTolerance;
@@ -449,15 +454,15 @@ export class PlaybackPipeline {
     /**
  * Reset for a track switch — clears jitter buffer (old-track objects
  * use the same groupIds as new-track per altGroup alignment), resets
- * gap detector and group tracking. Does NOT reset decoder state or
- * emit flush/reset commands — already-decoded frames in the renderer
- * queue play out naturally for seamless visual transition.
+ * gap detector and group tracking.
  *
  * @param firstGroupId The first group ID from the new track — sets
  *   lastConsumedGroupId to firstGroupId-1 so the gap detector doesn't
  *   see a gap and trigger skip_forward (which would reset sync).
+ * @param keepDecoded The new track goes on where the old one is: what is
+ *   decoded or in the decoder plays out. Otherwise the decoder is reset.
  */
-    resetForTrackSwitch(firstGroupId: bigint): void {
+    resetForTrackSwitch(firstGroupId: bigint, keepDecoded = false): void {
         // Clear the jitter buffer — old-track encoded objects must not
         // survive into the new decoder configuration. Without this,
         // stale P-frames from the old track drain under the new codec
@@ -483,7 +488,7 @@ export class PlaybackPipeline {
         // Force decoder back to NEEDS_KEYFRAME so partial-group deltas
         // from a mid-stream subscription are skipped, not decoded.
         const decision = this.decoderState.notifyGap();
-        this.emitFsmDecision(decision);
+        if (!keepDecoded) this.emitFsmDecision(decision);
     }
 
     /**
