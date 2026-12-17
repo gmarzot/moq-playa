@@ -127,6 +127,29 @@ function createPipeline(opts: {
 // ─── Tests ────────────────────────────────────────────────────────────
 
 describe('PlaybackPipeline', () => {
+    it.each([
+        ['keeps what is decoded when it continues the timeline', true],
+        ['resets the decoder otherwise', false],
+    ])('a track switch %s, and starts at the new keyframe', (_name, keepDecoded) => {
+        const clock = new MockClock();
+        const { pipeline, commands, sync } = createPipeline({ mediaType: 'video', clock });
+        sync.setAudioReference(0n);
+        pipeline.pushObject(makeData(4, 0), videoHeaders(0n, true, new Uint8Array([1])));
+        pipeline.pushObject(makeData(4, 1), videoHeaders(33_000n, false));
+        pipeline.tick();
+        commands.length = 0;
+
+        pipeline.resetForTrackSwitch(5n, keepDecoded);
+        pipeline.configure(new Uint8Array([1]));
+        pipeline.pushObject(makeData(4, 2), videoHeaders(66_000n, false));
+        pipeline.pushObject(makeData(5, 0), videoHeaders(100_000n, true));
+        pipeline.pushObject(makeData(5, 1), videoHeaders(133_000n, false));
+        pipeline.tick();
+        expect(commands.map(c => c.type === 'decode_video' ? c.chunk.timestamp : c.type)).toEqual([
+            ...(keepDecoded ? [] : ['reset']), 'configure', 100_000, 133_000,
+        ]);
+    });
+
     it.each(['video', 'audio'] as const)('preserves exact %s source time on the emitted decode command', (mediaType) => {
         const clock = new MockClock();
         const { pipeline, commands } = createPipeline({ mediaType, clock });

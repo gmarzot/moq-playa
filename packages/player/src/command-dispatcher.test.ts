@@ -605,6 +605,22 @@ describe('CommandDispatcher', () => {
       }
     });
 
+    it('a reconfigured video decoder reports its own pressure, not the old one\'s', () => {
+      const videoDecoder = createMockVideoDecoder();
+      const feedbacks: DecoderFeedback[] = [];
+      const dispatcher = new CommandDispatcher({ videoDecoder, onFeedback: (fb) => feedbacks.push(fb) });
+      const fill = () => {
+        (videoDecoder as any).queueDepth = 8;
+        dispatcher.dispatch({
+          type: 'decode_video', chunk: { type: 'key', timestamp: 0, data: new Uint8Array([0xFF]) }, renderTimeUs: 1000,
+        });
+      };
+      fill();
+      dispatcher.dispatch({ type: 'configure', mediaType: 'video', config: new Uint8Array([1]) });
+      fill();
+      expect(feedbacks.filter(f => f.type === 'queue_pressure')).toHaveLength(2);
+    });
+
     it('no spam when depth stays above high threshold', () => {
       const videoDecoder = createMockVideoDecoder();
       const feedbacks: DecoderFeedback[] = [];

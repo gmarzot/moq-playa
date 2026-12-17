@@ -133,6 +133,14 @@ const CATALOG_FILL = CURRENT_GROUP_FILL;
 
 /** Max time (ms) to wait for a keyframe during make-before-break switch. */
 const SWITCH_STAGING_TIMEOUT_MS = 3_000;
+
+/** A LOC track whose first frame is due within this of now continues the timeline playing. */
+const SWITCH_SAME_TIMELINE_US = 5_000_000;
+/** A LOC switch waits for the rest of the old group while more decoded picture than this is left to show. */
+const SWITCH_TAIL_MIN_AHEAD_MS = 150;
+/** Capture time between two frames past which some are missing. */
+const SWITCH_TAIL_HOLE_US = 100_000n;
+
 /**
  * How long a track switch waits for the new track's FIRST object before it is
  * abandoned (old track kept). The staging timeout only runs once objects
@@ -3581,8 +3589,14 @@ export class MoqtPlayer {
         ? BigInt(this.switchStagingBuffer[0]!.obj.groupId)
         : 0n);
 
+    // On the old track's timeline the A/V reference holds and what is decoded plays out.
+    const firstCaptureUs = (keyframeEntry ?? this.switchStagingBuffer[0])?.headers?.captureTimestamp;
+    const firstOffsetUs = firstCaptureUs !== undefined
+      ? this.syncController?.computeAudioRenderTime(firstCaptureUs)?.offsetUs : undefined;
+    const continues = firstOffsetUs !== undefined && Math.abs(firstOffsetUs) <= SWITCH_SAME_TIMELINE_US;
+
     // Reset pipeline jitter buffer for new track
-    this.videoPipeline?.resetForTrackSwitch(firstGroupId);
+    this.videoPipeline?.resetForTrackSwitch(firstGroupId, continues);
 
     // Reconfigure pipeline + decoder with new track's codec/initData.
     // The flush-before-reconfigure in WebCodecsVideoDecoder.configure()
@@ -3628,11 +3642,8 @@ export class MoqtPlayer {
 
     this.flushCmafStagedBuffer(sw);
 
-    // Re-anchor A/V sync from the new track's first frame. Without this,
-    // the sync controller keeps the old track's timing reference, and the
-    // keyframe wait gap (decoder in NEEDS_KEYFRAME, audio keeps playing)
-    // becomes a permanent A/V offset.
-    this.syncController?.reset();
+    // Another timeline: re-anchor A/V sync from the new track's first frame.
+    if (!continues) this.syncController?.reset();
 
     this.log.info('[SWITCH] complete (sync): "%s" → "%s" (LOC staged=%d, firstGroup=%s)',
       sw.oldTrackName, sw.newTrackName, staged.length, firstGroupId);
@@ -3773,6 +3784,22 @@ export class MoqtPlayer {
     this.switchStagingTimeout = null;
     if (this.switchNoDataTimeout !== null) clearTimeout(this.switchNoDataTimeout);
     this.switchNoDataTimeout = null;
+    this.switchAwaitsTail = false;
+  }
+
+  /** The new LOC track's keyframe is in; the switch waits for the rest of the old group. */
+  private switchAwaitsTail = false;
+
+  /** Whether frames of the old LOC track before the new one's keyframe are missing, with picture left to show meanwhile. */
+  private oldTrackOwesTail(): boolean {
+    const sw = this.pendingVideoSwitch;
+    if (!sw || this.switchInProgress) return false;
+    const startUs = this.switchStagingBuffer.find(s => s.keyframe)?.headers?.captureTimestamp;
+    const lastUs = this.videoPipeline?.lastFrameUs ?? null;
+    if (startUs === undefined || lastUs === null) return false;
+    const missingUs = startUs - lastUs;
+    return missingUs > SWITCH_TAIL_HOLE_US && missingUs < BigInt(SWITCH_SAME_TIMELINE_US)
+      && (this.commandDispatcher?.videoQueuedAheadMs ?? 0) > SWITCH_TAIL_MIN_AHEAD_MS;
   }
 
   // ─── Event API ──────────────────────────────────────────
@@ -3901,9 +3928,10 @@ export class MoqtPlayer {
           }, SWITCH_STAGING_TIMEOUT_MS);
         }
 
-        // Complete when a keyframe arrives
+        // Complete when a keyframe arrives and the old track has reached it
         if (keyframe) {
-          this.completePendingVideoSwitch();
+          this.switchAwaitsTail = this.oldTrackOwesTail();
+          if (!this.switchAwaitsTail) this.completePendingVideoSwitch();
         } else if (this.switchStagingBuffer.length >= SWITCH_STAGING_MAX_OBJECTS) {
           this.log.warn('[SWITCH] staging overflow (%d objects) — force-completing', SWITCH_STAGING_MAX_OBJECTS);
           this.completePendingVideoSwitch();
@@ -7695,6 +7723,7 @@ export class MoqtPlayer {
     // render times — without it, all frames render at clock.now() in a burst.
     this.audioPipeline?.tick();
     this.videoPipeline?.tick();
+    if (this.switchAwaitsTail && !this.oldTrackOwesTail()) this.completePendingVideoSwitch();
 
     this.moveOffRemovedVideoTrack();
     // Proactive quality adaptation: if estimated bandwidth is below

@@ -502,6 +502,14 @@ describe('WebCodecsVideoDecoder', () => {
     expect(createdDecoders).toHaveLength(2);
   });
 
+  it('flushes the old decoder when only the size changes: another rendition', () => {
+    const decoder = new WebCodecsVideoDecoder();
+    decoder.onFrame = vi.fn();
+    decoder.configure(buildAvccDescription(), 'avc1.640028', 1920, 1080);
+    decoder.configure(buildAvccDescription(), 'avc1.640028', 1280, 720);
+    expect(createdDecoders[0]!.flush).toHaveBeenCalledOnce();
+  });
+
   it('old decoder NOT closed synchronously — closed after flush resolves', async () => {
     const decoder = new WebCodecsVideoDecoder();
     decoder.onFrame = vi.fn();

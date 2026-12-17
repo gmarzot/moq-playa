@@ -140,7 +140,18 @@ export class CanvasRenderer implements VideoRendererLike {
       (frame as VideoFrame).close();
       return;
     }
-    this.queue.push({ frame: frame as VideoFrame, renderTimeUs });
+    // Around a quality change two decoders deliver: keep the queue in order, and
+    // let a frame replace the queued one of the same timestamp.
+    let at = this.queue.length;
+    while (at > 0 && this.queue[at - 1]!.renderTimeUs > renderTimeUs) at--;
+    const entry = { frame: frame as VideoFrame, renderTimeUs };
+    const twin = this.queue[at - 1];
+    if (twin && twin.frame.timestamp === entry.frame.timestamp) {
+      twin.frame.close();
+      this.queue[at - 1] = entry;
+    } else {
+      this.queue.splice(at, 0, entry);
+    }
   }
 
   /** Decoded video held for presentation: newest queued render time ahead of now, in ms. */
