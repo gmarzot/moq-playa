@@ -11601,9 +11601,25 @@ export class MoqtPlayer {
     if (this._destroyed || this.currentMigration) return false;
     if (!this.config.createConnection || !this.config.createTransport) return false;
     const state = this.stateMachine.state;
-    // While loading, only where a draining relay turned the player away.
+    // While loading, only where a draining relay turned the player away, or retryLoad() asked for it.
     return state === PlayerState.PLAYING || state === PlayerState.PAUSED
-      || (state === PlayerState.LOADING && this.connection !== null && this.connection === this.drainingConn);
+      || (state === PlayerState.LOADING && this.connection !== null
+        && (this.retriesLoad || this.connection === this.drainingConn));
+  }
+
+  private retriesLoad = false;
+
+  /**
+   * After a load() that got no session, e.g. from a relay that is draining or
+   * restarting: go on trying, as a reconnect does. False when there is nothing
+   * to retry.
+   */
+  retryLoad(reason: string): boolean {
+    if (this._destroyed || this.stateMachine.state !== PlayerState.LOADING) return false;
+    if (this.currentMigration || this.goawayRetry !== null) return true;
+    this.retriesLoad = true;
+    this.scheduleReconnect(reason);
+    return this.reconnect !== null;
   }
 
   private attemptReconnect(r: NonNullable<MoqtPlayer['reconnect']>): void {

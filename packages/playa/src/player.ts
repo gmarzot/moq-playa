@@ -429,6 +429,14 @@ export class Player {
   }
 
   /**
+   * After a load() that got no session: go on trying, as after a lost session
+   * (`session_reconnecting`). False when there is nothing to retry.
+   */
+  retryLoad(reason: string): boolean {
+    return this.engine.retryLoad(reason);
+  }
+
+  /**
    * Start playback. In 'auto' mode, creates AudioContext eagerly.
    * In 'gesture' mode, audio stays deferred until prepareAudio()/unmute().
    */
