@@ -214,7 +214,7 @@ export class BroadcastAttempt<TSession extends SessionLike = SessionLike> {
       throw err;
     }
     await this.releaseNetwork(this.networkMark, this.networkCallbackMark, mark, callbackMark);
-    return 'completed';
+    return this.cancelled ? 'cancelled' : 'completed';
   }
 
   /** Dispose network-side adoptions in [from, to), newest first. Each disposal

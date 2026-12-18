@@ -489,6 +489,22 @@ describe('BroadcastAttempt — moving to another session while one is up', () =>
     expect(a.disposed).toEqual(['session', 'connection', 'transport', 'encoders', 'capture']);
   });
 
+  it('Stop while the old session is being released reports cancelled', async () => {
+    const a = controllableAttempt();
+    await runToCompletion(a);
+    let releaseOld!: () => void;
+    (a.session.shutdown as any).mockImplementationOnce(() => new Promise<void>((r) => { releaseOld = r; }));
+    const move = a.attempt.moveSession();
+    await settle();
+    a.releaseTransport(); await settle();
+    a.releaseHandshake(); await settle();
+    a.releaseNamespace(); await settle();
+    const stop = a.attempt.cancel();
+    releaseOld();
+    await expect(move).resolves.toBe('cancelled');
+    await stop;
+  });
+
   it('Stop during a move releases both sessions', async () => {
     const a = controllableAttempt();
     await runToCompletion(a);
