@@ -46,6 +46,19 @@ describe('CanvasRenderer queue order', () => {
     expect(drawImage.mock.calls.map((c) => c[0].name)).toEqual(['old0', 'old33', 'new66', 'new100', 'new133']);
   });
 
+  it('a copy of a queued timestamp replaces it even when its render time differs', () => {
+    const { drawImage, el } = stubCanvas();
+    const renderer = new CanvasRenderer(el, { clock });
+    const old = [0, 33, 66].map((t) => at(t, `old${t}`));
+    for (const f of old) renderer.enqueue(f, f.timestamp);
+    // The new quality's copy of 33 is due later than the old one, after old66.
+    renderer.enqueue(at(33, 'new33'), 70);
+
+    expect(old[1]!.close).toHaveBeenCalledOnce();
+    renderer.renderTick(200);
+    expect(drawImage.mock.calls.map((c) => c[0].name)).toEqual(['old0', 'old66', 'new33']);
+  });
+
   it('keeps arrival order among frames due at the same time', () => {
     const { drawImage, el } = stubCanvas();
     const renderer = new CanvasRenderer(el, { clock });
