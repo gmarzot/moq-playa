@@ -11,7 +11,7 @@ import { parseLocmafTrackContext } from './track-context.js';
 import { NON_SYNC_FLAGS, SYNC_FLAGS, buildChunk, cencVideoInit, stypBox, videoInit } from '../test-support/cmaf.js';
 import { fullBox, isoBox, u32, u64 } from '../test-support/bytes.js';
 
-const video = parseLocmafTrackContext(videoInit());
+const video = parseLocmafTrackContext(videoInit(), '0.3');
 
 function sectionOf(fn: () => unknown): string {
     try {

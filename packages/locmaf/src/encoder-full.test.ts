@@ -14,7 +14,7 @@ import { ascii, concat, fullBox, u32, u64 } from '../test-support/bytes.js';
 import { zz } from '../test-support/locmaf.js';
 
 const encoder = new LocmafEncoder();
-const video = parseLocmafTrackContext(videoInit());
+const video = parseLocmafTrackContext(videoInit(), '0.3');
 
 function moof(object: LocmafObject) {
     if (object.kind !== 'moof') throw new Error(`expected a moof-carrying object, got ${object.kind}`);
