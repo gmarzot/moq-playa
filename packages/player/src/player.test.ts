@@ -13522,6 +13522,49 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
     expect(fatal[0]!.message).toMatch(/12 attempts/);
   });
 
+  it('tries a relay that said it is restarting every 0.5 s for 10 s, outside the limit, then backs off', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    const createTransport = vi.fn(async () => ({}) as any);
+    const { player } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
+    createTransport.mockRejectedValue(new Error('relay down'));
+    vi.useFakeTimers();
+    const reconnecting: number[] = [];
+    player.on('session_reconnecting', (e) => reconnecting.push(e.delayMs));
+    const tick = async (ms: number) => { nowUs += ms * 1000; await vi.advanceTimersByTimeAsync(ms); };
+
+    first._triggerGoawayNotice({ scope: 'session', newSessionUri: '' });
+    await tick(0);
+    const migrations = createTransport.mock.calls.length;
+    first._triggerClose(0x0, 'relay restarting');
+    for (let i = 0; i < 19; i++) await tick(500);
+    expect(createTransport.mock.calls.length - migrations).toBe(20);
+    expect(reconnecting).toEqual([0]);
+
+    await tick(500);
+    expect(reconnecting).toEqual([0, 1_000]);
+    await player.destroy();
+  });
+
+  it('a GOAWAY naming another relay leaves the reconnect backoff as it is', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    const createTransport = vi.fn(async () => ({}) as any);
+    const { player } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
+    createTransport.mockRejectedValue(new Error('relay down'));
+    vi.useFakeTimers();
+    const reconnecting: number[] = [];
+    player.on('session_reconnecting', (e) => reconnecting.push(e.delayMs));
+
+    first._triggerGoawayNotice({ scope: 'session', newSessionUri: 'https://new-relay.example.com/moq' });
+    await vi.advanceTimersByTimeAsync(0);
+    first._triggerClose(0x0, 'relay shutting down');
+    nowUs += 4_000_000;
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(reconnecting).toEqual([0, 1_000, 2_000, 4_000]);
+    await player.destroy();
+  });
+
   it('backs off between failed attempts and ends fatal after the last', async () => {
     const first = createMockAdapter();
     const createTransport = vi.fn(async () => ({}) as any);
@@ -14001,6 +14044,23 @@ describe('MoqtPlayer — video views (altGroups)', () => {
 
     expect((player as any).cmafVideoSynced).toBe(false);
     expect(clearPending).toHaveBeenCalledWith('video');
+    await player.destroy();
+  });
+
+  it('a migration resubscribe asks live video for a new group; audio and other causes do not', async () => {
+    const adapter = createMockAdapter();
+    const player = await loadWithCatalog(adapter, twoViewCatalog('loc'));
+    const calls = (adapter.subscribe as any).mock.calls;
+    const asked = (trackName: string, cause: string): unknown => {
+      const from = calls.length;
+      (player as any).replaceSubscription(trackName, cause);
+      const call = calls.slice(from).find((c: any) => new TextDecoder().decode(c[1]) === trackName);
+      return call?.[2]?.newGroupRequest;
+    };
+
+    expect(asked('video_main', 'migration')).toBe(0n);
+    expect(asked('audio', 'migration')).toBeUndefined();
+    expect(asked('video_main', 'publish_done')).toBeUndefined();
     await player.destroy();
   });
 
