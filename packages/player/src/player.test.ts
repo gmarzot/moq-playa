@@ -13461,6 +13461,67 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
     await player.destroy();
   });
 
+  it('goes on with the backoff when a reconnected session closes soon after, and starts over after 30 s', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    const { player, next } = await loaded(first, { playing: true, config: { clock: { now: () => nowUs } } });
+    const second = createMockAdapter();
+    const third = createMockAdapter();
+    next.push(second, third);
+    vi.useFakeTimers();
+    const reconnecting: Array<{ attempt: number; delayMs: number }> = [];
+    const migrated = vi.fn();
+    player.on('session_reconnecting', (e) => reconnecting.push({ attempt: e.attempt, delayMs: e.delayMs }));
+    player.on('session_migrated', migrated);
+
+    first._triggerClose(0x1, 'relay shutting down');
+    await vi.advanceTimersByTimeAsync(0);
+    await resolveConnect(second);
+    await vi.waitFor(() => expect(migrated).toHaveBeenCalledOnce());
+
+    // The relay closes the new session 2 s in: the next try waits.
+    nowUs += 2_000_000;
+    second._triggerClose(0x1, 'relay shutting down');
+    expect(reconnecting).toEqual([{ attempt: 1, delayMs: 0 }, { attempt: 2, delayMs: 1_000 }]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await resolveConnect(third);
+    await vi.waitFor(() => expect(migrated).toHaveBeenCalledTimes(2));
+
+    nowUs += 30_000_000;
+    third._triggerClose(0x1, 'relay restarted');
+    expect(reconnecting.at(-1)).toEqual({ attempt: 1, delayMs: 0 });
+    await player.destroy();
+  });
+
+  it('carried attempts set the delay but not the limit', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    const createTransport = vi.fn(async () => ({}) as any);
+    const { player, next } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
+    const second = createMockAdapter();
+    next.push(second);
+    vi.useFakeTimers();
+    const delays: number[] = [];
+    const fatal: PlayerError[] = [];
+    const migrated = vi.fn();
+    player.on('session_reconnecting', (e) => delays.push(e.delayMs));
+    player.on('session_migrated', migrated);
+    player.on('error', (e) => { if (e.error.severity === 'fatal') fatal.push(e.error); });
+
+    first._triggerClose(0x1, 'relay shutting down');
+    await vi.advanceTimersByTimeAsync(0);
+    await resolveConnect(second);
+    await vi.waitFor(() => expect(migrated).toHaveBeenCalledOnce());
+    createTransport.mockRejectedValue(new Error('relay down'));
+    nowUs += 2_000_000;
+    second._triggerClose(0x1, 'relay shutting down');
+    await vi.advanceTimersByTimeAsync(200_000);
+
+    expect(delays).toEqual([0, 1_000, 2_000, 4_000, 8_000, ...Array(8).fill(15_000)]);
+    expect(fatal).toHaveLength(1);
+    expect(fatal[0]!.message).toMatch(/12 attempts/);
+  });
+
   it('backs off between failed attempts and ends fatal after the last', async () => {
     const first = createMockAdapter();
     const createTransport = vi.fn(async () => ({}) as any);

@@ -897,9 +897,13 @@ export class MoqtPlayer {
   /** Reconnect after the current session closed during playback; null when none is pending. */
   private reconnect: {
     attempt: number;
+    /** Attempts carried from a reconnect whose session closed soon after: they set the delay, not the limit. */
+    readonly carried: number;
     timer: ReturnType<typeof setTimeout> | null;
     readonly closeReason: string;
   } | null = null;
+  /** The last reconnect that succeeded: a session that closes soon after goes on with its backoff. */
+  private reconnected: { attempt: number; atUs: number } | null = null;
   /** SUBSCRIBE_NAMESPACE following config.namespace on the current session. */
   private readonly follower = new NamespaceFollower({
     connection: () => this.connection,
@@ -919,6 +923,8 @@ export class MoqtPlayer {
   private static readonly RECONNECT_DELAYS_MS = [0, 1_000, 2_000, 4_000, 8_000, 15_000];
   /** Attempts before giving up: about two minutes with the delays above. */
   private static readonly RECONNECT_MAX_ATTEMPTS = 12;
+  /** A reconnected session that lasts this long starts the next reconnect's backoff over. */
+  private static readonly RECONNECT_STABLE_US = 30_000_000;
 
   private static readonly MAX_RECOVERY_PARKED_OBJECTS = 256;
   private static readonly MAX_RECOVERY_PARKED_BYTES = 4 * 1024 * 1024;
@@ -11595,13 +11601,19 @@ export class MoqtPlayer {
    */
   private scheduleReconnect(closeReason: string): void {
     if (!this.canReconnect()) return;
-    const r = this.reconnect ??= { attempt: 0, timer: null, closeReason };
+    if (this.reconnect === null) {
+      // A relay that accepts sessions and closes them at once is not redialled at once each time.
+      const last = this.reconnected;
+      const carried = last !== null && this.clock.now() - last.atUs < MoqtPlayer.RECONNECT_STABLE_US ? last.attempt : 0;
+      this.reconnect = { attempt: carried, carried, timer: null, closeReason };
+    }
+    const r = this.reconnect;
     if (r.timer !== null) return;
-    if (r.attempt >= MoqtPlayer.RECONNECT_MAX_ATTEMPTS) {
+    if (r.attempt - r.carried >= MoqtPlayer.RECONNECT_MAX_ATTEMPTS) {
       this.reconnect = null;
       this.emitError(createPlayerError(
         'fatal', 'connection', PlayerErrorCode.CONNECTION_LOST,
-        `Session closed (${r.closeReason}); reconnect gave up after ${r.attempt} attempts`,
+        `Session closed (${r.closeReason}); reconnect gave up after ${r.attempt - r.carried} attempts`,
       ));
       if (this.stateMachine.state !== PlayerState.ERROR) {
         this.transitionState(PlayerState.ERROR);
@@ -11656,7 +11668,11 @@ export class MoqtPlayer {
     const conn = this.config.createConnection!();
     const moved = r.attempt % 2 === 1 ? this.movedToUrl : null;
     (moved !== null ? this.migrateToUrl(conn, moved) : this.migrate(conn)).then(
-      () => { if (this.reconnect === r) this.reconnect = null; },
+      () => {
+        if (this.reconnect !== r) return;
+        this.reconnect = null;
+        this.reconnected = { attempt: r.attempt, atUs: this.clock.now() };
+      },
       (err: unknown) => {
         this.log.warn('Reconnect attempt %d failed: %s',
           r.attempt, err instanceof Error ? err.message : String(err));
