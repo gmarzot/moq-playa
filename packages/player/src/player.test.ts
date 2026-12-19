@@ -13539,10 +13539,30 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
     first._triggerClose(0x0, 'relay restarting');
     for (let i = 0; i < 19; i++) await tick(500);
     expect(createTransport.mock.calls.length - migrations).toBe(20);
-    expect(reconnecting).toEqual([0]);
+    expect(reconnecting).toEqual([0, 500]);
 
     await tick(500);
-    expect(reconnecting).toEqual([0, 1_000]);
+    expect(reconnecting).toEqual([0, 500, 1_000]);
+    await player.destroy();
+  });
+
+  it('fast tries after a restart still alternate between the relay moved to and the configured one', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    const createTransport = vi.fn(async (_url: string) => ({}) as any);
+    const { player } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
+    (player as any).movedToUrl = 'https://moved.example.com/moq';
+    createTransport.mockRejectedValue(new Error('relay down'));
+    vi.useFakeTimers();
+
+    first._triggerGoawayNotice({ scope: 'session', newSessionUri: '' });
+    await vi.advanceTimersByTimeAsync(0);
+    const from = createTransport.mock.calls.length;
+    first._triggerClose(0x0, 'relay restarting');
+    for (let i = 0; i < 4; i++) { nowUs += 500_000; await vi.advanceTimersByTimeAsync(500); }
+
+    const hosts = createTransport.mock.calls.slice(from).map((c) => new URL(String(c[0])).host);
+    expect(hosts).toEqual(['moved.example.com', 'relay.example.com', 'moved.example.com', 'relay.example.com', 'moved.example.com']);
     await player.destroy();
   });
 
