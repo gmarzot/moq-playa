@@ -547,7 +547,7 @@ async function main(): Promise<void> {
     ...engineConfig, ...startLatency,
   })
     .filter(([, v]) => v !== undefined)
-    .map(([k, v]) => `${k}=${String(v)}`)
+    .map(([k, v]) => `${k}=${typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v)}`)
     .join(' ');
   if (optionSummary) log(`Options: ${optionSummary}`);
 

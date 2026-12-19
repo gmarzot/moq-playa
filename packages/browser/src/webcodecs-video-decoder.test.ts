@@ -544,22 +544,35 @@ describe('WebCodecsVideoDecoder', () => {
     expect(oldDecoder.state).toBe('closed');
   });
 
-  it('same-codec reconfigure does NOT flush', () => {
-    /**
-     * Reconfigures with the same codec (e.g., updated SPS/PPS from LOC
-     * VideoConfig header on a keyframe) should NOT flush — it's the same
-     * track, just updated description bytes.
-     */
+  it('flushes the old decoder at another quality of equal codec and size; its frames still play', () => {
     const decoder = new WebCodecsVideoDecoder();
-    decoder.onFrame = vi.fn();
+    const onFrame = vi.fn();
+    decoder.onFrame = onFrame;
     decoder.configure(buildAvccDescription(), 'avc1.640028', 1920, 1080);
+    const old = createdDecoders[0] as unknown as { flush: ReturnType<typeof vi.fn>; output: (f: VideoFrame) => void };
 
-    const oldDecoder = createdDecoders[0]!;
-
-    // Same codec, different description
     decoder.configure(new Uint8Array([0x01, 0x42, 0xc0, 0x1f, 0xff]), 'avc1.640028', 1920, 1080);
+    expect(old.flush).toHaveBeenCalledOnce();
+    expect(createdDecoders).toHaveLength(2);
 
-    expect(oldDecoder.flush).not.toHaveBeenCalled();
+    const tail = { timestamp: 1000, close: vi.fn() } as unknown as VideoFrame;
+    old.output(tail);
+    expect(onFrame).toHaveBeenCalledWith(tail, 0, null);
+  });
+
+  it('reset() closes the decoder without flushing: its frames are dropped', () => {
+    const decoder = new WebCodecsVideoDecoder();
+    const onFrame = vi.fn();
+    decoder.onFrame = onFrame;
+    decoder.configure(buildAvccDescription(), 'avc1.640028', 1920, 1080);
+    const old = createdDecoders[0] as unknown as { flush: ReturnType<typeof vi.fn>; output: (f: VideoFrame) => void };
+
+    decoder.reset();
+    expect(old.flush).not.toHaveBeenCalled();
+    const stale = { timestamp: 1000, close: vi.fn() } as unknown as VideoFrame;
+    old.output(stale);
+    expect(onFrame).not.toHaveBeenCalled();
+    expect(stale.close).toHaveBeenCalledOnce();
   });
 
   // ─── Deterministic congestion sim tests ────────────────────────
