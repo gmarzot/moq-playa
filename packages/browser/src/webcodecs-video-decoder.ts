@@ -71,6 +71,8 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
   private decoder: VideoDecoder | null = null;
   private owner: DecoderOwner | null = null;
   private readonly owners = new Set<DecoderOwner>();
+  /** Predecessors flushing out after a reconfigure. */
+  private readonly drains = new Set<Promise<void>>();
   private destroyed = false;
   private lifecycleRevision = 0;
   private readonly preferSoftwareDecoder: boolean;
@@ -191,11 +193,11 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
       this.decoder = null; // prevent createDecoder() from closing it
       this.owner = null;
 
-      dyingDecoder.flush().then(() => {
-        this.retireOwner(dyingOwner);
-      }, () => {
-        this.retireOwner(dyingOwner);
-      });
+      const drain: Promise<void> = dyingDecoder.flush().then(
+        () => this.retireOwner(dyingOwner),
+        () => this.retireOwner(dyingOwner),
+      ).finally(() => this.drains.delete(drain));
+      this.drains.add(drain);
     }
 
     if (!this.createDecoder(revision)) return;
@@ -318,10 +320,11 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
     }
   }
 
-  /** Flush pending frames. Resolves when all pending frames are decoded. */
+  /** Flush pending frames. Resolves when all pending frames are decoded, a draining predecessor's too. */
   async flush(): Promise<void> {
-    if (!this.decoder || this.decoder.state !== 'configured') return;
-    await this.decoder.flush();
+    const pending = [...this.drains];
+    if (this.decoder && this.decoder.state === 'configured') pending.push(this.decoder.flush());
+    await Promise.all(pending);
   }
 
   /**

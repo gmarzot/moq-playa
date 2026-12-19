@@ -560,6 +560,24 @@ describe('WebCodecsVideoDecoder', () => {
     expect(onFrame).toHaveBeenCalledWith(tail, 0, null);
   });
 
+  it('flush() waits for a predecessor still draining after a reconfigure', async () => {
+    const decoder = new WebCodecsVideoDecoder();
+    decoder.onFrame = vi.fn();
+    decoder.configure(buildAvccDescription(), 'avc1.640028', 1920, 1080);
+    let drained!: () => void;
+    (createdDecoders[0] as unknown as { flush: ReturnType<typeof vi.fn> }).flush
+      .mockReturnValue(new Promise<void>((r) => { drained = r; }));
+    decoder.configure(buildAvccDescription(), 'avc1.640028', 1920, 1080);
+
+    let done = false;
+    const flushing = decoder.flush().then(() => { done = true; });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(done).toBe(false);
+    drained();
+    await flushing;
+    expect(done).toBe(true);
+  });
+
   it('reset() closes the decoder without flushing: its frames are dropped', () => {
     const decoder = new WebCodecsVideoDecoder();
     const onFrame = vi.fn();
