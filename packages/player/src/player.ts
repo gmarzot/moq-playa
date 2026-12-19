@@ -931,7 +931,7 @@ export class MoqtPlayer {
   private static readonly RESTART_RETRY_MS = 500;
   /** ...for this long. */
   private static readonly RESTART_RETRY_WINDOW_US = 10_000_000;
-  /** The session whose GOAWAY named its own relay, or none: that relay is restarting. */
+  /** The session whose GOAWAY named no other relay: that relay is restarting. */
   private restartingConn: MoqtConnection | null = null;
 
   private static readonly MAX_RECOVERY_PARKED_OBJECTS = 256;
