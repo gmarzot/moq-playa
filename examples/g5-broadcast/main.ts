@@ -1074,6 +1074,10 @@ const RECONNECT_DELAYS_MS = [0, 1_000, 2_000, 4_000, 8_000, 15_000];
 const RECONNECT_MAX_ATTEMPTS = 40;
 /** A session up this long resets the backoff. */
 const RECONNECT_STABLE_MS = 30_000;
+/** After a session whose GOAWAY named no other relay closes, that relay is tried this often... */
+const RESTART_RETRY_MS = 500;
+/** ...for this long, outside the attempt limit. */
+const RESTART_RETRY_WINDOW_MS = 10_000;
 
 async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
   claimNamespace();
@@ -1093,6 +1097,11 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
   let fps = 30;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectCount = 0;
+  /** Tries made: they alternate between the relay moved to and the page's own. */
+  let reconnectTries = 0;
+  /** The session whose GOAWAY named no other relay: that relay is restarting. */
+  let restartingConn: MoqtConnection | null = null;
+  let restartUntilMs = 0;
   let sessionUpSinceMs: number | null = null;
   /** Where the next session goes; null for the page's own relay. */
   let nextRelayUrl: string | null = null;
@@ -1243,10 +1252,21 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
   // with backoff, while capture and encoders keep running.
   function scheduleReconnect(): void {
     if (currentAttempt !== attempt || reconnectTimer !== null) return;
+    if (restartingConn !== null && connection === restartingConn) {
+      restartingConn = null;
+      restartUntilMs = Date.now() + RESTART_RETRY_WINDOW_MS;
+      log(`Relay restarting: trying it every ${RESTART_RETRY_MS / 1000} s for ${RESTART_RETRY_WINDOW_MS / 1000} s`);
+    }
     if (sessionUpSinceMs !== null && Date.now() - sessionUpSinceMs >= RECONNECT_STABLE_MS) {
       reconnectCount = 0;
+      reconnectTries = 0;
     }
     sessionUpSinceMs = null;
+    nsRequestId = null;
+    if (reconnectCount > 0 && Date.now() < restartUntilMs) {
+      reopenAfter(RESTART_RETRY_MS);
+      return;
+    }
     if (reconnectCount >= RECONNECT_MAX_ATTEMPTS) {
       setupBadgeState = { tone: 'bad', detail: `Session closed; reconnect gave up after ${reconnectCount} attempts` };
       log(`Reconnect gave up after ${reconnectCount} attempts.`);
@@ -1254,8 +1274,6 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       return;
     }
     reconnectCount++;
-    nextRelayUrl = movedToUrl !== null && reconnectCount % 2 === 1 ? movedToUrl : null;
-    nsRequestId = null;
     nsBadgeState = { tone: 'wait', detail: `Session lost; reconnect attempt ${reconnectCount}` };
     setupBadgeState = { tone: 'wait', detail: `Session closed; reconnect attempt ${reconnectCount}` };
     const delayMs = RECONNECT_DELAYS_MS[Math.min(reconnectCount, RECONNECT_DELAYS_MS.length) - 1]!;
@@ -1263,9 +1281,14 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
     log(delayMs > 0
       ? `Reconnecting (attempt ${reconnectCount} in ${delayMs / 1000}s)`
       : `Reconnecting (attempt ${reconnectCount})`);
+    reopenAfter(delayMs);
+  }
+
+  function reopenAfter(delayMs: number): void {
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       if (currentAttempt !== attempt) return;
+      nextRelayUrl = movedToUrl !== null && reconnectTries++ % 2 === 0 ? movedToUrl : null;
       reopening = true;
       attempt.reopen().then((result) => {
         reopening = false;
@@ -1290,11 +1313,12 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
    */
   function followGoaway(uri: string, from: MoqtConnection, tryNo: number): void {
     if (currentAttempt !== attempt || moving || reopening || reconnectTimer !== null) return;
-    if (!uri) {
-      log('GOAWAY without an address: publishing here until the relay closes the session');
+    const target = uri ? webTransportUri(uri) : '';
+    if (!target || target === webTransportUri(resolvedRelayUrl)) {
+      restartingConn = from;
+      log('GOAWAY names this relay: publishing here until it closes the session, then trying it again');
       return;
     }
-    const target = webTransportUri(uri);
     const invalid = invalidGoawayUriReason(target);
     if (invalid !== null) {
       log(`${invalid}; publishing here until the relay closes the session`);
