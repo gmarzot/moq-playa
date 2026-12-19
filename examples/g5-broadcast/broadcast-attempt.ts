@@ -191,12 +191,41 @@ export class BroadcastAttempt<TSession extends SessionLike = SessionLike> {
     }
   }
 
-  /** Dispose the network side's adoptions, newest first. Each disposal is
-   *  tracked, so a cancel() racing it still awaits the one in progress. */
-  private async releaseNetwork(): Promise<void> {
+  /**
+   * Move the network side to a new session while the current one stays up:
+   * open it, publish the namespace and wire publication to it, then release
+   * the old one. A failure releases the new side's partial resources and
+   * leaves the old session publishing.
+   */
+  async moveSession(): Promise<'completed' | 'cancelled'> {
+    if (this.cancelled || this.capture === null || this.encoders === null) return 'cancelled';
+    const mark = this.adopted.length;
+    const callbackMark = this.cancelCallbacks.length;
+    try {
+      const session = await this.deps.openSession(this.ctx);
+      this.ctx.throwIfCancelled();
+      await this.deps.publishNamespace(this.ctx, session);
+      this.ctx.throwIfCancelled();
+      this.deps.wirePublication(session, this.capture, this.encoders);
+      this.session = session;
+    } catch (err) {
+      if (this.cancelled || err instanceof AttemptCancelledError) return 'cancelled';
+      await this.releaseNetwork(mark, callbackMark);
+      throw err;
+    }
+    await this.releaseNetwork(this.networkMark, this.networkCallbackMark, mark, callbackMark);
+    return this.cancelled ? 'cancelled' : 'completed';
+  }
+
+  /** Dispose network-side adoptions in [from, to), newest first. Each disposal
+   *  is tracked, so a cancel() racing it still awaits the one in progress. */
+  private async releaseNetwork(
+    from = this.networkMark, callbackFrom = this.networkCallbackMark,
+    to = this.adopted.length, callbackTo = this.cancelCallbacks.length,
+  ): Promise<void> {
     // The old handshake's abort hooks have nothing left to abort.
-    this.cancelCallbacks.splice(this.networkCallbackMark);
-    const network = this.adopted.splice(this.networkMark);
+    this.cancelCallbacks.splice(callbackFrom, callbackTo - callbackFrom);
+    const network = this.adopted.splice(from, to - from);
     for (let i = network.length - 1; i >= 0; i--) {
       const entry = network[i]!;
       if (entry.disposed) continue;

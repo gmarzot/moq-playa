@@ -19,6 +19,7 @@ export type { SubscribeIntent, QualitySwitchIntent, SubscriptionStatus, VideoTra
 // ─── Capability Detection ─────────────────────────────────────────────
 
 export { checkSupport } from './support.js';
+export { invalidGoawayUriReason, webTransportUri } from './player-connect.js';
 export type { SupportReport } from './support.js';
 
 // ─── Events ──────────────────────────────────────────────────────────

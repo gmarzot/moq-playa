@@ -22,7 +22,7 @@ import type { BroadcastSessionConnection, CarriedCatalog, TrackStatus } from './
 import { BroadcastAttempt } from './broadcast-attempt.js';
 import type { AttemptResources } from './broadcast-attempt.js';
 import { buildCatalogPayload } from './catalog-publisher.js';
-import { AnalyticsSession, detectClient } from '@openmoq/player';
+import { AnalyticsSession, detectClient, invalidGoawayUriReason, webTransportUri } from '@openmoq/player';
 import {
   ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
   broadcasterRequest,
@@ -1094,6 +1094,28 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectCount = 0;
   let sessionUpSinceMs: number | null = null;
+  /** Where the next session goes; null for the page's own relay. */
+  let nextRelayUrl: string | null = null;
+  /** The relay a GOAWAY moved the broadcast to; reconnects alternate between it and the page's own. */
+  let movedToUrl: string | null = null;
+  let moving = false;
+  let reopening = false;
+  /** The session being left closed during the move, or the one moved to did. */
+  let closedDuringMove = false;
+  let replacementClosed = false;
+  let moveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A session is being set up; a GOAWAY on it waits in pendingGoaway until it is. */
+  let settling = true;
+  let pendingGoaway: { readonly uri: string; readonly conn: MoqtConnection } | null = null;
+  /** The session the namespace was announced on. */
+  let announcedOn: MoqtConnection | null = null;
+  /** The session set up (or failed to): act on a GOAWAY that came meanwhile. */
+  const settled = (): void => {
+    settling = false;
+    const goaway = pendingGoaway;
+    pendingGoaway = null;
+    if (goaway && goaway.conn === connection) followGoaway(goaway.uri, goaway.conn, 1);
+  };
   /** The catalog the current session serves; CMAF attaches its init segments later. */
   let sessionCatalog: BroadcastCatalogParams | null = null;
   /** The catalog group last published under this namespace; kept when the catalog is unchanged. */
@@ -1232,6 +1254,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       return;
     }
     reconnectCount++;
+    nextRelayUrl = movedToUrl !== null && reconnectCount % 2 === 1 ? movedToUrl : null;
     nsRequestId = null;
     nsBadgeState = { tone: 'wait', detail: `Session lost; reconnect attempt ${reconnectCount}` };
     setupBadgeState = { tone: 'wait', detail: `Session closed; reconnect attempt ${reconnectCount}` };
@@ -1243,15 +1266,80 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       if (currentAttempt !== attempt) return;
+      reopening = true;
       attempt.reopen().then((result) => {
+        reopening = false;
         if (result !== 'completed' || currentAttempt !== attempt) return;
         sessionUpSinceMs = Date.now();
         log('Session re-established.');
+        settled();
       }, (err: unknown) => {
+        reopening = false;
         log(`Reconnect failed: ${(err as Error)?.message ?? err}`);
+        pendingGoaway = null;
         scheduleReconnect();
       });
     }, delayMs);
+  }
+
+  /**
+   * The relay sent GOAWAY: publish at the address it names, the old session
+   * serving until the new one does. Without an address the relay closes the
+   * session in its own time, and the reconnect comes back to it. A failed move
+   * is tried again while the old session is open.
+   */
+  function followGoaway(uri: string, from: MoqtConnection, tryNo: number): void {
+    if (currentAttempt !== attempt || moving || reopening || reconnectTimer !== null) return;
+    if (!uri) {
+      log('GOAWAY without an address: publishing here until the relay closes the session');
+      return;
+    }
+    const target = webTransportUri(uri);
+    const invalid = invalidGoawayUriReason(target);
+    if (invalid !== null) {
+      log(`${invalid}; publishing here until the relay closes the session`);
+      return;
+    }
+    const prior = { connection, currentConnection, currentTransport, resolvedRelayUrl, nsRequestId };
+    moving = true;
+    closedDuringMove = false;
+    replacementClosed = false;
+    log(tryNo === 1 ? `GOAWAY: moving to ${target}` : `Moving to ${target} (try ${tryNo})`);
+    // openSession reads the address before its first await.
+    const reconnectUrl = nextRelayUrl;
+    nextRelayUrl = target;
+    const move = attempt.moveSession();
+    nextRelayUrl = reconnectUrl;
+    move.then((result) => {
+      moving = false;
+      if (result !== 'completed' || currentAttempt !== attempt) return;
+      movedToUrl = target;
+      sessionUpSinceMs = Date.now();
+      log(`Moved to ${target}.`);
+      if (replacementClosed) {
+        scheduleReconnect();
+        return;
+      }
+      settled();
+    }, (err: unknown) => {
+      moving = false;
+      settling = false;
+      pendingGoaway = null;
+      log(`Move to ${target} failed: ${(err as Error)?.message ?? err}`);
+      if (currentAttempt !== attempt) return;
+      ({ connection, currentConnection, currentTransport, resolvedRelayUrl, nsRequestId } = prior);
+      // Not announced here: a reconnect, which alternates with the page's own relay, does better than staying.
+      if (closedDuringMove || announcedOn !== from) {
+        closedDuringMove = false;
+        scheduleReconnect();
+        return;
+      }
+      const delayMs = RECONNECT_DELAYS_MS[Math.min(tryNo, RECONNECT_DELAYS_MS.length - 1)]!;
+      moveTimer = setTimeout(() => {
+        moveTimer = null;
+        if (connection === from) followGoaway(uri, from, tryNo + 1);
+      }, delayMs);
+    });
   }
 
   /** Give the encoder the bitrate the upload carries; logs when that leaves the chosen one and when it is back. */
@@ -1278,6 +1366,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // are released immediately, not after the session's bounded shutdown.
       ctx.onCancel(() => { try { cap.stop(); } catch { /* not started */ } });
       ctx.onCancel(() => { if (reconnectTimer !== null) clearTimeout(reconnectTimer); });
+      ctx.onCancel(() => { if (moveTimer !== null) clearTimeout(moveTimer); });
       capture = cap;
       cap.onCameraFallback = (camera, err) => {
         log(`Camera ${camera} not available (${err.name}); using the default camera`);
@@ -1374,7 +1463,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
     // behavior binds to the NEGOTIATED draft (connection.draftVersion after
     // connect), not the configured preference.
     openSession: async (ctx: AttemptResources) => {
-      const relayUrl = params.get('url') ?? DEFAULT_RELAY;
+      const relayUrl = nextRelayUrl ?? params.get('url') ?? DEFAULT_RELAY;
+      settling = true;
       ctx.throwIfCancelled();
       resolvedRelayUrl = relayUrl;
 
@@ -1394,6 +1484,12 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       ctx.throwIfCancelled();
       const conn = ctx.adopt(new MoqtConnection(broadcastDraft), (c) => c.close());
       connection = conn;
+      // Set before SETUP: a relay that sends new sessions on sends GOAWAY right after it.
+      conn.onGoawayNotice = (notice) => {
+        if (ctx.cancelled || notice.scope !== 'session' || connection !== conn) return;
+        if (settling) pendingGoaway = { uri: notice.newSessionUri, conn };
+        else followGoaway(notice.newSessionUri, conn, 1);
+      };
 
       conn.onError = (err) => {
         // A cancelled attempt's failures are its own teardown.
@@ -1538,12 +1634,25 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           liveSinceMs ??= Date.now();
         },
         // Only the CURRENT attempt's session may drive a reconnect.
-        onSessionClosed: () => { if (currentAttempt === attempt) scheduleReconnect(); },
+        onSessionClosed: () => {
+          if (currentAttempt !== attempt) return;
+          if (moveTimer !== null) clearTimeout(moveTimer);
+          moveTimer = null;
+          // The move under way either replaces this session or reconnects when it fails.
+          if (!moving) scheduleReconnect();
+          else if (connection === conn) replacementClosed = true;
+          else closedDuringMove = true;
+        },
       }), (sess) => sess.shutdown());
 
       // No await between connect resolution and these assignments — nothing
       // can be missed. Handlers reference only this attempt's session.
       conn.onClose = (error, reason) => {
+        if (connection !== conn) {
+          log(`Previous session closed: ${reason ?? 'clean'}`);
+          session.handleClose(error, reason);
+          return;
+        }
         log(`Session closed: error=${error ?? 'none'} reason=${reason ?? 'clean'}`);
         setupBadgeState = { tone: 'bad', detail: `Session closed: error=${error ?? 'none'} ${reason ?? ''}`.trim() };
         transport.closed.then((info: any) => {
@@ -1657,11 +1766,18 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       const nsBytes = namespace.split('/').map(p => enc.encode(p));
       log(`Sending PUBLISH_NAMESPACE for [${namespace}]...`);
       const nsConn = connection!;
+      // A relay that sends a new session on at once takes no PUBLISH_NAMESPACE: the move announces it there.
+      if (pendingGoaway?.conn === nsConn && pendingGoaway.uri
+          && invalidGoawayUriReason(webTransportUri(pendingGoaway.uri)) === null) {
+        log('GOAWAY before PUBLISH_NAMESPACE: announcing at the relay it names');
+        return;
+      }
       const nsRid = await nsConn.publishNamespace(nsBytes);
+      announcedOn = nsConn;
       let liveNsRid = nsRid;
       let nsRetryTimer: ReturnType<typeof setTimeout> | null = null;
       let nsRetired = false;
-      retryRefusedNamespace = (delayMs, why) => {
+      const retryHere = (delayMs: number, why: string): void => {
         const inSec = Math.ceil(delayMs / 1000);
         nsBadgeState = { tone: 'wait', detail: `PUBLISH_NAMESPACE refused: ${why}; retrying in ${inSec} s` };
         log(`PUBLISH_NAMESPACE refused: ${why}; retrying in ${inSec} s`);
@@ -1679,13 +1795,14 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           }).catch((err: unknown) => log(`PUBLISH_NAMESPACE retry: ${(err as Error)?.message ?? err}`));
         }, delayMs);
       };
+      retryRefusedNamespace = retryHere;
       // Disposed before the session (LIFO): Stop and reconnect end each
       // subscription with PUBLISH_DONE, then withdraw the namespace, so the
       // relay drops its state through the protocol instead of holding it for a
       // timeout. Bounded: a dead session must not stall Stop.
       ctx.adopt(nsRid, async () => {
         nsRetired = true;
-        retryRefusedNamespace = null;
+        if (retryRefusedNamespace === retryHere) retryRefusedNamespace = null;
         if (nsRetryTimer !== null) clearTimeout(nsRetryTimer);
         await session.endSubscriptions();
         await Promise.race([
@@ -1778,6 +1895,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
     const result = await attempt.run();
     if (result === 'cancelled') return; // superseded — the UI belongs to the replacement
     sessionUpSinceMs = Date.now();
+    settled();
   } catch (err) {
     // Only the CURRENT attempt's failure is the user's failure; a stale
     // attempt has already been quiet-cancelled inside run().

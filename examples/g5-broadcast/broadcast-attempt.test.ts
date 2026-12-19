@@ -453,3 +453,68 @@ describe('BroadcastAttempt — reopen after the session closed', () => {
     expect(a.encoders.destroyed).toBe(1);
   });
 });
+
+describe('BroadcastAttempt — moving to another session while one is up', () => {
+  it('opens, publishes and wires the new session first, then releases the old one', async () => {
+    const a = controllableAttempt();
+    await runToCompletion(a);
+    const move = a.attempt.moveSession();
+    await settle();
+    a.releaseTransport(); await settle();
+    a.releaseHandshake(); await settle();
+    expect(a.disposed).toEqual([]);
+    a.releaseNamespace();
+    await expect(move).resolves.toBe('completed');
+    expect(a.wirePublication).toHaveBeenCalledTimes(2);
+    expect(a.disposed).toEqual(['session', 'connection', 'transport']);
+
+    a.disposed.length = 0;
+    await a.attempt.cancel();
+    expect(a.disposed).toEqual(['session', 'connection', 'transport', 'encoders', 'capture']);
+  });
+
+  it('a failed move releases only what it opened and keeps the old session', async () => {
+    const a = controllableAttempt();
+    await runToCompletion(a);
+    const move = a.attempt.moveSession();
+    await settle();
+    a.releaseTransport(); await settle();
+    a.failHandshake(new Error('relay draining'));
+    await expect(move).rejects.toThrow('relay draining');
+    expect(a.disposed).toEqual(['connection', 'transport']);
+    expect(a.wirePublication).toHaveBeenCalledTimes(1);
+
+    a.disposed.length = 0;
+    await a.attempt.cancel();
+    expect(a.disposed).toEqual(['session', 'connection', 'transport', 'encoders', 'capture']);
+  });
+
+  it('Stop while the old session is being released reports cancelled', async () => {
+    const a = controllableAttempt();
+    await runToCompletion(a);
+    let releaseOld!: () => void;
+    (a.session.shutdown as any).mockImplementationOnce(() => new Promise<void>((r) => { releaseOld = r; }));
+    const move = a.attempt.moveSession();
+    await settle();
+    a.releaseTransport(); await settle();
+    a.releaseHandshake(); await settle();
+    a.releaseNamespace(); await settle();
+    const stop = a.attempt.cancel();
+    releaseOld();
+    await expect(move).resolves.toBe('cancelled');
+    await stop;
+  });
+
+  it('Stop during a move releases both sessions', async () => {
+    const a = controllableAttempt();
+    await runToCompletion(a);
+    const move = a.attempt.moveSession();
+    await settle();
+    a.releaseTransport(); await settle();
+    a.disposed.length = 0;
+    const stop = a.attempt.cancel();
+    await expect(move).resolves.toBe('cancelled');
+    await stop;
+    expect(a.disposed).toEqual(['connection', 'transport', 'session', 'connection', 'transport', 'encoders', 'capture']);
+  });
+});
