@@ -13522,6 +13522,105 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
     expect(fatal[0]!.message).toMatch(/12 attempts/);
   });
 
+  it('tries a relay that said it is restarting every 0.5 s for 10 s, outside the limit, then backs off', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    const createTransport = vi.fn(async () => ({}) as any);
+    const { player } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
+    createTransport.mockRejectedValue(new Error('relay down'));
+    vi.useFakeTimers();
+    const reconnecting: number[] = [];
+    player.on('session_reconnecting', (e) => reconnecting.push(e.delayMs));
+    const tick = async (ms: number) => { nowUs += ms * 1000; await vi.advanceTimersByTimeAsync(ms); };
+
+    first._triggerGoawayNotice({ scope: 'session', newSessionUri: '' });
+    await tick(0);
+    const migrations = createTransport.mock.calls.length;
+    first._triggerClose(0x0, 'relay restarting');
+    for (let i = 0; i < 19; i++) await tick(500);
+    expect(createTransport.mock.calls.length - migrations).toBe(20);
+    expect(reconnecting).toEqual([0, 500]);
+
+    await tick(500);
+    expect(reconnecting).toEqual([0, 500, 1_000]);
+    await player.destroy();
+  });
+
+  it('fast tries after a restart still alternate between the relay moved to and the configured one', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    const createTransport = vi.fn(async (_url: string) => ({}) as any);
+    const { player } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
+    (player as any).movedToUrl = 'https://moved.example.com/moq';
+    createTransport.mockRejectedValue(new Error('relay down'));
+    vi.useFakeTimers();
+
+    first._triggerGoawayNotice({ scope: 'session', newSessionUri: '' });
+    await vi.advanceTimersByTimeAsync(0);
+    const from = createTransport.mock.calls.length;
+    first._triggerClose(0x0, 'relay restarting');
+    for (let i = 0; i < 4; i++) { nowUs += 500_000; await vi.advanceTimersByTimeAsync(500); }
+
+    const hosts = createTransport.mock.calls.slice(from).map((c) => new URL(String(c[0])).host);
+    expect(hosts).toEqual(['moved.example.com', 'relay.example.com', 'moved.example.com', 'relay.example.com', 'moved.example.com']);
+    await player.destroy();
+  });
+
+  it('a GOAWAY naming this relay with its default port written out is a restart too', async () => {
+    const first = createMockAdapter();
+    const { player } = await loaded(first, { playing: true });
+    first._triggerGoawayNotice({ scope: 'session', newSessionUri: 'https://relay.example.com:443/moq' });
+    expect((player as any).restartingConn).toBe(first);
+    await player.destroy();
+  });
+
+  it('no fast tries for a relay that restarts again soon after the last reconnect', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    const createTransport = vi.fn(async () => ({}) as any);
+    const { player, next } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
+    const second = createMockAdapter();
+    next.push(second);
+    vi.useFakeTimers();
+    const reconnecting: number[] = [];
+    const migrated = vi.fn();
+    player.on('session_reconnecting', (e) => reconnecting.push(e.delayMs));
+    player.on('session_migrated', migrated);
+
+    first._triggerClose(0x1, 'relay restarted');
+    await vi.advanceTimersByTimeAsync(0);
+    await resolveConnect(second);
+    await vi.waitFor(() => expect(migrated).toHaveBeenCalledOnce());
+    createTransport.mockRejectedValue(new Error('relay down'));
+    nowUs += 5_000_000;
+    second._triggerGoawayNotice({ scope: 'session', newSessionUri: '' });
+    await vi.advanceTimersByTimeAsync(0);
+    second._triggerClose(0x0, 'relay restarting');
+    nowUs += 3_000_000;
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(reconnecting).toEqual([0, 1_000, 2_000, 4_000]);
+    await player.destroy();
+  });
+
+  it('a GOAWAY naming another relay leaves the reconnect backoff as it is', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    const createTransport = vi.fn(async () => ({}) as any);
+    const { player } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
+    createTransport.mockRejectedValue(new Error('relay down'));
+    vi.useFakeTimers();
+    const reconnecting: number[] = [];
+    player.on('session_reconnecting', (e) => reconnecting.push(e.delayMs));
+
+    first._triggerGoawayNotice({ scope: 'session', newSessionUri: 'https://new-relay.example.com/moq' });
+    await vi.advanceTimersByTimeAsync(0);
+    first._triggerClose(0x0, 'relay shutting down');
+    nowUs += 4_000_000;
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(reconnecting).toEqual([0, 1_000, 2_000, 4_000]);
+    await player.destroy();
+  });
+
   it('backs off between failed attempts and ends fatal after the last', async () => {
     const first = createMockAdapter();
     const createTransport = vi.fn(async () => ({}) as any);
@@ -14001,6 +14100,23 @@ describe('MoqtPlayer — video views (altGroups)', () => {
 
     expect((player as any).cmafVideoSynced).toBe(false);
     expect(clearPending).toHaveBeenCalledWith('video');
+    await player.destroy();
+  });
+
+  it('a migration resubscribe asks live video for a new group; audio and other causes do not', async () => {
+    const adapter = createMockAdapter();
+    const player = await loadWithCatalog(adapter, twoViewCatalog('loc'));
+    const calls = (adapter.subscribe as any).mock.calls;
+    const asked = (trackName: string, cause: string): unknown => {
+      const from = calls.length;
+      (player as any).replaceSubscription(trackName, cause);
+      const call = calls.slice(from).find((c: any) => new TextDecoder().decode(c[1]) === trackName);
+      return call?.[2]?.newGroupRequest;
+    };
+
+    expect(asked('video_main', 'migration')).toBe(0n);
+    expect(asked('audio', 'migration')).toBeUndefined();
+    expect(asked('video_main', 'publish_done')).toBeUndefined();
     await player.destroy();
   });
 

@@ -1084,7 +1084,7 @@ async function main(): Promise<void> {
   });
   player.on('session_reconnecting', ({ attempt, delayMs }) => {
     log(delayMs > 0
-      ? `Reconnecting (attempt ${attempt} in ${(delayMs / 1000).toFixed(0)}s)`
+      ? `Reconnecting (attempt ${attempt} in ${delayMs / 1000}s)`
       : `Reconnecting (attempt ${attempt})`);
     setupBadgeState = { tone: 'wait', detail: `No session; connection attempt ${attempt}` };
     rebaseSeqs(objSeq, { dropPending: true });
