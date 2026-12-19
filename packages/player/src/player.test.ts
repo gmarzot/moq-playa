@@ -13566,6 +13566,42 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
     await player.destroy();
   });
 
+  it('a GOAWAY naming this relay with its default port written out is a restart too', async () => {
+    const first = createMockAdapter();
+    const { player } = await loaded(first, { playing: true });
+    first._triggerGoawayNotice({ scope: 'session', newSessionUri: 'https://relay.example.com:443/moq' });
+    expect((player as any).restartingConn).toBe(first);
+    await player.destroy();
+  });
+
+  it('no fast tries for a relay that restarts again soon after the last reconnect', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    const createTransport = vi.fn(async () => ({}) as any);
+    const { player, next } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
+    const second = createMockAdapter();
+    next.push(second);
+    vi.useFakeTimers();
+    const reconnecting: number[] = [];
+    const migrated = vi.fn();
+    player.on('session_reconnecting', (e) => reconnecting.push(e.delayMs));
+    player.on('session_migrated', migrated);
+
+    first._triggerClose(0x1, 'relay restarted');
+    await vi.advanceTimersByTimeAsync(0);
+    await resolveConnect(second);
+    await vi.waitFor(() => expect(migrated).toHaveBeenCalledOnce());
+    createTransport.mockRejectedValue(new Error('relay down'));
+    nowUs += 5_000_000;
+    second._triggerGoawayNotice({ scope: 'session', newSessionUri: '' });
+    await vi.advanceTimersByTimeAsync(0);
+    second._triggerClose(0x0, 'relay restarting');
+    nowUs += 3_000_000;
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(reconnecting).toEqual([0, 1_000, 2_000, 4_000]);
+    await player.destroy();
+  });
+
   it('a GOAWAY naming another relay leaves the reconnect backoff as it is', async () => {
     let nowUs = 0;
     const first = createMockAdapter();

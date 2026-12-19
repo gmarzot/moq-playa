@@ -298,6 +298,15 @@ interface EndedSubscription { readonly trigger: ResubscribeTrigger; readonly rea
 /** Why a media track is re-subscribed. */
 type ResubscribeCause = 'too_far_behind' | 'publish_done' | 'liveness' | 'migration' | 'refused' | 'namespace_return';
 
+/** Two relay URLs name the same place once parsed (default port, case of the host). */
+function sameUrl(a: string, b: string): boolean {
+  try {
+    return new URL(a).href === new URL(b).href;
+  } catch {
+    return a === b;
+  }
+}
+
 function defaultMediaSubscriptionFilter(isLive: boolean) {
   if (isLive) {
     return { subscriptionFilter: { type: 'NextGroupStart' as const } };
@@ -5624,7 +5633,9 @@ export class MoqtPlayer {
       ));
       return;
     }
-    this.movedToUrl = uri === this.config.url ? null : uri;
+    // A GOAWAY back to the session's own relay leaves the remembered one in place.
+    const own = this.connection ? this.connUrls.get(this.connection) : undefined;
+    if (own === undefined || !sameUrl(uri, own)) this.movedToUrl = uri === this.config.url ? null : uri;
     const source = this.connection;
     const newConnection = this.config.createConnection();
     this.migrateToUrl(newConnection, uri).catch((err) => {
@@ -9343,7 +9354,7 @@ export class MoqtPlayer {
     }
     const current = this.connUrls.get(conn) ?? this.movedToUrl ?? this.config.url;
     const uri = webTransportUri(newSessionUri) || current;
-    this.restartingConn = uri === current ? conn : null;
+    this.restartingConn = sameUrl(uri, current) ? conn : null;
     if (this.currentMigration) {
       // A handoff is in flight (staged-event drain or old-session retirement
       // still holds the single-flight slot). Starting a migration now would be
@@ -11622,7 +11633,8 @@ export class MoqtPlayer {
       // A relay that accepts sessions and closes them at once is not redialled at once each time.
       const last = this.reconnected;
       const carried = last !== null && this.clock.now() - last.atUs < MoqtPlayer.RECONNECT_STABLE_US ? last.attempt : 0;
-      const restarting = this.connection !== null && this.connection === this.restartingConn;
+      // A relay that restarts again soon after the last reconnect gets the backoff, not fast tries.
+      const restarting = carried === 0 && this.connection !== null && this.connection === this.restartingConn;
       if (restarting) {
         this.log.info('Relay restarting: trying it every %d ms for %d s',
           MoqtPlayer.RESTART_RETRY_MS, MoqtPlayer.RESTART_RETRY_WINDOW_US / 1_000_000);
@@ -11647,26 +11659,26 @@ export class MoqtPlayer {
       return;
     }
     if (r.attempt > 0 && this.clock.now() < r.restartUntilUs) {
+      r.timer = setTimeout(() => {
+        r.timer = null;
+        this.attemptReconnect(r);
+      }, MoqtPlayer.RESTART_RETRY_MS);
       if (!r.restartAnnounced) {
         r.restartAnnounced = true;
         this.emitter.emit('session_reconnecting', {
           type: 'session_reconnecting', attempt: r.attempt, delayMs: MoqtPlayer.RESTART_RETRY_MS,
         });
       }
-      r.timer = setTimeout(() => {
-        r.timer = null;
-        this.attemptReconnect(r);
-      }, MoqtPlayer.RESTART_RETRY_MS);
       return;
     }
     r.attempt++;
     const delays = MoqtPlayer.RECONNECT_DELAYS_MS;
     const delayMs = delays[Math.min(r.attempt, delays.length) - 1]!;
-    this.emitter.emit('session_reconnecting', { type: 'session_reconnecting', attempt: r.attempt, delayMs });
     r.timer = setTimeout(() => {
       r.timer = null;
       this.attemptReconnect(r);
     }, delayMs);
+    this.emitter.emit('session_reconnecting', { type: 'session_reconnecting', attempt: r.attempt, delayMs });
   }
 
   /** Restart playback the browser suspended while the page was frozen or hidden. No-op unless playing. */
