@@ -152,7 +152,6 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
     if (this.destroyed) return;
     const revision = ++this.lifecycleRevision;
     const codecChanged = codec !== this.lastCodec;
-    const renditionChanged = codecChanged || width !== this.lastWidth || height !== this.lastHeight;
     this.lastCodec = codec;
     this.lastWidth = width;
     this.lastHeight = height;
@@ -181,12 +180,12 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
     this.recentObservedChunkSummaries.length = 0;
     this.recentSubmittedChunkSummaries.length = 0;
 
-    // Flush-before-reconfigure: when switching tracks (another codec or size),
-    // flush the old decoder to push pending decoded frames to the renderer
-    // before destroying it. The old decoder's output callback closure shares
-    // this.onFrame, so flushed frames reach the same renderer queue.
+    // Flush-before-reconfigure: frames already submitted come before the new
+    // configuration (another quality, even of equal codec and size), so the old
+    // decoder finishes them into the same renderer queue before it closes.
+    // reset() discards instead.
     // @see draft-ietf-moq-msf-00 §4.2 (seamless switch at group boundaries)
-    if (renditionChanged && this.decoder && this.decoder.state === 'configured') {
+    if (this.decoder && this.decoder.state === 'configured') {
       const dyingDecoder = this.decoder;
       const dyingOwner = this.owner!;
       this.decoder = null; // prevent createDecoder() from closing it

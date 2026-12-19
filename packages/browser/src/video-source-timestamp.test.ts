@@ -278,14 +278,23 @@ describe('decoded video source timestamp ownership', () => {
     decoder.destroy();
   });
 
+  // A reconfigure flushes; a native close comes from the bound on draining owners.
+  const drainingForever = (decoder: WebCodecsVideoDecoder, native: NativeDecoder) => {
+    native.flush.mockImplementation(() => new Promise(() => {}));
+    decoder.configure(new Uint8Array(), 'draining-codec');
+  };
+
   it.each(['flush', 'close'] as const)('cannot revive an owner destroyed during native %s', (operation) => {
     const { decoder, native } = setup();
     if (operation === 'flush') native.flush.mockImplementationOnce(() => {
       decoder.destroy();
       return Promise.resolve();
     });
-    else native.close.mockImplementationOnce(() => { native.state = 'closed'; decoder.destroy(); });
-    decoder.configure(new Uint8Array(), operation === 'flush' ? 'next-codec' : 'test-codec');
+    else {
+      drainingForever(decoder, native);
+      native.close.mockImplementationOnce(() => { native.state = 'closed'; decoder.destroy(); });
+    }
+    decoder.configure(new Uint8Array(), 'next-codec');
     expect((decoder as any).owner).toBeNull();
     expect((decoder as any).owners.size).toBe(0);
     expect(NativeDecoder.instances.every(owner => owner.state === 'closed')).toBe(true);
@@ -299,14 +308,17 @@ describe('decoded video source timestamp ownership', () => {
       successor = NativeDecoder.instances.at(-1)!;
     };
     if (operation === 'flush') native.flush.mockImplementationOnce(() => { replace(); return Promise.resolve(); });
-    else native.close.mockImplementationOnce(() => { native.state = 'closed'; replace(); });
-    decoder.configure(new Uint8Array(), operation === 'flush' ? 'next-codec' : 'test-codec');
+    else {
+      drainingForever(decoder, native);
+      native.close.mockImplementationOnce(() => { native.state = 'closed'; replace(); });
+    }
+    decoder.configure(new Uint8Array(), 'next-codec');
     expect((decoder as any).owner.decoder).toBe(successor);
     expect(successor.close).not.toHaveBeenCalled();
     decoder.destroy();
   });
 
-  it.each(['destroy', 'replace'] as const)('fences %s reentry during native construction', (operation) => {
+  it.each(['destroy', 'replace'] as const)('fences %s reentry during native construction', async (operation) => {
     const { decoder } = setup();
     let interrupted!: NativeDecoder;
     let successor: NativeDecoder | null = null;
@@ -320,6 +332,7 @@ describe('decoded video source timestamp ownership', () => {
       }
     };
     decoder.configure(new Uint8Array(), 'test-codec');
+    await Promise.resolve(); // the flushed predecessor retires
     expect(interrupted.close).toHaveBeenCalledOnce();
     expect((decoder as any).owner?.decoder ?? null).toBe(successor);
     expect((decoder as any).owners.size).toBe(successor ? 1 : 0);
