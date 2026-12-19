@@ -298,6 +298,15 @@ interface EndedSubscription { readonly trigger: ResubscribeTrigger; readonly rea
 /** Why a media track is re-subscribed. */
 type ResubscribeCause = 'too_far_behind' | 'publish_done' | 'liveness' | 'migration' | 'refused' | 'namespace_return';
 
+/** Two relay URLs name the same place once parsed (default port, case of the host). */
+function sameUrl(a: string, b: string): boolean {
+  try {
+    return new URL(a).href === new URL(b).href;
+  } catch {
+    return a === b;
+  }
+}
+
 function defaultMediaSubscriptionFilter(isLive: boolean) {
   if (isLive) {
     return { subscriptionFilter: { type: 'NextGroupStart' as const } };
@@ -898,7 +907,12 @@ export class MoqtPlayer {
   private reconnect: {
     attempt: number;
     /** Attempts carried from a reconnect whose session closed soon after: they set the delay, not the limit. */
-    readonly carried: number;
+    carried: number;
+    /** Until then the relay is restarting: tried every RESTART_RETRY_MS, outside the limit. */
+    readonly restartUntilUs: number;
+    restartAnnounced: boolean;
+    /** Tries made: they alternate between the relay moved to and the configured one. */
+    tries: number;
     timer: ReturnType<typeof setTimeout> | null;
     readonly closeReason: string;
   } | null = null;
@@ -925,6 +939,14 @@ export class MoqtPlayer {
   private static readonly RECONNECT_MAX_ATTEMPTS = 12;
   /** A reconnected session that lasts this long starts the next reconnect's backoff over. */
   private static readonly RECONNECT_STABLE_US = 30_000_000;
+  /** After a session whose GOAWAY named its own relay closes: the relay is tried this often... */
+  private static readonly RESTART_RETRY_MS = 500;
+  /** ...for this long. */
+  private static readonly RESTART_RETRY_WINDOW_US = 10_000_000;
+  /** The session whose GOAWAY named no other relay: that relay is restarting. */
+  private restartingConn: MoqtConnection | null = null;
+  /** The relay URL each migrated session was opened on; the first session's is the configured one. */
+  private readonly connUrls = new WeakMap<MoqtConnection, string>();
 
   private static readonly MAX_RECOVERY_PARKED_OBJECTS = 256;
   private static readonly MAX_RECOVERY_PARKED_BYTES = 4 * 1024 * 1024;
@@ -5164,6 +5186,7 @@ export class MoqtPlayer {
     }
     const createTransport = this.config.createTransport;
     const setupOptions = buildSetupOptions(this.config);
+    this.connUrls.set(newConnection, this.config.url);
     await this.runMigrationTransaction(newConnection, () => createTransport(buildConnectUrl(this.config)), setupOptions);
 
     this._stats.recordReconnect();
@@ -5610,7 +5633,9 @@ export class MoqtPlayer {
       ));
       return;
     }
-    this.movedToUrl = uri === this.config.url ? null : uri;
+    // A GOAWAY back to the session's own relay leaves the remembered one in place.
+    const own = this.connection ? this.connUrls.get(this.connection) : undefined;
+    if (own === undefined || !sameUrl(uri, own)) this.movedToUrl = uri === this.config.url ? null : uri;
     const source = this.connection;
     const newConnection = this.config.createConnection();
     this.migrateToUrl(newConnection, uri).catch((err) => {
@@ -5671,6 +5696,7 @@ export class MoqtPlayer {
   private async migrateToUrl(newConnection: MoqtConnection, url: string): Promise<void> {
     const createTransport = this.config.createTransport!;
     const setupOptions = buildSetupOptions(this.config, url);
+    this.connUrls.set(newConnection, url);
     await this.runMigrationTransaction(newConnection, () => createTransport(buildConnectUrl(this.config, url)), setupOptions);
 
     this._stats.recordReconnect();
@@ -9326,7 +9352,9 @@ export class MoqtPlayer {
     if (this.catalogTrackAlias !== null) {
       this.quarantinedCatalogAliases.set(conn, this.catalogTrackAlias);
     }
-    const uri = webTransportUri(newSessionUri) || (this.movedToUrl ?? this.config.url);
+    const current = this.connUrls.get(conn) ?? this.movedToUrl ?? this.config.url;
+    const uri = webTransportUri(newSessionUri) || current;
+    this.restartingConn = sameUrl(uri, current) ? conn : null;
     if (this.currentMigration) {
       // A handoff is in flight (staged-event drain or old-session retirement
       // still holds the single-flight slot). Starting a migration now would be
@@ -11605,7 +11633,16 @@ export class MoqtPlayer {
       // A relay that accepts sessions and closes them at once is not redialled at once each time.
       const last = this.reconnected;
       const carried = last !== null && this.clock.now() - last.atUs < MoqtPlayer.RECONNECT_STABLE_US ? last.attempt : 0;
-      this.reconnect = { attempt: carried, carried, timer: null, closeReason };
+      // A relay that restarts again soon after the last reconnect gets the backoff, not fast tries.
+      const restarting = carried === 0 && this.connection !== null && this.connection === this.restartingConn;
+      if (restarting) {
+        this.log.info('Relay restarting: trying it every %d ms for %d s',
+          MoqtPlayer.RESTART_RETRY_MS, MoqtPlayer.RESTART_RETRY_WINDOW_US / 1_000_000);
+      }
+      const restartUntilUs = restarting ? this.clock.now() + MoqtPlayer.RESTART_RETRY_WINDOW_US : 0;
+      this.reconnect = {
+        attempt: carried, carried, restartUntilUs, restartAnnounced: false, tries: 0, timer: null, closeReason,
+      };
     }
     const r = this.reconnect;
     if (r.timer !== null) return;
@@ -11621,14 +11658,27 @@ export class MoqtPlayer {
       this.stopTicking();
       return;
     }
+    if (r.attempt > 0 && this.clock.now() < r.restartUntilUs) {
+      r.timer = setTimeout(() => {
+        r.timer = null;
+        this.attemptReconnect(r);
+      }, MoqtPlayer.RESTART_RETRY_MS);
+      if (!r.restartAnnounced) {
+        r.restartAnnounced = true;
+        this.emitter.emit('session_reconnecting', {
+          type: 'session_reconnecting', attempt: r.attempt, delayMs: MoqtPlayer.RESTART_RETRY_MS,
+        });
+      }
+      return;
+    }
     r.attempt++;
     const delays = MoqtPlayer.RECONNECT_DELAYS_MS;
     const delayMs = delays[Math.min(r.attempt, delays.length) - 1]!;
-    this.emitter.emit('session_reconnecting', { type: 'session_reconnecting', attempt: r.attempt, delayMs });
     r.timer = setTimeout(() => {
       r.timer = null;
       this.attemptReconnect(r);
     }, delayMs);
+    this.emitter.emit('session_reconnecting', { type: 'session_reconnecting', attempt: r.attempt, delayMs });
   }
 
   /** Restart playback the browser suspended while the page was frozen or hidden. No-op unless playing. */
@@ -11666,7 +11716,7 @@ export class MoqtPlayer {
   private attemptReconnect(r: NonNullable<MoqtPlayer['reconnect']>): void {
     if (this._destroyed || this.reconnect !== r) return;
     const conn = this.config.createConnection!();
-    const moved = r.attempt % 2 === 1 ? this.movedToUrl : null;
+    const moved = r.tries++ % 2 === 0 ? this.movedToUrl : null;
     (moved !== null ? this.migrateToUrl(conn, moved) : this.migrate(conn)).then(
       () => {
         if (this.reconnect !== r) return;
@@ -11692,6 +11742,7 @@ export class MoqtPlayer {
     clearTimeout(r.timer);
     r.timer = null;
     r.attempt = 0;
+    r.carried = 0;
     this.log.info('Reconnecting now (session closed: %s)', r.closeReason);
     this.attemptReconnect(r);
   }
@@ -12293,6 +12344,9 @@ export class MoqtPlayer {
     const nsBytes = encodeNamespace(this.config.namespace, this.enc);
     const nameBytes = this.enc.encode(trackName);
     const warm = cause === 'migration' && !bridged ? this.warmResubscribeOptions(track, packaging, mediaType, this.connection) : null;
+    // A relay that has just come up holds no group to start from: a publisher with
+    // dynamic groups starts one at once (§9.20.19), any other ignores the ask.
+    const newGroup = cause === 'migration' && isLive && mediaType === 'video' && this.connection.draftVersion !== 14;
 
     // Pre-send ownership (§9.10): a same-tick SUBSCRIBE_OK must find the
     // pending entry; the EVENT still waits for the send to succeed.
@@ -12313,6 +12367,7 @@ export class MoqtPlayer {
     const pending = resubConn.subscribe(nsBytes, nameBytes,
       {
         ...this.mediaSubscribeOptions(isLive, warm?.fill), ...start, ...warm?.options,
+        ...(newGroup ? { newGroupRequest: 0n } : {}),
         onRequestId: (id: bigint) => registerResub(BigInt(id)),
       } as never,
     ).then((reqId) => {
