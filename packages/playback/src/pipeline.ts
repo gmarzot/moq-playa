@@ -82,6 +82,15 @@ export class PlaybackPipeline {
 
     /** Group reference counts in the jitter buffer. */
     private readonly bufferedGroupCounts = new Map<bigint, number>();
+    /** Lowest arrival-minus-capture time (µs) per recent group. */
+    private readonly groupMinTransitUs = new Map<bigint, number>();
+    /** Group of the last arrival with a capture time, and its lowest transit. */
+    private transitGroupId = -1n;
+    private transitGroupMinUs = 0;
+    /** Newest group with a recorded transit. */
+    private newestTransitGroupId = -1n;
+    /** Transit of the last arrival fed to the jitter estimate. */
+    private lastFedTransitUs: number | null = null;
 
     /** Next expected objectId within the current group for contiguity check. */
     private nextExpectedObjectId = 0n;
@@ -161,6 +170,10 @@ export class PlaybackPipeline {
      *  distances are a lost group or two at common group lengths, which the gap path
      *  waits for and reports to recovery; a pause or a stale join is longer. */
     private static readonly TIMELINE_JUMP_MIN_US = 5_000_000n;
+    /** A newer group this much fresher (lower arrival minus capture) makes an older group stale. */
+    private static readonly STALE_GROUP_TRANSIT_US = 300_000;
+    /** Recent groups whose transit is kept. */
+    private static readonly TRANSIT_GROUPS = 8;
 
     /**
  * Throttle flag — set by decoder feedback when queue depth is high.
@@ -423,7 +436,23 @@ export class PlaybackPipeline {
 
         // Interarrival jitter uses transit differences, so the timestamp epoch
         // cancels out. Media time is suitable here, but not for latency/catch-up.
-        if (this.adaptiveTolerance && headers?.captureTimestamp !== undefined) {
+        let feedJitter = true;
+        if (headers?.captureTimestamp !== undefined) {
+            const transitUs = this.clock.now() - Number(headers.captureTimestamp);
+            const groupMinUs = this.noteGroupTransit(obj.groupId, transitUs);
+            // A stale group (cached data delivered on join) is not delivery jitter; the
+            // first fresh arrival after it starts a new transit baseline.
+            if (this.staleBehindNewer(obj.groupId, groupMinUs)) {
+                feedJitter = false;
+            } else {
+                if (this.lastFedTransitUs !== null
+                    && this.lastFedTransitUs - transitUs > PlaybackPipeline.STALE_GROUP_TRANSIT_US) {
+                    this.adaptiveTolerance?.restartTransit();
+                }
+                this.lastFedTransitUs = transitUs;
+            }
+        }
+        if (feedJitter && this.adaptiveTolerance && headers?.captureTimestamp !== undefined) {
             const nowMs = this.clock.now() / 1000; // µs → ms
             const captureUs = Number(headers.captureTimestamp);
             this.adaptiveTolerance.onFrameArrived(nowMs, captureUs, nowMs);
@@ -470,6 +499,7 @@ export class PlaybackPipeline {
         this.buffer.clear();
         this.headerMap.clear();
         this.bufferedGroupCounts.clear();
+        this.forgetTransit();
         this.lastConsumedGroupId = firstGroupId - 1n;
         this.endedGroups.add(this.lastConsumedGroupId);
         this.nextExpectedObjectId = 0n;
@@ -530,6 +560,7 @@ export class PlaybackPipeline {
         this.buffer.clear();
         this.headerMap.clear();
         this.bufferedGroupCounts.clear();
+        this.forgetTransit();
         this.lastConsumedGroupId = -1n;
         this.nextExpectedObjectId = 0n;
         this.minAcceptGroupId = targetGroupId ?? -1n;
@@ -1224,7 +1255,8 @@ export class PlaybackPipeline {
      * The lowest buffered group past the current one whose head is in hand, when
      * it starts more than TIMELINE_JUMP_MIN_US (or the gap timeout) past the
      * current group's newest frame: the current group is stale or partial data
-     * from before a pause or join.
+     * from before a pause or join. For video, also the next group when it is
+     * STALE_GROUP_TRANSIT_US fresher in transit than the current one.
      */
     private timelineJump(): { groupId: bigint; jumpUs: number } | null {
         const top = this.buffer.peek();
@@ -1241,11 +1273,65 @@ export class PlaybackPipeline {
                 && (newestUs === null || h.captureTimestamp > newestUs)) newestUs = h.captureTimestamp;
         }
         if (newestUs === null) return null;
+        // Video waits for a partial group's tail; when the next group is much fresher,
+        // the current one is stale (a cached group on join) and its tail is not coming.
+        const currentTransitUs = this.groupMinTransitUs.get(current);
+        const targetTransitUs = this.groupMinTransitUs.get(target);
+        if (this.mediaType === 'video' && target === current + 1n
+            && currentTransitUs !== undefined && targetTransitUs !== undefined
+            && currentTransitUs - targetTransitUs > PlaybackPipeline.STALE_GROUP_TRANSIT_US) {
+            return { groupId: target, jumpUs: Number(headUs - newestUs) };
+        }
         const gapTimeoutUs = BigInt(Math.round(this.gapDetector.gapTimeoutUs));
         const thresholdUs = gapTimeoutUs > PlaybackPipeline.TIMELINE_JUMP_MIN_US
             ? gapTimeoutUs : PlaybackPipeline.TIMELINE_JUMP_MIN_US;
         const jumpUs = headUs - newestUs;
         return jumpUs > thresholdUs ? { groupId: target, jumpUs: Number(jumpUs) } : null;
+    }
+
+    /** Records `transitUs` for `groupId`; returns the group's lowest transit so far. */
+    private noteGroupTransit(groupId: bigint, transitUs: number): number {
+        if (groupId === this.transitGroupId) {
+            if (transitUs < this.transitGroupMinUs) {
+                this.transitGroupMinUs = transitUs;
+                this.groupMinTransitUs.set(groupId, transitUs);
+            }
+            return this.transitGroupMinUs;
+        }
+        let min = this.groupMinTransitUs.get(groupId);
+        if (min === undefined) {
+            if (this.groupMinTransitUs.size >= PlaybackPipeline.TRANSIT_GROUPS) {
+                let oldest: bigint | null = null;
+                for (const gid of this.groupMinTransitUs.keys()) if (oldest === null || gid < oldest) oldest = gid;
+                if (oldest === null || oldest > groupId) return transitUs;
+                this.groupMinTransitUs.delete(oldest);
+            }
+            min = transitUs;
+            this.groupMinTransitUs.set(groupId, min);
+            if (groupId > this.newestTransitGroupId) this.newestTransitGroupId = groupId;
+        } else if (transitUs < min) {
+            min = transitUs;
+            this.groupMinTransitUs.set(groupId, min);
+        }
+        this.transitGroupId = groupId;
+        this.transitGroupMinUs = min;
+        return min;
+    }
+
+    /** True when a newer group's lowest transit is STALE_GROUP_TRANSIT_US below `groupMinUs`. */
+    private staleBehindNewer(groupId: bigint, groupMinUs: number): boolean {
+        if (groupId >= this.newestTransitGroupId) return false;
+        for (const gid of this.groupMinTransitUs.keys()) {
+            if (gid > groupId && groupMinUs - this.groupMinTransitUs.get(gid)! > PlaybackPipeline.STALE_GROUP_TRANSIT_US) return true;
+        }
+        return false;
+    }
+
+    private forgetTransit(): void {
+        this.groupMinTransitUs.clear();
+        this.transitGroupId = -1n;
+        this.newestTransitGroupId = -1n;
+        this.lastFedTransitUs = null;
     }
 
     private lowestBufferedHead(after: bigint): bigint | null {
@@ -1283,6 +1369,11 @@ export class PlaybackPipeline {
                 this.bufferedGroupCounts.delete(gid);
             }
         }
+
+        for (const gid of this.groupMinTransitUs.keys()) {
+            if (gid < groupId) this.groupMinTransitUs.delete(gid);
+        }
+        if (this.transitGroupId < groupId) this.transitGroupId = -1n;
 
         // Clean up headers for discarded objects
         for (const [key] of this.headerMap) {

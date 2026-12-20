@@ -256,6 +256,11 @@ export class AdaptiveToleranceController {
 
   // ─── Events IN ────────────────────────────────────────────────
 
+  /** The next arrival starts a new transit baseline instead of a jitter sample. */
+  restartTransit(): void {
+    this._hasLastTransit = false;
+  }
+
   /**
    * Notify that a frame arrived.
    *
