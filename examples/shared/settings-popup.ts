@@ -66,13 +66,16 @@ export function rememberedOpen(key: string, storage: Storage | null = sessionSto
   } catch { return null; }
 }
 
+/** Stores this tab's open state for `key`, read back by `rememberedOpen`. */
+export function storeOpen(key: string, open: boolean, storage: Storage | null = sessionStorageOrNull()): void {
+  try { storage?.setItem(key, open ? '1' : '0'); } catch { /* storage unavailable */ }
+}
+
 /** Keeps a <details> open or closed across this tab's reloads. */
 export function rememberOpen(details: PopupDetails, key: string, storage: Storage | null = sessionStorageOrNull()): void {
   const stored = rememberedOpen(key, storage);
   if (stored !== null) details.open = stored;
-  details.addEventListener('toggle', () => {
-    try { storage?.setItem(key, details.open ? '1' : '0'); } catch { /* storage unavailable */ }
-  });
+  details.addEventListener('toggle', () => storeOpen(key, details.open, storage));
 }
 
 export function attachSettingsPopup(

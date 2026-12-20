@@ -124,7 +124,7 @@ const storedAudio: { volume?: number; muted?: boolean } = (() => {
 const congestionControl = parseLatencySettings(new URLSearchParams(location.search)).congestionControl;
 import { resolveRelayEndpoint, onDiscoveryAttempt } from '../shared/relay-endpoint.js';
 import { attachRelayPicker, DEFAULT_RELAY } from '../shared/relay-list.js';
-import { attachSettingsPopup, rememberOpen, rememberedOpen } from '../shared/settings-popup.js';
+import { attachSettingsPopup, rememberOpen, rememberedOpen, storeOpen } from '../shared/settings-popup.js';
 import '../shared/settings-popup.css';
 import { copyOnClick } from '../shared/copyable.js';
 import { setBadge } from '../shared/status-badge.js';
@@ -452,6 +452,18 @@ function formatTime(ms: number): string {
 
 async function main(): Promise<void> {
   initBuildInfo(log);
+  const setCatalogHidden = (hidden: boolean): void => {
+    layoutEl.classList.toggle('cat-hidden', hidden);
+    catToggle.setAttribute('aria-pressed', String(!hidden));
+    catToggle.title = hidden ? 'Show the catalog' : 'Hide the catalog';
+  };
+  // Shown by default; a hide sticks for this tab's reloads; set before relay discovery awaits.
+  setCatalogHidden(rememberedOpen('g5-catalog-open') === false);
+  catToggle.addEventListener('click', () => {
+    const hidden = !layoutEl.classList.contains('cat-hidden');
+    setCatalogHidden(hidden);
+    storeOpen('g5-catalog-open', !hidden);
+  });
   if (migratedLatencyQuery !== null) {
     log(`URL: retired latency params rewritten (${migratedLatencyQuery} → ${location.search || 'none'})`);
   }
@@ -2598,18 +2610,10 @@ async function main(): Promise<void> {
     log(`Catalog raw #${rawSeen}: ${bytes}B ${head}`);
   });
 
-  const setCatalogHidden = (hidden: boolean): void => {
-    layoutEl.classList.toggle('cat-hidden', hidden);
-    catToggle.setAttribute('aria-pressed', String(!hidden));
-    catToggle.title = hidden ? 'Show the catalog' : 'Hide the catalog';
-  };
   wireCopy(logCopy, () => logEl.textContent ?? '');
   logCopy.addEventListener('click', (e) => e.preventDefault());
   rememberOpen(document.getElementById('log-panel') as HTMLDetailsElement, 'g5-log-open');
   wireCopy(catCopy, () => catJson.textContent ?? '');
-  catToggle.addEventListener('click', () => {
-    setCatalogHidden(!layoutEl.classList.contains('cat-hidden'));
-  });
 
   // ── Controls ──────────────────────────────────────────────────────
 

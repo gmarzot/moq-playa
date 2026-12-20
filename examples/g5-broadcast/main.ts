@@ -44,7 +44,7 @@ import { parseCompat } from '../shared/compat.js';
 import { orderCatalogForDisplay } from '../shared/msf-order.js';
 import { resolveRelayEndpoint, discoveredRelayUrl } from '../shared/relay-endpoint.js';
 import { attachRelayPicker, DEFAULT_RELAY } from '../shared/relay-list.js';
-import { attachSettingsPopup, rememberOpen, rememberedOpen } from '../shared/settings-popup.js';
+import { attachSettingsPopup, rememberOpen, rememberedOpen, storeOpen } from '../shared/settings-popup.js';
 import '../shared/settings-popup.css';
 import { copyOnClick } from '../shared/copyable.js';
 import { setBadge } from '../shared/status-badge.js';
@@ -961,7 +961,13 @@ const setCatalogHidden = (hidden: boolean): void => {
   catToggle.setAttribute('aria-pressed', String(!hidden));
   catToggle.title = hidden ? 'Show the catalog' : 'Hide the catalog';
 };
-catToggle.addEventListener('click', () => setCatalogHidden(!layoutEl.classList.contains('cat-hidden')));
+// Shown by default; a hide sticks for this tab's reloads.
+setCatalogHidden(rememberedOpen('g5-broadcast-catalog-open') === false);
+catToggle.addEventListener('click', () => {
+  const hidden = !layoutEl.classList.contains('cat-hidden');
+  setCatalogHidden(hidden);
+  storeOpen('g5-broadcast-catalog-open', !hidden);
+});
 wireCopy(catCopy, () => catJson.textContent ?? '');
 wireCopy(logCopy, () => document.getElementById('log')?.textContent ?? '');
 // The copy button rides the log's summary without toggling it.
