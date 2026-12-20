@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { attachSettingsPopup, rememberOpen, rememberedOpen, type PendingChange } from './settings-popup.js';
+import { attachSettingsPopup, rememberOpen, rememberedOpen, storeOpen, type PendingChange } from './settings-popup.js';
 
 type Handler = (e: Event) => void;
 
@@ -141,5 +141,20 @@ describe('rememberOpen', () => {
     const b = { open: false, ...fakeTarget() };
     rememberOpen(b, 'k', storage);
     expect(b.open).toBe(true);
+  });
+});
+
+describe('storeOpen', () => {
+  it('is read back by rememberedOpen', () => {
+    const storage = fakeStorage();
+    storeOpen('k', false, storage);
+    expect(rememberedOpen('k', storage)).toBe(false);
+    storeOpen('k', true, storage);
+    expect(rememberedOpen('k', storage)).toBe(true);
+  });
+
+  it('ignores storage that throws', () => {
+    const storage = { ...fakeStorage(), setItem: () => { throw new Error('quota'); } };
+    expect(() => storeOpen('k', true, storage)).not.toThrow();
   });
 });

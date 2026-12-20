@@ -124,7 +124,7 @@ const storedAudio: { volume?: number; muted?: boolean } = (() => {
 const congestionControl = parseLatencySettings(new URLSearchParams(location.search)).congestionControl;
 import { resolveRelayEndpoint, onDiscoveryAttempt } from '../shared/relay-endpoint.js';
 import { attachRelayPicker, DEFAULT_RELAY } from '../shared/relay-list.js';
-import { attachSettingsPopup, rememberOpen, rememberedOpen } from '../shared/settings-popup.js';
+import { attachSettingsPopup, rememberOpen, rememberedOpen, storeOpen } from '../shared/settings-popup.js';
 import '../shared/settings-popup.css';
 import { copyOnClick } from '../shared/copyable.js';
 import { setBadge } from '../shared/status-badge.js';
@@ -2607,8 +2607,12 @@ async function main(): Promise<void> {
   logCopy.addEventListener('click', (e) => e.preventDefault());
   rememberOpen(document.getElementById('log-panel') as HTMLDetailsElement, 'g5-log-open');
   wireCopy(catCopy, () => catJson.textContent ?? '');
+  // Shown by default; a hide sticks for this tab's reloads.
+  setCatalogHidden(rememberedOpen('g5-catalog-open') === false);
   catToggle.addEventListener('click', () => {
-    setCatalogHidden(!layoutEl.classList.contains('cat-hidden'));
+    const hidden = !layoutEl.classList.contains('cat-hidden');
+    setCatalogHidden(hidden);
+    storeOpen('g5-catalog-open', !hidden);
   });
 
   // ── Controls ──────────────────────────────────────────────────────
