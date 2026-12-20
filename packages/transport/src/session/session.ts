@@ -631,6 +631,8 @@ export class Session {
 
   /** Incoming subscriptions (as publisher). */
   private readonly incomingSubscriptions = new Map<bigint, SubscriptionStateMachine>();
+  /** Names of the `.session` tracks the application serves (§3.2.2); SUBSCRIBE to any other is refused. */
+  private readonly servedSessionTracks = new Set<string>();
   /** Subscriptions we ended (PUBLISH_DONE, REQUEST_ERROR) whose UNSUBSCRIBE may still
    *  be in flight, and ones the peer UNSUBSCRIBEd that our PUBLISH_DONE may still race.
    *  Bounded, oldest dropped first. */
@@ -847,6 +849,17 @@ export class Session {
   /** The ID the relay gave this session in its SETUP. Whoever knows it can report under it: keep it out of logs and UI. */
   get sessionUid(): Uint8Array | undefined {
     return this._sessionUid;
+  }
+
+  /** Admit a peer's SUBSCRIBE to the session-level track `.session/<trackName>` (draft 18 and later). */
+  serveSessionTrack(trackName: string): void {
+    this.servedSessionTracks.add(trackName);
+  }
+
+  private servesSessionTrack(namespace: Uint8Array[], trackName: Uint8Array): boolean {
+    return isRequestStreamDraft(this._draftVersion) && namespace.length === 1
+      && isReservedSessionNamespace(namespace)
+      && this.servedSessionTracks.has(new TextDecoder().decode(trackName));
   }
 
   private registerFillRequest(requestId: bigint, sub: SubscriptionStateMachine, options: FillOptions, filter?: SubscriptionFilter): void {
@@ -2135,8 +2148,9 @@ export class Session {
     const filterError = this.rejectUnsupportedRangeFilters(msg.requestId, msg.parameters);
     if (filterError) return filterError;
 
-    // §3.2: reserved `.`/`.session` namespace → REQUEST_ERROR DOES_NOT_EXIST.
-    const reserved = this.rejectReservedNamespace(msg.trackNamespace, msg.requestId, validated.replenish);
+    // §3.2: reserved `.`/`.session` namespace → REQUEST_ERROR DOES_NOT_EXIST, unless a served session track.
+    const reserved = this.servesSessionTrack(msg.trackNamespace, msg.trackName)
+      ? undefined : this.rejectReservedNamespace(msg.trackNamespace, msg.requestId, validated.replenish);
     if (reserved) return reserved;
 
     // Create publisher-side subscription state machine

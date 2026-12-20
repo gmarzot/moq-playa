@@ -493,6 +493,8 @@ async function main(): Promise<void> {
     ...(locmafFrame ? { locmafDecoding: 'frame' as const } : {}),
     ...(analyticsOff ? { analytics: false } : {}),
     analyticsReporter: pageReporter.reporter,
+    // Reports on .session/analytics when the relay asks; ?analytics=0 turns these off too.
+    sessionAnalytics: true,
     // SUB_NS: report the namespace and re-establish when it is published again.
     followNamespace: true,
   };
@@ -1814,6 +1816,20 @@ async function main(): Promise<void> {
     if (action.type !== 'track_resubscribe') return;
     const why = `${String(action.trigger).replaceAll('_', ' ')}${action.reason ? ` ("${action.reason}")` : ''}`;
     log(`Relay ended "${action.trackName}": ${why}; subscribed again`);
+  });
+  (player as any).engine?.on('session_analytics', (e: any) => {
+    if (e.serverTrack !== undefined) {
+      log(e.serverTrack ? 'Analytics: the relay serves session analytics' : 'Analytics: the relay has no session analytics');
+    } else if (e.delivery !== undefined) {
+      const where = e.delivery === 'session' ? 'reports on this session'
+        : e.delivery === 'none' ? 'no reports on this session'
+        : 'reports to a collector (not supported: none on this session)';
+      log(`Analytics: relay guidance: ${where}${e.metricSets ? `, sets ${e.metricSets.join(', ')}` : ''}`
+        + `${e.intervalMs ? `, every ${e.intervalMs / 1000} s` : ''}`);
+    } else if (e.intervalMs !== undefined) {
+      log(e.intervalMs === null ? 'Analytics: the relay stopped asking for reports on this session'
+        : `Analytics: the relay asks for reports on this session every ${e.intervalMs / 1000} s`);
+    }
   });
   (player as any).engine?.on('track_subscribed', (e: any) => {
     rebaseSeqs(objSeq, { dropPending: true, track: e.mediaType });
