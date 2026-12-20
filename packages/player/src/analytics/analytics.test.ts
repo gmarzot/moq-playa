@@ -347,6 +347,18 @@ describe('InboundTrackCounters', () => {
     expect(c.snapshot('audio')).toBeUndefined();
   });
 
+  it('counts the current session apart, from zero at each new session', () => {
+    const c = new InboundTrackCounters();
+    c.record('video', 5n, 0n, 100);
+    c.newSession();
+    expect(c.sessionTrackNames()).toEqual([]);
+    c.record('video', 7n, 0n, 10);
+    expect(c.sessionSnapshot('video')).toEqual({
+      objectsReceived: 1, bytesReceived: 10, groupsReceived: 1, largestLocation: { group: 7, object: 0 },
+    });
+    expect(c.snapshot('video')).toMatchObject({ objectsReceived: 2, bytesReceived: 110, groupsReceived: 2 });
+  });
+
   it('derives a received bitrate between snapshots', () => {
     expect(bitrateSince(undefined, 1000, 1000)).toBeUndefined();
     expect(bitrateSince({ bytes: 0, atMs: 0 }, 1000, 2000)).toBe(4000);

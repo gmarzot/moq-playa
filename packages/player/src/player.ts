@@ -6612,9 +6612,10 @@ export class MoqtPlayer {
     return n;
   }
 
-  /** `conn` became the current session: it takes its number, and its render intervals start anew. */
+  /** `conn` became the current session: it takes its number, and its track counts and render intervals start anew. */
   private beginAnalyticsSession(conn: MoqtConnection): void {
     this.sessionNumber(conn);
+    this.inboundTracks.newSession();
     const measures = this.reportMeasures;
     if (measures) {
       measures.renderIntervals.stop();
@@ -6688,8 +6689,8 @@ export class MoqtPlayer {
     const catalogTrack = (name: string): CatalogTrack | undefined => this._catalogState?.tracks.find((t) => t.name === name);
     // Every media track is subscribed in the configured namespace.
     const namespace = typeof this.config.namespace === 'string' ? this.config.namespace.split('/') : [...this.config.namespace];
-    for (const name of this.inboundTracks.trackNames()) {
-      const snap = this.inboundTracks.snapshot(name)!;
+    for (const name of this.inboundTracks.sessionTrackNames()) {
+      const snap = this.inboundTracks.sessionSnapshot(name)!;
       sets.push(metricSet('inbound-track', setLabel('inbound-track', n, name), now, {
         namespace,
         trackName: name,
@@ -6734,7 +6735,7 @@ export class MoqtPlayer {
     const videoAheadMs = mseVideoAheadMs ?? this.commandDispatcher?.videoQueuedAheadMs ?? null;
     const videoTrack = this.currentVideoTrack !== undefined ? catalogTrack(this.currentVideoTrack) : undefined;
     sets.push(metricSet('playback', setLabel('playback', 1), now, {
-      trackIds: playing.filter((p) => this.inboundTracks.snapshot(p.name)).map((p) => setLabel('inbound-track', n, p.name)),
+      trackIds: playing.filter((p) => this.inboundTracks.sessionSnapshot(p.name)).map((p) => setLabel('inbound-track', n, p.name)),
       renderGroup: videoTrack?.renderGroup,
       state: this.state === 'loading' ? 'startup'
         : this.state === 'playing' ? (stats.ongoingStallMs > 0 ? 'stalled' : 'playing')
