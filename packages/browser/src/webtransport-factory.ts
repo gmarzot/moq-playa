@@ -67,6 +67,12 @@ export interface WebTransportFactoryOptions {
   readonly congestionControl?: 'default' | 'throughput' | 'low-latency';
 }
 
+/** A hint for one connect. */
+export interface TransportConnectHint {
+  /** Offer only this draft, as a pin does. Ignored when the factory pins a draft. */
+  readonly draftVersion?: 14 | 16 | 18 | 22;
+}
+
 /**
  * Create a `createTransport` factory for the player config.
  *
@@ -74,12 +80,13 @@ export interface WebTransportFactoryOptions {
  * The player calls this with the constructed URL.
  *
  * @param options - Optional cert hash and draft version.
- * @returns Factory function: `(url: string) => Promise<WebTransportLike>`
+ * @returns Factory function: `(url: string, hint?) => Promise<WebTransportLike>`
  */
 export function createWebTransport(
   options?: WebTransportFactoryOptions,
-): (url: string) => Promise<WebTransportLike> {
-  return async (url: string): Promise<WebTransportLike> => {
+): (url: string, hint?: TransportConnectHint) => Promise<WebTransportLike> {
+  return async (url: string, hint?: TransportConnectHint): Promise<WebTransportLike> => {
+    const draftVersion = options?.draftVersion ?? hint?.draftVersion;
     if (!/^https:\/\//i.test(url)) {
       const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1];
       throw new Error(
@@ -104,8 +111,8 @@ export function createWebTransport(
     // "moqt-{N}". Draft-14 offers nothing: over WebTransport servers reject
     // "moq-00", so it relies on h3 ALPN and the CLIENT_SETUP version list (§9.3).
     const firstProtocols: readonly string[] | undefined =
-      options?.draftVersion && options.draftVersion >= 15 ? [`moqt-${options.draftVersion}`]
-      : !options?.draftVersion ? AUTO_PROTOCOLS
+      draftVersion && draftVersion >= 15 ? [`moqt-${draftVersion}`]
+      : !draftVersion ? AUTO_PROTOCOLS
       : undefined;
 
     const failureDetail = (err: unknown, protocols?: string[]): string => {
@@ -143,7 +150,7 @@ export function createWebTransport(
       } else {
         await transport.ready;
       }
-      if (options?.draftVersion === 22 && (transport as unknown as { protocol?: string }).protocol !== 'moqt-22') {
+      if (draftVersion === 22 && (transport as unknown as { protocol?: string }).protocol !== 'moqt-22') {
         transport.close();
         throw new Error('WebTransport did not negotiate moqt-22 (draft-22 section 6.2.1)');
       }
@@ -156,14 +163,14 @@ export function createWebTransport(
     } catch (err) {
       if (options?.signal?.aborted) throw options.signal.reason;
       const detail = failureDetail(err, firstProtocols ? [...firstProtocols] : undefined);
-      if (!firstProtocols || options?.draftVersion === 22) {
+      if (!firstProtocols || draftVersion === 22) {
         throw new Error(`WebTransport connection failed: ${detail}`);
       }
       // Draft-16+ negotiate the version only via WT-Protocol. A session
       // without it leaves the server with no draft, and a draft-18 uni
       // control stream on such a session is a protocol violation (moqx
       // segfaults on it). So an explicit 16/18 pin never retries bare.
-      if (options?.draftVersion && options.draftVersion >= 15) {
+      if (draftVersion && draftVersion >= 15) {
         throw new Error(`WebTransport connection failed: ${detail}`);
       }
       // Auto mode offers draft 16 next. Strict UAs (Safari 26) fail the session

@@ -15,7 +15,7 @@ describe('MoqtPlayer.reconnectNow', () => {
     vi.useFakeTimers();
     const p = player();
     const migrate = vi.fn(async () => {});
-    (p as any).migrate = migrate;
+    (p as any).migrateConfigured = migrate;
     const waiting = vi.fn();
     const r = { attempt: 5, timer: setTimeout(waiting, 15_000), closeReason: 'Connection lost.' };
     (p as any).reconnect = r;
@@ -31,7 +31,7 @@ describe('MoqtPlayer.reconnectNow', () => {
   it('does nothing without a pending attempt', () => {
     const p = player();
     const migrate = vi.fn(async () => {});
-    (p as any).migrate = migrate;
+    (p as any).migrateConfigured = migrate;
     p.reconnectNow();
     (p as any).reconnect = { attempt: 1, timer: null, closeReason: 'x' };
     p.reconnectNow();

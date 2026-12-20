@@ -643,6 +643,11 @@ export interface ClockConfig {
   readonly clock?: ClockSource;
 }
 
+/** A hint for one transport connect. */
+export interface TransportConnectHint {
+  readonly draftVersion?: 14 | 16 | 18 | 22;
+}
+
 /** Factory functions for swappable layers. */
 export interface FactoryConfig {
   /**
@@ -653,8 +658,9 @@ export interface FactoryConfig {
    *
    * This cleanly separates transport creation (browser concern) from protocol logic.
    * Browser usage: `createTransport: createWebTransport({ certHash })` from @openmoq/browser.
+   * `hint.draftVersion`: offer only that draft; given while a restarting relay is retried.
    */
-  readonly createTransport?: (url: string) => Promise<WebTransportLike>;
+  readonly createTransport?: (url: string, hint?: TransportConnectHint) => Promise<WebTransportLike>;
 
   /** Factory for the network connection. */
   readonly createConnection?: () => MoqtConnection;

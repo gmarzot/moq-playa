@@ -22,6 +22,6 @@ export type { MseMediaSourceOptions, DrmConfig, MseImplementation, MseImplementa
 export { CmafAssembler } from './cmaf-assembler.js';
 export type { CmafAssemblerOptions, CmafStartupGeometry, DecodeOrderStats } from './cmaf-assembler.js';
 export { createWebTransport } from './webtransport-factory.js';
-export type { WebTransportFactoryOptions } from './webtransport-factory.js';
+export type { TransportConnectHint, WebTransportFactoryOptions } from './webtransport-factory.js';
 export { detectStrategy } from './detect.js';
 export type { DecoderStrategy } from './detect.js';
