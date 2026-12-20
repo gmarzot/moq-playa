@@ -15372,7 +15372,7 @@ describe('updatePlayback', () => {
     await player.destroy();
   });
 
-  it('switches analytics reports off and on', async () => {
+  it('switches analytics reports on and off, keeping one reporter id', async () => {
     const adapter = createMockAdapter();
     const player = new MoqtPlayer(createConfig(adapter));
     const loadPromise = player.load();
@@ -15391,21 +15391,22 @@ describe('updatePlayback', () => {
       }],
     };
 
+    player.updatePlayback({ latencyMode: 'smooth' });
     player.updatePlayback({ analytics: false });
     expect(publish).not.toHaveBeenCalled();
-    player.updatePlayback({ analytics: undefined });
+    player.updatePlayback({ analytics: true });
     await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
     const first = reporter().reporterId;
     await vi.waitFor(() => expect(accept()).toBe(true));
-    player.updatePlayback({ latencyMode: 'smooth' });
+    player.updatePlayback({ latencyMode: 'live' });
     expect(reporter().reporterId).toBe(first);
 
-    player.updatePlayback({ analytics: false });
+    player.updatePlayback({ analytics: undefined });
     expect(reporter()).toBeNull();
     await vi.waitFor(() => expect(publishDone).toHaveBeenCalledTimes(1));
     player.updatePlayback({ analytics: true });
     await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
-    expect(reporter().reporterId).not.toBe(first);
+    expect(reporter().reporterId).toBe(first);
     expect(publish.mock.calls.map((c) => c[2])).toEqual([1n, 2n]);
     await player.destroy();
   });

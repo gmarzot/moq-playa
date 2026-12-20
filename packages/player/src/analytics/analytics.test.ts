@@ -4,7 +4,7 @@ import type { ControlMessage, DraftVersion } from '@openmoq/transport';
 import {
   AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, analyticsNamespace, findAnalyticsRequest,
   metricSet, bitrateSince, sessionSet, transportSet, LostPackets, ANALYTICS_PUBLISHER_PRIORITY,
-  collectorTokens, sameHostCollector, tokenBytes, reporterInfo, framesPerSecondSince, inboundMediaSet,
+  collectorTokens, sameHostCollector, tokenBytes, reporterInfo, framesPerSecondSince, inboundMediaSet, ArrivalJitter,
 } from './index.js';
 import type { AnalyticsPublishConnection, MetricReport } from './index.js';
 
@@ -191,8 +191,8 @@ describe('AnalyticsSession', () => {
     let now = 1_700_000_000_000;
     const request = findAnalyticsRequest([entry])!;
     const session = new AnalyticsSession(conn, request, {
-      role: 'subscriber', trackAlias: 3n, reporterId: 'abc', now: () => now,
-      collect: (t) => [metricSet('playback', 'P1', t, { bufferLevel: 1.5 }), metricSet('transport', 'T1', t, {})],
+      trackAlias: 3n, reporterId: 'abc', now: () => now,
+      collect: (t) => [metricSet('playback', 'playback:1', t, { bufferLevel: 1.5 }), metricSet('transport', 'transport:1', t, {})],
     });
     expect(session.namespace).toEqual(['live', 'x', 'analytics', 'abc']);
     await session.start();
@@ -203,11 +203,29 @@ describe('AnalyticsSession', () => {
     await vi.advanceTimersByTimeAsync(1000);
     const reports = conn.calls.filter((c) => c.op === 'sendObject').map((c) => decode(c.args[2]));
     expect(reports.map((r) => r.sequence)).toEqual([0, 1]);
-    expect(reports[0]!.reporter).toEqual({ id: 'abc', role: 'subscriber' });
+    expect(reports[0]!.reporter).toEqual({ id: 'abc' });
     expect(reports[0]!.sets.map((s) => s.type)).toEqual(['playback']);
     await session.stop();
     await vi.advanceTimersByTimeAsync(5000);
     expect(conn.calls.filter((c) => c.op === 'sendObject')).toHaveLength(2);
+  });
+
+  it('continues a shared sequence in the reporter that replaces it', async () => {
+    vi.useFakeTimers();
+    const sequence = { next: 0 };
+    const sent: number[] = [];
+    for (let i = 0; i < 2; i++) {
+      const conn = fakeConnection();
+      const session = new AnalyticsSession(conn, findAnalyticsRequest([entry])!, {
+        trackAlias: 3n, reporterId: 'abc', sequence, collect: () => [],
+      });
+      await session.start();
+      session.onControlMessage(ok(7n));
+      await vi.advanceTimersByTimeAsync(2000);
+      await session.stop();
+      sent.push(...conn.calls.filter((c) => c.op === 'sendObject').map((c) => decode(c.args[2]).sequence!));
+    }
+    expect(sent).toEqual([0, 1, 2, 3]);
   });
 });
 
@@ -218,7 +236,7 @@ describe('AnalyticsSession reporter info', () => {
     vi.useFakeTimers();
     const conn = fakeConnection();
     const session = new AnalyticsSession(conn, findAnalyticsRequest([entry])!, {
-      role: 'subscriber', trackAlias: 3n, reporterId: 'abc', collect: () => [],
+      trackAlias: 3n, reporterId: 'abc', collect: () => [],
       ...(reporter !== undefined ? { reporter: reporter as never } : {}),
     });
     await session.start();
@@ -234,15 +252,15 @@ describe('AnalyticsSession reporter info', () => {
       location: { country: 'US', region: 'US-AZ' },
     }));
     expect(r.reporter).toEqual({
-      id: 'abc', role: 'subscriber', userId: 'u-1',
+      id: 'abc', userId: 'u-1',
       client: { appName: 'G5 Player', browserName: 'Google Chrome', deviceType: 'desktop' },
       location: { country: 'US', region: 'US-AZ' },
     });
   });
 
-  it('carries only id and role without them, or when the promise fails', async () => {
-    expect((await firstReport()).reporter).toEqual({ id: 'abc', role: 'subscriber' });
-    expect((await firstReport(Promise.reject(new Error('no hints')))).reporter).toEqual({ id: 'abc', role: 'subscriber' });
+  it('carries only the id without them, or when the promise fails', async () => {
+    expect((await firstReport()).reporter).toEqual({ id: 'abc' });
+    expect((await firstReport(Promise.reject(new Error('no hints')))).reporter).toEqual({ id: 'abc' });
   });
 });
 
@@ -264,14 +282,14 @@ describe('reporterInfo', () => {
 });
 
 describe('inbound-media members', () => {
-  const base = { name: 'video', kind: 'video' as const, objectsReceived: 120, framesDecoded: 118, framesDropped: 2,
-    keyFramesDecoded: 2, framesPerSecond: 29.5, jitterMs: 4, width: 1280, height: 720, codec: 'avc1.42001f', bitrate: 900_000 };
+  const base = { session: 2, name: 'video', kind: 'video' as const, objectsReceived: 120, framesDecoded: 118, framesDropped: 2,
+    keyFramesDecoded: 2, framesPerSecond: 29.5, jitter: 0.004, width: 1280, height: 720, codec: 'avc1.42001f', bitrate: 900_000 };
 
   it('LOC video reports every frame member', () => {
     expect(inboundMediaSet({ ...base, mse: false }, 1)).toEqual({
-      type: 'inbound-media', id: 'IM:video', timestamp: 1, trackId: 'IT:video', kind: 'video', codec: 'avc1.42001f',
-      bitrate: 900_000, framesReceived: 120, framesDecoded: 118, keyFramesDecoded: 2, framesDropped: 2,
-      framesPerSecond: 29.5, jitter: 0.004, width: 1280, height: 720,
+      type: 'inbound-media', id: 'inbound-media:2:video', timestamp: 1, trackId: 'inbound-track:2:video', kind: 'video',
+      codec: 'avc1.42001f', bitrate: 900_000, framesReceived: 120, framesDecoded: 118, keyFramesDecoded: 2, framesDropped: 2,
+      framesPerSecond: 29.5, jitter: 0.004, frameWidth: 1280, frameHeight: 720,
     });
   });
 
@@ -284,15 +302,28 @@ describe('inbound-media members', () => {
   it('audio reports frames received and jitter on LOC, and no video counters', () => {
     const loc = inboundMediaSet({ ...base, name: 'audio', kind: 'audio', mse: false }, 1);
     expect(loc).toMatchObject({ framesReceived: 120, jitter: 0.004 });
-    for (const key of ['framesDecoded', 'keyFramesDecoded', 'framesDropped', 'framesPerSecond', 'width', 'height']) {
+    for (const key of ['framesDecoded', 'keyFramesDecoded', 'framesDropped', 'framesPerSecond', 'frameWidth', 'frameHeight']) {
       expect(loc).not.toHaveProperty(key);
     }
   });
 
   it('leaves out jitter and frames per second until measured', () => {
-    const set = inboundMediaSet({ ...base, mse: false, jitterMs: null, framesPerSecond: undefined }, 1);
+    const set = inboundMediaSet({ ...base, mse: false, jitter: undefined, framesPerSecond: undefined }, 1);
     expect(set).not.toHaveProperty('jitter');
     expect(set).not.toHaveProperty('framesPerSecond');
+  });
+
+  it('jitter follows RFC 3550 with gain 1/16, one frame per sample', () => {
+    const j = new ArrivalJitter();
+    j.frame('video', 1_000_000, 0);
+    expect(j.seconds('video')).toBeUndefined();
+    // Captured 33.333 ms apart, arriving 40 ms apart: |D| = 6.667 ms.
+    j.frame('video', 1_040_000, 33_333);
+    expect(j.seconds('video')).toBeCloseTo(0.006667 / 16, 7);
+    // On time again: D is the same 6.667 ms back.
+    j.frame('video', 1_066_666, 66_666);
+    expect(j.seconds('video')).toBeCloseTo(0.006667 / 16 + (0.006667 - 0.006667 / 16) / 16, 7);
+    expect(j.seconds('audio')).toBeUndefined();
   });
 
   it('derives frames per second between reports', () => {
@@ -324,24 +355,25 @@ describe('InboundTrackCounters', () => {
 
 describe('transport and session sets', () => {
   it('reports RTTs in seconds and leaves out what the stats lack', () => {
-    const t = transportSet('T1', 'S1', 9, { smoothedRtt: 31, minRtt: 20, rttVariation: 4, bytesReceived: 10, estimatedSendRate: 5e6 }, new LostPackets());
+    const t = transportSet('transport:1', 'session:1', 9, { smoothedRtt: 31, minRtt: 20, rttVariation: 4, bytesReceived: 10, estimatedSendRate: 5e6 }, new LostPackets());
     expect(t).toEqual({
-      type: 'transport', id: 'T1', timestamp: 9, sessionId: 'S1',
+      type: 'transport', id: 'transport:1', timestamp: 9, sessionId: 'session:1',
       bytesReceived: 10, minRtt: 0.02, smoothedRtt: 0.031, rttVar: 0.004, availableBitrate: 5e6,
     });
-    expect(sessionSet('S1', 9, { draftVersion: 18, binding: 'webtransport', state: 'established', setupTimeMs: 250 }))
-      .toEqual({ type: 'session', id: 'S1', timestamp: 9, version: 'draft-18', binding: 'webtransport', state: 'established', setupTime: 0.25 });
+    expect(sessionSet('session:1', 9, { role: 'client', draftVersion: 18, binding: 'webtransport', state: 'established', setupTimeMs: 250 }))
+      .toEqual({
+        type: 'session', id: 'session:1', timestamp: 9, role: 'client', version: 'draft-18', binding: 'webtransport',
+        state: 'established', setupTime: 0.25,
+      });
   });
 
-  it('reports the relay\'s session ID as lowercase hex: 16 digits for 8 bytes, 32 for 16', () => {
+  it('reports the relay\'s 64-bit session ID as 16 lowercase hex digits, and no other length', () => {
     const sessionUid = Uint8Array.from({ length: 16 }, (_, i) => i * 17);
-    expect(sessionSet('S1', 9, { sessionUid: sessionUid.subarray(8) })).toEqual({
-      type: 'session', id: 'S1', timestamp: 9, sessionUid: '8899aabbccddeeff',
+    expect(sessionSet('session:1', 9, { sessionUid: sessionUid.subarray(8) })).toEqual({
+      type: 'session', id: 'session:1', timestamp: 9, sessionUid: '8899aabbccddeeff',
     });
-    expect(sessionSet('S1', 9, { sessionUid })).toEqual({
-      type: 'session', id: 'S1', timestamp: 9, sessionUid: '00112233445566778899aabbccddeeff',
-    });
-    expect(sessionSet('S1', 9, { sessionUid: undefined })).not.toHaveProperty('sessionUid');
+    expect(sessionSet('session:1', 9, { sessionUid })).not.toHaveProperty('sessionUid');
+    expect(sessionSet('session:1', 9, { sessionUid: undefined })).not.toHaveProperty('sessionUid');
   });
 });
 

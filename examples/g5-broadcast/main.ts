@@ -1729,7 +1729,6 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         }));
         const report = (publishConn: MoqtConnection): AnalyticsSession => {
           const reporter = ctx.adopt(new AnalyticsSession(publishConn, broadcasterRequest(namespace, analyticsOptions), {
-            role: 'publisher',
             trackAlias: ANALYTICS_TRACK_ALIAS,
             reporter: reporterInfo,
             log: analyticsLog(log),

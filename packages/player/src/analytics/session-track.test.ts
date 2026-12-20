@@ -61,8 +61,8 @@ describe('SessionAnalytics', () => {
     vi.useFakeTimers();
     const { conn, deliver } = fakeConn();
     const collect = vi.fn((now: number, environment: boolean) => [
-      { type: 'session', id: 'S1', timestamp: now },
-      ...(environment ? [{ type: 'environment', id: 'E1', timestamp: now }] : []),
+      { type: 'session', id: 'session:1', timestamp: now },
+      ...(environment ? [{ type: 'environment', id: 'environment:1', timestamp: now }] : []),
     ]);
     const track = new SessionAnalytics(conn, { collect, nextAlias: () => 9n, reporter: {} });
     await track.readServerTrack();
@@ -89,7 +89,7 @@ describe('SessionAnalytics', () => {
     vi.useFakeTimers();
     const { conn } = fakeConn();
     conn.getSubscribeForwardState.mockReturnValue(false);
-    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'S1', timestamp: now }], nextAlias: () => 1n });
+    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 1n });
     track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
     await vi.advanceTimersByTimeAsync(3000);
     expect(conn.openSubgroup).not.toHaveBeenCalled();

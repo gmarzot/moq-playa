@@ -138,8 +138,9 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
     await waitFor(() => reports.length >= 2, 5500);
 
     expect(reports.length).toBeGreaterThanOrEqual(2);
-    expect(reports[0]!.reporter).toMatchObject({ role: 'subscriber' });
+    expect(Object.keys(reports[0]!.reporter)).toEqual(['id']);
     expect(reports[0]!.reporter.id).toMatch(/^[0-9a-f]{16}$/);
+    expect(reports[0]!.sets.find((s) => s.type === 'session')).toMatchObject({ id: 'session:1', role: 'client' });
     expect(reports.map((r) => r.sequence)).toEqual(reports.map((_, i) => i));
     const types = reports[0]!.sets.map((s) => s.type);
     expect(types).toContain('session');
@@ -158,7 +159,7 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
   it('follows the guidance on the relay\'s own track: metric sets and interval', async () => {
     const { player, relay, errors, events } = await start(draft, { serves: true });
     await relay.sendReport({
-      version: 'draft-00', reporter: { id: 'r1', role: 'relay' }, generatedAt: Date.now(), sets: [],
+      version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: Date.now(), sets: [],
       guidance: { metricSets: ['session', 'playback'], reportInterval: 500 },
     });
     await waitFor(() => events.some((e) => e.delivery !== undefined), 2000);
@@ -176,18 +177,18 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
   });
 
   it.runIf(draft === 18)('guidance with delivery none ends the catalog-requested track on the session, and session lets it back', async () => {
-    const { player, relay, errors } = await start(draft, { serves: true, doc: catalog([ANALYTICS_ENTRY]) });
+    const { player, relay, errors } = await start(draft, { serves: true, doc: catalog([ANALYTICS_ENTRY]), extra: { analytics: true } });
     await waitFor(() => relay.published.some((o) => o.kind === 'data'), 3000);
     expect(relay.publishes).toHaveLength(1);
 
-    await relay.sendReport({ version: 'draft-00', reporter: { id: 'r1', role: 'relay' }, generatedAt: Date.now(), sets: [], guidance: { delivery: 'none' } });
+    await relay.sendReport({ version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: Date.now(), sets: [], guidance: { delivery: 'none' } });
     await waitFor(() => (player as any).analytics === null, 2000);
     expect((player as any).analytics).toBeNull();
     const sent = relay.published.length;
     await sleep(800);
     expect(relay.published.length).toBe(sent);
 
-    await relay.sendReport({ version: 'draft-00', reporter: { id: 'r1', role: 'relay' }, generatedAt: Date.now(), sets: [], guidance: { delivery: 'session' } });
+    await relay.sendReport({ version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: Date.now(), sets: [], guidance: { delivery: 'session' } });
     await waitFor(() => relay.publishes.length === 2, 2000);
     expect(relay.publishes).toHaveLength(2);
     expect(errors).toEqual([]);
@@ -242,7 +243,7 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
 });
 
 describe('player session analytics across a migration (d18)', () => {
-  it('each relay gets the reports of its own session; the old one\'s track ends', async () => {
+  it('each relay gets the reports of its own session under one reporter ID; the old one\'s track ends', async () => {
     const relays = [0, 1].map(() => {
       const { a, b } = createLoopback({}, {});
       const server = new Connection(18, { role: 'server' });
@@ -273,7 +274,10 @@ describe('player session analytics across a migration (d18)', () => {
     await sleep(2200);
     expect(first.reports.length).toBe(n);
     expect(second.reports.length).toBeGreaterThanOrEqual(2);
-    expect(second.reports[0]!.reporter.id).not.toBe(first.reports[0]!.reporter.id);
+    expect(second.reports[0]!.reporter.id).toBe(first.reports[0]!.reporter.id);
+    const sessionId = (r: MetricReport) => r.sets.find((s) => s.type === 'session')?.id;
+    expect(new Set(first.reports.map(sessionId))).toEqual(new Set(['session:1']));
+    expect(new Set(second.reports.map(sessionId))).toEqual(new Set(['session:2']));
     expect((player as any).sessionTracks.size).toBe(1);
     await player.destroy();
   }, 12_000);

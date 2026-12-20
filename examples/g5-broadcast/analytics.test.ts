@@ -108,8 +108,8 @@ describe('BroadcastMetrics', () => {
   });
 
   it('reports the session ID the relay gave the broadcast', () => {
-    const [session] = new BroadcastMetrics().sets({ ...sample(1, 1), sessionUid: new Uint8Array(16).fill(0xab) });
-    expect(session).toMatchObject({ type: 'session', sessionUid: 'ab'.repeat(16) });
+    const [session] = new BroadcastMetrics().sets({ ...sample(1, 1), sessionUid: new Uint8Array(8).fill(0xab) });
+    expect(session).toMatchObject({ type: 'session', sessionUid: 'ab'.repeat(8) });
   });
 
   it('reports only the session and transport before the publisher has counters', () => {

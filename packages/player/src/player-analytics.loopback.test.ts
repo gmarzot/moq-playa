@@ -9,8 +9,9 @@ import { MoqtConnection as Connection } from '../../webtransport/src/adapter.js'
 import { MoqtPlayer } from './player.js';
 import type { MoqtPlayerConfig } from './config.js';
 import type { MoqtConnection, IncomingPublish } from '@openmoq/webtransport';
-import { ForwardState } from '@openmoq/transport';
-import { SESSION_UID_BYTES_OPTION, SESSION_UID_OPTION } from '../../transport/src/control/parameters.js';
+import { ForwardState, varint } from '@openmoq/transport';
+import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
+import { SESSION_UID_OPTION } from '../../transport/src/control/parameters.js';
 import type { MoqtObject } from '@openmoq/transport';
 import type { MetricReport, MetricSet } from './analytics/index.js';
 
@@ -32,11 +33,11 @@ const catalog = (publishTracks?: unknown[]) => ({
     ...(publishTracks ? { publishTracks } : {}),
 });
 
-interface Received { publishes: IncomingPublish[]; objects: MoqtObject[] }
+interface Received { publishes: IncomingPublish[]; objects: MoqtObject[]; aliases: Map<string, bigint> }
 
 /** The server publishes the catalog and accepts any PUBLISH, recording its objects. */
 function wireServer(server: MoqtConnection, doc: unknown, opts: { pausePublish?: boolean } = {}): Received {
-    const received: Received = { publishes: [], objects: [] };
+    const received: Received = { publishes: [], objects: [], aliases: new Map() };
     let nextAlias = 41n;
     server.onSubscribe = (requestId, _ns, trackName) => {
         void (async () => {
@@ -45,7 +46,9 @@ function wireServer(server: MoqtConnection, doc: unknown, opts: { pausePublish?:
                     parameters: new Map([[0x09n, [{ group: 5n, object: 0n }]]]) as never,
                 });
             } else {
-                await server.acceptSubscribe(requestId, nextAlias++);
+                const alias = nextAlias++;
+                received.aliases.set(td.decode(trackName), alias);
+                await server.acceptSubscribe(requestId, alias);
             }
         })();
     };
@@ -67,7 +70,8 @@ function wireServer(server: MoqtConnection, doc: unknown, opts: { pausePublish?:
     return received;
 }
 
-async function startPlayer(doc: unknown, analytics?: boolean, pausePublish = false, extra: Partial<MoqtPlayerConfig> = {}) {
+/** `analytics` null leaves the option out. */
+async function startPlayer(doc: unknown, analytics: boolean | null = true, pausePublish = false, extra: Partial<MoqtPlayerConfig> = {}) {
     const { client, server, errors } = await connectedPair(18);
     const received = wireServer(server as unknown as MoqtConnection, doc, { pausePublish });
     const player = new MoqtPlayer({
@@ -76,7 +80,7 @@ async function startPlayer(doc: unknown, analytics?: boolean, pausePublish = fal
         connection: client as unknown as MoqtConnection,
         createTransport: async () => ({}) as never,
         draftVersion: 18,
-        ...(analytics !== undefined ? { analytics } : {}),
+        ...(analytics !== null ? { analytics } : {}),
         ...extra,
     });
     await player.load();
@@ -115,16 +119,15 @@ const reportsOf = (objects: MoqtObject[]): MetricReport[] => objects.filter((o) 
 const sessionUids = (objects: MoqtObject[]): unknown[] => reportsOf(objects)
     .map((r) => r.sets.find((s) => s.type === 'session')?.['sessionUid']);
 
-/** A relay endpoint whose SETUP carries SESSION_UID with every byte `fill`: 8 as an integer, else 16 bytes. */
-function relayEndpoint(fill: number, doc: unknown, integer = false) {
+/** A relay endpoint whose SETUP carries SESSION_UID with every byte `fill`. */
+function relayEndpoint(fill: number, doc: unknown) {
     const { a, b } = createLoopback({}, {});
     const server = new Connection(18, { role: 'server' });
     const gate = (server.session as unknown as { setupGate: { createSetup18(o: unknown): { setupOptions: Map<bigint, unknown[]> } } }).setupGate;
     const createSetup18 = gate.createSetup18.bind(gate);
     gate.createSetup18 = (o) => {
         const setup = createSetup18(o);
-        if (integer) setup.setupOptions.set(SESSION_UID_OPTION, [BigInt(`0x${fill.toString(16).repeat(8)}`)]);
-        else setup.setupOptions.set(SESSION_UID_BYTES_OPTION, [new Uint8Array(16).fill(fill)]);
+        setup.setupOptions.set(SESSION_UID_OPTION, [BigInt(`0x${fill.toString(16).repeat(8)}`)]);
         return setup;
     };
     const received = wireServer(server as unknown as MoqtConnection, doc);
@@ -147,7 +150,7 @@ describe('player analytics over the d18 loopback', () => {
         expect(data.length).toBeGreaterThanOrEqual(2);
         const reports = data.map((o) => JSON.parse(td.decode((o as { payload: Uint8Array }).payload)) as MetricReport);
         expect(reports[0]!.version).toBe('draft-00');
-        expect(reports[0]!.reporter).toEqual({ id: ns[3], role: 'subscriber' });
+        expect(reports[0]!.reporter).toEqual({ id: ns[3] });
         expect(reports.map((r) => r.sequence)).toEqual(reports.map((_, i) => i));
         const groups = data.map((o) => BigInt(o.groupId));
         expect(groups.every((g, i) => i === 0 || g > groups[i - 1]!)).toBe(true);
@@ -156,7 +159,10 @@ describe('player analytics over the d18 loopback', () => {
         expect(types).toContain('session');
         expect(types).toContain('playback');
         expect(types.every((t) => ANALYTICS_ENTRY.metricSets.includes(t))).toBe(true);
-        expect(reports[0]!.sets.find((s) => s.type === 'session')).toMatchObject({ version: 'draft-18', state: 'established' });
+        expect(reports[0]!.sets.find((s) => s.type === 'session')).toMatchObject({
+            id: 'session:1', role: 'client', version: 'draft-18', state: 'established',
+        });
+        expect(reports[0]!.sets.find((s) => s.type === 'playback')).toMatchObject({ id: 'playback:1' });
         expect(sessionUids(received.objects)[0]).toBeUndefined();
         // The loopback has no transport stats, so nothing to refer to.
         expect(types).not.toContain('transport');
@@ -165,8 +171,40 @@ describe('player analytics over the d18 loopback', () => {
         await player.destroy();
     });
 
-    it('reports each session\'s ID from the relay, across a migration and never in the log', async () => {
-        const relays = [relayEndpoint(0xa1, catalog([ANALYTICS_ENTRY]), true), relayEndpoint(0xb2, catalog([ANALYTICS_ENTRY]))];
+    it('labels each set by type and key, and reports the track\'s namespace, name and frame jitter', async () => {
+        const sets = [...ANALYTICS_ENTRY.metricSets, 'inbound-media', 'environment'];
+        const { player, received, errors, server } = await startPlayer(catalog([{ ...ANALYTICS_ENTRY, metricSets: sets }]), true, false, locPath());
+        await waitFor(() => received.aliases.has('video'), 3000);
+        const alias = varint(received.aliases.get('video')!);
+        const profile = { wireProfile: locWireProfileForDraft(18) };
+        for (let g = 1n; g <= 3n; g++) {
+            const sid = await server.openSubgroup(alias, varint(g), varint(0n), { endOfGroup: true, publisherPriority: 1, firstObject: true, hasExtensions: true });
+            for (let o = 0n; o < 3n; o++) {
+                const captureUs = ((g - 1n) * 3n + o) * 33_333n;
+                await server.sendObject(sid, varint(o), new Uint8Array(100), encodeLocHeaders({ captureTimestamp: captureUs }, profile));
+                await sleep(5);
+            }
+            await server.closeSubgroup(sid);
+        }
+        const full = (r: MetricReport) => r.sets.some((s) => s.type === 'inbound-media' && s['jitter'] !== undefined);
+        await waitFor(() => reportsOf(received.objects).some(full), 3000);
+        const report = reportsOf(received.objects).find(full)!;
+        const byType = new Map(report.sets.map((s) => [s.type, s]));
+        expect([...byType.keys()].sort()).toEqual(['environment', 'inbound-media', 'inbound-track', 'playback', 'session']);
+        expect(byType.get('inbound-track')).toMatchObject({
+            id: 'inbound-track:1:video', namespace: ['live', 'broadcast'], trackName: 'video', sessionId: 'session:1',
+            objectsReceived: 9, groupsReceived: 3,
+        });
+        expect(byType.get('inbound-media')).toMatchObject({ id: 'inbound-media:1:video', trackId: 'inbound-track:1:video' });
+        expect(byType.get('inbound-media')!['jitter']).toBeGreaterThan(0);
+        expect(byType.get('playback')).toMatchObject({ id: 'playback:1', trackIds: ['inbound-track:1:video'], switchCount: 0 });
+        expect(byType.get('environment')).toMatchObject({ id: 'environment:1' });
+        expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
+    it('reports each session\'s ID and set labels, one reporter ID and one sequence across a migration, never the ID in the log', async () => {
+        const relays = [relayEndpoint(0xa1, catalog([ANALYTICS_ENTRY])), relayEndpoint(0xb2, catalog([ANALYTICS_ENTRY]))];
         const dial = relays.map((r) => r.a);
         const lines: string[] = [];
         const log = (msg: string, ...args: unknown[]) => { lines.push([msg, ...args.map((v) => (v instanceof Uint8Array ? `${v}` : String(v)))].join(' ')); };
@@ -176,6 +214,7 @@ describe('player analytics over the d18 loopback', () => {
             createTransport: async () => dial.shift() as never,
             createConnection: () => new Connection(18) as unknown as MoqtConnection,
             draftVersion: 18,
+            analytics: true,
             logLevel: 'debug',
             logger: { error: log, warn: log, info: log, debug: log },
         });
@@ -184,7 +223,13 @@ describe('player analytics over the d18 loopback', () => {
         await player.migrate(new Connection(18) as unknown as MoqtConnection);
         await waitFor(() => sessionUids(relays[1]!.received.objects).length >= 1, 3000);
         expect(new Set(sessionUids(relays[0]!.received.objects))).toEqual(new Set(['a1'.repeat(8)]));
-        expect(new Set(sessionUids(relays[1]!.received.objects))).toEqual(new Set(['b2'.repeat(16)]));
+        expect(new Set(sessionUids(relays[1]!.received.objects))).toEqual(new Set(['b2'.repeat(8)]));
+        const [before, after] = relays.map((r) => reportsOf(r.received.objects));
+        const sessionIds = (rs: MetricReport[]) => new Set(rs.flatMap((r) => r.sets.filter((s) => s.type === 'session').map((s) => s.id)));
+        expect(sessionIds(before!)).toEqual(new Set(['session:1']));
+        expect(sessionIds(after!)).toEqual(new Set(['session:2']));
+        expect(new Set([...before!, ...after!].map((r) => r.reporter.id)).size).toBe(1);
+        expect(after![0]!.sequence).toBe(before!.at(-1)!.sequence! + 1);
         expect(lines.length).toBeGreaterThan(0);
         const decimal = BigInt(`0x${'a1'.repeat(8)}`).toString();
         expect(lines.filter((l) => /(a1){4}|(b2){4}|(161,){4}|(178,){4}/i.test(l) || l.includes(decimal))).toEqual([]);
@@ -239,7 +284,7 @@ describe('player analytics over the d18 loopback', () => {
         await player.destroy();
     });
 
-    it('reports the application\'s userId, client and location, and only id and role without them', async () => {
+    it('reports the application\'s userId, client and location, and only the id without them', async () => {
         const reports = (objects: MoqtObject[]) => objects.filter((o) => o.kind === 'data')
             .map((o) => JSON.parse(td.decode((o as { payload: Uint8Array }).payload)) as MetricReport);
         const withInfo = await startPlayer(catalog([ANALYTICS_ENTRY]), undefined, false, {
@@ -250,14 +295,14 @@ describe('player analytics over the d18 loopback', () => {
         });
         await waitFor(() => reports(withInfo.received.objects).length >= 1, 3000);
         expect(reports(withInfo.received.objects)[0]!.reporter).toMatchObject({
-            role: 'subscriber', userId: 'u-1', client: { appName: 'Test App', appVersion: '1.2.3' },
+            userId: 'u-1', client: { appName: 'Test App', appVersion: '1.2.3' },
             location: { country: 'US', region: 'US-AZ' },
         });
         await withInfo.player.destroy();
 
         const without = await startPlayer(catalog([ANALYTICS_ENTRY]), undefined, false, { analyticsReporter: { detectClient: false } });
         await waitFor(() => reports(without.received.objects).length >= 1, 3000);
-        expect(Object.keys(reports(without.received.objects)[0]!.reporter).sort()).toEqual(['id', 'role']);
+        expect(Object.keys(reports(without.received.objects)[0]!.reporter)).toEqual(['id']);
         await without.player.destroy();
     });
 
@@ -284,6 +329,13 @@ describe('player analytics over the d18 loopback', () => {
         await waitFor(() => reportsOf(received.objects).length >= 1, 3000);
         expect(reportsOf(received.objects)[0]!.sets.some((s) => s.type === 'environment')).toBe(expected);
         expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
+    it('publishes nothing unless configured to, though the catalog asks', async () => {
+        const { player, received } = await startPlayer(catalog([ANALYTICS_ENTRY]), null);
+        await sleep(700);
+        expect(received.publishes).toEqual([]);
         await player.destroy();
     });
 
@@ -330,6 +382,7 @@ describe('player analytics over the d18 loopback', () => {
                 createTransport: async (u: string) => { dialed.push(u); return collector.a as never; },
                 createConnection: () => new Connection(18) as unknown as MoqtConnection,
                 draftVersion: 18,
+                analytics: true,
             });
             await player.load();
             await settle();
@@ -343,7 +396,7 @@ describe('player analytics over the d18 loopback', () => {
             expect(collector.publishes).toHaveLength(1);
             expect(td.decode(collector.publishes[0]!.trackName)).toBe('analytics');
             const report = JSON.parse(td.decode((collector.objects.find((o) => o.kind === 'data') as { payload: Uint8Array }).payload)) as MetricReport;
-            expect(report.reporter.role).toBe('subscriber');
+            expect(report.sets.find((s) => s.type === 'session')).toMatchObject({ id: 'session:1', role: 'client' });
             expect(media.publishes).toEqual([]);
             await player.destroy();
         });
@@ -358,10 +411,11 @@ describe('player analytics over the d18 loopback', () => {
                 createTransport: async (u: string) => (u === uri ? collector.a : media.a) as never,
                 createConnection: () => new Connection(18) as unknown as MoqtConnection,
                 draftVersion: 18,
+                analytics: true,
             });
             await player.load();
             await waitFor(() => sessionUids(collector.received.objects).length >= 1, 3000);
-            expect(sessionUids(collector.received.objects)[0]).toBe('a1'.repeat(16));
+            expect(sessionUids(collector.received.objects)[0]).toBe('a1'.repeat(8));
             await player.destroy();
         });
 

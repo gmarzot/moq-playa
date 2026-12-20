@@ -1,12 +1,14 @@
-/** SESSION_UID: the ID a relay gives a session in its SETUP (SERVER_SETUP on draft 16). */
+/** SESSION_UID: the 64-bit ID a relay gives a session in its SETUP, on draft 18 and later. */
 import { describe, it, expect } from 'vitest';
 import { Session } from './session.js';
 import { EndpointRole, SessionState } from './types.js';
 import { createControlCodec } from '../control/codec.js';
-import { SESSION_UID_BYTES_OPTION, SESSION_UID_OPTION, SetupParam } from '../control/parameters.js';
+import { SESSION_UID_OPTION, SetupParam } from '../control/parameters.js';
 import { varint } from '../primitives/varint.js';
 import type { ControlMessage } from '../control/messages.js';
 
+/** A Setup Option type other than SESSION_UID's. */
+const BYTES_OPTION = varint(0xa11c1d);
 const UID = Uint8Array.from({ length: 16 }, (_, i) => i * 16 + 1);
 const MAX_UINT64 = (1n << 64n) - 1n;
 const hex = (bytes: Uint8Array | undefined): string | undefined =>
@@ -28,20 +30,9 @@ function connect(draft: 16 | 18 | 22, options: Options): Session {
   return client;
 }
 
-describe.each([16, 18, 22] as const)('draft-%i SESSION_UID, 16 bytes', (draft) => {
-  it('is read from the relay\'s setup message', () => {
-    expect(connect(draft, [[SESSION_UID_BYTES_OPTION, [UID]]]).sessionUid).toEqual(UID);
-  });
-
-  it.each([
-    ['absent', []],
-    ['empty', [new Uint8Array(0)]],
-    ['too short', [UID.slice(1)]],
-    ['too long', [new Uint8Array(17)]],
-    ['repeated', [UID, UID]],
-  ])('is undefined and the session goes on when the option is %s', (_name, values) => {
-    const options: Options = values.length > 0 ? [[SESSION_UID_BYTES_OPTION, values]] : [];
-    expect(connect(draft, options).sessionUid).toBeUndefined();
+describe.each([16, 18, 22] as const)('draft-%i SESSION_UID', (draft) => {
+  it('is not read from a 16-byte option', () => {
+    expect(connect(draft, [[BYTES_OPTION, [UID]]]).sessionUid).toBeUndefined();
   });
 
   it('is not sent by a client', () => {
@@ -49,7 +40,6 @@ describe.each([16, 18, 22] as const)('draft-%i SESSION_UID, 16 bytes', (draft) =
     const msg = (actions[0] as unknown as { message: { parameters?: Map<bigint, unknown>; setupOptions?: Map<bigint, unknown> } }).message;
     const keys = [...(msg.parameters ?? msg.setupOptions)!.keys()];
     expect(keys).not.toContain(SESSION_UID_OPTION);
-    expect(keys).not.toContain(SESSION_UID_BYTES_OPTION);
   });
 });
 
@@ -62,14 +52,13 @@ describe.each([18, 22] as const)('draft-%i SESSION_UID, 64-bit integer', (draft)
     expect(hex(connect(draft, [[SESSION_UID_OPTION, [value]]]).sessionUid)).toBe(digits);
   });
 
-  it('wins over the 16-byte form', () => {
-    const client = connect(draft, [[SESSION_UID_OPTION, [7n]], [SESSION_UID_BYTES_OPTION, [UID]]]);
+  it('is read beside a 16-byte option', () => {
+    const client = connect(draft, [[SESSION_UID_OPTION, [7n]], [BYTES_OPTION, [UID]]]);
     expect(hex(client.sessionUid)).toBe('0000000000000007');
   });
 
-  it('repeated, leaves the 16-byte form or none', () => {
-    expect(connect(draft, [[SESSION_UID_OPTION, [1n, 2n]], [SESSION_UID_BYTES_OPTION, [UID]]]).sessionUid).toEqual(UID);
-    expect(connect(draft, [[SESSION_UID_OPTION, [1n, 2n]]]).sessionUid).toBeUndefined();
+  it('repeated, is none and the session goes on', () => {
+    expect(connect(draft, [[SESSION_UID_OPTION, [1n, 2n]], [BYTES_OPTION, [UID]]]).sessionUid).toBeUndefined();
   });
 });
 
@@ -79,6 +68,6 @@ it('draft 16 ignores the integer form', () => {
 
 it('a server ignores SESSION_UID from a client', () => {
   const server = new Session(EndpointRole.SERVER, 18);
-  server.handleControlMessage({ type: 'SETUP', setupOptions: new Map([[SESSION_UID_OPTION, [5n]], [SESSION_UID_BYTES_OPTION, [UID]]]) } as never);
+  server.handleControlMessage({ type: 'SETUP', setupOptions: new Map([[SESSION_UID_OPTION, [5n]]]) } as never);
   expect(server.sessionUid).toBeUndefined();
 });

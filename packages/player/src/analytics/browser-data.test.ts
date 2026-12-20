@@ -4,7 +4,7 @@ import type { EnvironmentScope } from './index.js';
 
 describe('transport set from WebTransport stats', () => {
   it('reports bytesSent with its overhead, and not at all from one of the two', () => {
-    const set = (stats: Record<string, number>) => transportSet('T1', 'S1', 9, stats, new LostPackets());
+    const set = (stats: Record<string, number>) => transportSet('transport:1', 'session:1', 9, stats, new LostPackets());
     expect(set({ bytesSent: 1000, bytesSentOverhead: 50 })).toMatchObject({ bytesSent: 1050 });
     expect(set({ bytesSent: 1000 })).not.toHaveProperty('bytesSent');
     expect(set({ bytesSentOverhead: 50 })).not.toHaveProperty('bytesSent');
@@ -12,9 +12,9 @@ describe('transport set from WebTransport stats', () => {
 
   it('reports packetsLost as a count that never goes down', () => {
     const lost = new LostPackets();
-    const report = (packetsLost: number) => transportSet('T1', 'S1', 9, { packetsLost }, lost)['packetsLost'];
+    const report = (packetsLost: number) => transportSet('transport:1', 'session:1', 9, { packetsLost }, lost)['packetsLost'];
     expect([3, 5, 4, 4, 6].map(report)).toEqual([3, 5, 5, 5, 7]);
-    expect(transportSet('T1', 'S1', 9, {}, lost)).not.toHaveProperty('packetsLost');
+    expect(transportSet('transport:1', 'session:1', 9, {}, lost)).not.toHaveProperty('packetsLost');
     expect(report(7)).toBe(8);
   });
 });
@@ -122,11 +122,11 @@ describe('EnvironmentMonitor', () => {
     h.tasks([{ duration: 60 }, { duration: 90 }]);
     h.pending.push({ duration: 50 });
     h.pressure('serious');
-    expect(m.sample('E1', 9)).toEqual({
-      type: 'environment', id: 'E1', timestamp: 9, visible: true, networkType: 'wifi', downlinkEstimate: 9_750_000,
-      networkRttEstimate: 0.05, saveData: false, cpuPressure: 'serious', blockedTime: 0.2,
+    expect(m.sample('environment:1', 9)).toEqual({
+      type: 'environment', id: 'environment:1', timestamp: 9, visible: true, networkType: 'wifi', downlinkEstimate: 9_750_000,
+      networkRttEstimate: 0.05, saveData: false, cpuPressure: 'serious', totalBlockedTime: 0.2,
     });
-    expect(m.sample('E1', 10)).toMatchObject({ blockedTime: 0.2 });
+    expect(m.sample('environment:1', 10)).toMatchObject({ totalBlockedTime: 0.2 });
     m.stop();
     expect(h.disconnected).toBe(2);
   });
@@ -135,7 +135,7 @@ describe('EnvironmentMonitor', () => {
     const { scope } = fullScope();
     const m = new EnvironmentMonitor(2000, asScope(scope));
     scope.document.visibilityState = 'hidden';
-    expect(m.sample('E1', 9)).toMatchObject({ visible: false });
+    expect(m.sample('environment:1', 9)).toMatchObject({ visible: false });
   });
 
   it('leaves out a CPU pressure whose records stopped, and reports it again when they resume', () => {
@@ -144,21 +144,21 @@ describe('EnvironmentMonitor', () => {
     const m = new EnvironmentMonitor(2000, asScope(scope), () => now);
     h.pressure('fair');
     now = 4000;
-    expect(m.sample('E1', now)).toMatchObject({ visible: true, cpuPressure: 'fair' });
+    expect(m.sample('environment:1', now)).toMatchObject({ visible: true, cpuPressure: 'fair' });
     now = 4001;
-    expect(m.sample('E1', now)).not.toHaveProperty('cpuPressure');
+    expect(m.sample('environment:1', now)).not.toHaveProperty('cpuPressure');
     h.pressure('fair');
-    expect(m.sample('E1', now)).toMatchObject({ cpuPressure: 'fair' });
+    expect(m.sample('environment:1', now)).toMatchObject({ cpuPressure: 'fair' });
   });
 
   it.each([['none', undefined], ['unknown', undefined], ['bluetooth', 'other'], ['ethernet', 'ethernet'], ['future', undefined]])(
     'reports network type %s as %s', (type, expected) => {
       const m = new EnvironmentMonitor(2000, asScope({ navigator: { connection: { type } } }));
-      expect(m.sample('E1', 9)['networkType']).toBe(expected);
+      expect(m.sample('environment:1', 9)['networkType']).toBe(expected);
     });
 
   it('leaves out what the browser lacks, refuses or gets wrong', async () => {
-    expect(new EnvironmentMonitor(2000, {}).sample('E1', 9)).toEqual({ type: 'environment', id: 'E1', timestamp: 9 });
+    expect(new EnvironmentMonitor(2000, {}).sample('environment:1', 9)).toEqual({ type: 'environment', id: 'environment:1', timestamp: 9 });
     const { h, scope } = fullScope();
     const refusing = {
       ...scope,
@@ -168,9 +168,9 @@ describe('EnvironmentMonitor', () => {
     };
     const m = new EnvironmentMonitor(2000, asScope(refusing));
     await Promise.resolve();
-    expect(m.sample('E1', 9)).toEqual({ type: 'environment', id: 'E1', timestamp: 9, visible: true });
+    expect(m.sample('environment:1', 9)).toEqual({ type: 'environment', id: 'environment:1', timestamp: 9, visible: true });
     h.pressure('melting');
-    expect(m.sample('E1', 9)).not.toHaveProperty('cpuPressure');
+    expect(m.sample('environment:1', 9)).not.toHaveProperty('cpuPressure');
     m.stop();
   });
 });

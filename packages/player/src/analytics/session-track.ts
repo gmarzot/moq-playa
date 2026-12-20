@@ -69,6 +69,7 @@ export interface SessionAnalyticsOptions {
   readonly collect: (now: number, environment: boolean) => MetricSet[] | Promise<MetricSet[]>;
   /** A fresh track alias for the served track. */
   readonly nextAlias: () => bigint;
+  readonly reporterId?: string;
   readonly reporter?: ReporterInfo | Promise<ReporterInfo>;
   readonly log?: AnalyticsLog;
   /** Wall clock, ms since the epoch. */
@@ -82,7 +83,7 @@ export interface SessionAnalyticsOptions {
 
 /** The session track of one session, both directions. */
 export class SessionAnalytics {
-  readonly reporterId = newReporterId();
+  readonly reporterId: string;
   private readonly now: () => number;
   private readonly info: Promise<ReporterInfo>;
   private guidanceInEffect: Guidance | null = null;
@@ -96,6 +97,7 @@ export class SessionAnalytics {
   private stopped = false;
 
   constructor(private readonly conn: SessionTrackConnection, private readonly opts: SessionAnalyticsOptions) {
+    this.reporterId = opts.reporterId ?? newReporterId();
     this.now = opts.now ?? Date.now;
     this.info = Promise.resolve(opts.reporter).then(reporterInfo, () => ({}));
   }
@@ -180,7 +182,7 @@ export class SessionAnalytics {
     }
     const report: MetricReport = {
       version: ANALYTICS_REPORT_VERSION,
-      reporter: { id: this.reporterId, role: 'subscriber', ...await this.info },
+      reporter: { id: this.reporterId, ...await this.info },
       generatedAt: now,
       sequence: this.sequence,
       sets: wanted ? sets.filter((s) => wanted.includes(s.type)) : sets.filter((s) => s.type !== 'environment'),
