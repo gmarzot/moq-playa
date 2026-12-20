@@ -13570,7 +13570,7 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
     let nowUs = 0;
     const first = createMockAdapter();
     (first as any).draftVersion = 22;
-    const createTransport = vi.fn(async (_url: string, _hint?: { draftVersion?: number }) => ({}) as any);
+    const createTransport = vi.fn(async (_url: string, _hint?: { draftVersion?: number }) => ({ protocol: 'moqt-22' }) as any);
     const { player } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
     createTransport.mockRejectedValue(new Error('relay down'));
     vi.useFakeTimers();
@@ -13595,7 +13595,7 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
     let nowUs = 0;
     const first = createMockAdapter();
     (first as any).draftVersion = 18;
-    const createTransport = vi.fn(async (_url: string, _hint?: { draftVersion?: number }) => ({}) as any);
+    const createTransport = vi.fn(async (_url: string, _hint?: { draftVersion?: number }) => ({ protocol: 'moqt-18' }) as any);
     const { player } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
     (player as any).movedToUrl = 'https://moved.example.com/moq';
     createTransport.mockRejectedValue(new Error('relay down'));
@@ -13618,7 +13618,7 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
   it('no draft hint with a configured draft, or for a GOAWAY naming another relay', async () => {
     const first = createMockAdapter();
     (first as any).draftVersion = 18;
-    const createTransport = vi.fn(async (_url: string, _hint?: { draftVersion?: number }) => ({}) as any);
+    const createTransport = vi.fn(async (_url: string, _hint?: { draftVersion?: number }) => ({ protocol: 'moqt-18' }) as any);
     const { player } = await loaded(first, { playing: true, createTransport, config: { draftVersion: 18 } });
     let from = createTransport.mock.calls.length;
     first._triggerGoawayNotice({ scope: 'session', newSessionUri: '' });
@@ -13634,6 +13634,42 @@ describe('MoqtPlayer — reconnect after the session closes', () => {
     await vi.waitFor(() => expect(createTransport.mock.calls.length).toBeGreaterThan(from));
     expect(createTransport.mock.calls[from]![1]).toBeUndefined();
     await second.player.destroy();
+  });
+
+  it('no draft hint for a session that joined without a protocol offer', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    const createTransport = vi.fn(async (_url: string, _hint?: { draftVersion?: number }) => ({}) as any);
+    const { player } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
+    createTransport.mockRejectedValue(new Error('relay down'));
+    vi.useFakeTimers();
+    const from = createTransport.mock.calls.length;
+    first._triggerGoawayNotice({ scope: 'session', newSessionUri: '' });
+    await vi.advanceTimersByTimeAsync(0);
+    first._triggerClose(0x0, 'relay restarting');
+    for (let i = 0; i < 3; i++) { nowUs += 500_000; await vi.advanceTimersByTimeAsync(500); }
+    const hints = createTransport.mock.calls.slice(from).map((c) => c[1]);
+    expect(hints.length).toBeGreaterThan(2);
+    expect(hints.every((h) => h === undefined)).toBe(true);
+    await player.destroy();
+  });
+
+  it('migrations off a draining relay that stays open offer every draft after the restart window', async () => {
+    let nowUs = 0;
+    const first = createMockAdapter();
+    (first as any).draftVersion = 22;
+    const createTransport = vi.fn(async (_url: string, _hint?: { draftVersion?: number }) => ({ protocol: 'moqt-22' }) as any);
+    const { player } = await loaded(first, { playing: true, createTransport, config: { clock: { now: () => nowUs } } });
+    createTransport.mockRejectedValue(new Error('draining'));
+    vi.useFakeTimers();
+    const tick = async (ms: number) => { nowUs += ms * 1000; await vi.advanceTimersByTimeAsync(ms); };
+    const from = createTransport.mock.calls.length;
+    first._triggerGoawayNotice({ scope: 'session', newSessionUri: '' });
+    // Retries 1, 2, 4 and 8 s apart: at 0, 1, 3, 7 and 15 s.
+    for (let i = 0; i < 16; i++) await tick(1000);
+    const hints = createTransport.mock.calls.slice(from).map((c) => c[1]);
+    expect(hints).toEqual([...Array(4).fill({ draftVersion: 22 }), undefined]);
+    await player.destroy();
   });
 
   it('a GOAWAY naming this relay with its default port written out is a restart too', async () => {
