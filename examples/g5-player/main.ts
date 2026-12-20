@@ -452,6 +452,18 @@ function formatTime(ms: number): string {
 
 async function main(): Promise<void> {
   initBuildInfo(log);
+  const setCatalogHidden = (hidden: boolean): void => {
+    layoutEl.classList.toggle('cat-hidden', hidden);
+    catToggle.setAttribute('aria-pressed', String(!hidden));
+    catToggle.title = hidden ? 'Show the catalog' : 'Hide the catalog';
+  };
+  // Shown by default; a hide sticks for this tab's reloads; set before relay discovery awaits.
+  setCatalogHidden(rememberedOpen('g5-catalog-open') === false);
+  catToggle.addEventListener('click', () => {
+    const hidden = !layoutEl.classList.contains('cat-hidden');
+    setCatalogHidden(hidden);
+    storeOpen('g5-catalog-open', !hidden);
+  });
   if (migratedLatencyQuery !== null) {
     log(`URL: retired latency params rewritten (${migratedLatencyQuery} → ${location.search || 'none'})`);
   }
@@ -2598,22 +2610,10 @@ async function main(): Promise<void> {
     log(`Catalog raw #${rawSeen}: ${bytes}B ${head}`);
   });
 
-  const setCatalogHidden = (hidden: boolean): void => {
-    layoutEl.classList.toggle('cat-hidden', hidden);
-    catToggle.setAttribute('aria-pressed', String(!hidden));
-    catToggle.title = hidden ? 'Show the catalog' : 'Hide the catalog';
-  };
   wireCopy(logCopy, () => logEl.textContent ?? '');
   logCopy.addEventListener('click', (e) => e.preventDefault());
   rememberOpen(document.getElementById('log-panel') as HTMLDetailsElement, 'g5-log-open');
   wireCopy(catCopy, () => catJson.textContent ?? '');
-  // Shown by default; a hide sticks for this tab's reloads.
-  setCatalogHidden(rememberedOpen('g5-catalog-open') === false);
-  catToggle.addEventListener('click', () => {
-    const hidden = !layoutEl.classList.contains('cat-hidden');
-    setCatalogHidden(hidden);
-    storeOpen('g5-catalog-open', !hidden);
-  });
 
   // ── Controls ──────────────────────────────────────────────────────
 
