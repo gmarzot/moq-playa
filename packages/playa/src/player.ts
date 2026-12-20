@@ -791,8 +791,8 @@ export class Player {
       startLevel: opts.startLevel ?? DEFAULTS.startLevel,
       clock: this.audioClock,
       // Every transport, a reconnect's included, records what the browser applied.
-      createTransport: async (url: string) => {
-        const transport = await transportFactory(url);
+      createTransport: async (url, hint) => {
+        const transport = await transportFactory(url, hint);
         this._congestionControl = transport.congestionControl;
         return transport;
       },

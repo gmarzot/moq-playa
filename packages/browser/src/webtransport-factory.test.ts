@@ -364,6 +364,23 @@ describe('createWebTransport protocol fallback', () => {
     expect(constructed).toHaveLength(1);
   });
 
+  it('a hint narrows auto mode to that draft alone, with no fallback', async () => {
+    stubWebTransport({ rejectAlways: true });
+    await expect(createWebTransport()('https://r:4433', { draftVersion: 22 }))
+      .rejects.toThrow(/protocols=\[moqt-22\]/);
+    expect(constructed.map((c) => c.options.protocols)).toEqual([['moqt-22']]);
+
+    stubWebTransport({ accept: ['moqt-18', 'moqt-22'] });
+    expect((await createWebTransport()('https://r:4433', { draftVersion: 18 })).protocol).toBe('moqt-18');
+    expect(constructed).toHaveLength(1);
+  });
+
+  it('a pinned draft wins over the hint', async () => {
+    stubWebTransport({});
+    await createWebTransport({ draftVersion: 16 })('https://r:4433', { draftVersion: 22 });
+    expect(constructed.map((c) => c.options.protocols)).toEqual([['moqt-16']]);
+  });
+
   it('does not retry when no protocols were offered (draft-14 path)', async () => {
     stubWebTransport({ rejectAlways: true });
     await expect(createWebTransport({ draftVersion: 14 })('https://r:4433'))

@@ -102,7 +102,7 @@ export type { PlayerStateValue } from './state.js';
 export type { MoqtPlayerConfig } from './config.js';
 export type { PlayerAuthorization } from './config.js';
 /** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */
-export type { AnalyticsReporterConfig } from './config.js';
+export type { AnalyticsReporterConfig, TransportConnectHint } from './config.js';
 export { catToken, AuthorizationError } from '@openmoq/webtransport';
 export type { AuthorizationToken, AuthorizationContext, AuthorizationProvider, AuthorizationOperation } from '@openmoq/webtransport';
 export {

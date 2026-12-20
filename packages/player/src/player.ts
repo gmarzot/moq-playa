@@ -54,6 +54,7 @@ import {
   DEFAULT_PLAYER_CONFIG,
   validateConfig,
   type MoqtPlayerConfig,
+  type TransportConnectHint,
 } from './config.js';
 import { createPlayerError, PlayerErrorCode, type PlayerError, type ErrorSeverity, type PlayerErrorCodeValue } from './errors.js';
 import { createLogger, LOG_LEVELS, type LoggerLike } from './logger.js';
@@ -910,6 +911,8 @@ export class MoqtPlayer {
     carried: number;
     /** Until then the relay is restarting: tried every RESTART_RETRY_MS, outside the limit. */
     readonly restartUntilUs: number;
+    /** The restarting relay and its last session's draft, offered alone until restartUntilUs. */
+    readonly restartHint: { readonly url: string; readonly draftVersion: DraftVersion } | null;
     restartAnnounced: boolean;
     /** Tries made: they alternate between the relay moved to and the configured one. */
     tries: number;
@@ -5181,13 +5184,17 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-transport-16 §8.4.1 (Graceful Subscriber Relay Switchover)
    */
   async migrate(newConnection: MoqtConnection): Promise<void> {
+    await this.migrateConfigured(newConnection);
+  }
+
+  private async migrateConfigured(newConnection: MoqtConnection, hint?: TransportConnectHint): Promise<void> {
     if (!this.config.createTransport) {
       throw new Error('Cannot migrate: createTransport not configured (external adapter mode)');
     }
     const createTransport = this.config.createTransport;
     const setupOptions = buildSetupOptions(this.config);
     this.connUrls.set(newConnection, this.config.url);
-    await this.runMigrationTransaction(newConnection, () => createTransport(buildConnectUrl(this.config)), setupOptions);
+    await this.runMigrationTransaction(newConnection, () => createTransport(buildConnectUrl(this.config), hint), setupOptions);
 
     this._stats.recordReconnect();
     this.log.info('Session migrated');
@@ -5637,8 +5644,10 @@ export class MoqtPlayer {
     const own = this.connection ? this.connUrls.get(this.connection) : undefined;
     if (own === undefined || !sameUrl(uri, own)) this.movedToUrl = uri === this.config.url ? null : uri;
     const source = this.connection;
+    // A GOAWAY naming this relay: offer it only this session's draft.
+    const hint = source !== null && source === this.restartingConn ? this.sessionDraftHint(source) : undefined;
     const newConnection = this.config.createConnection();
-    this.migrateToUrl(newConnection, uri).catch((err) => {
+    this.migrateToUrl(newConnection, uri, hint).catch((err) => {
       this.retryGoawayMigration(uri, attempt + 1, source);
       const cause = err instanceof Error ? err.message : String(err);
       if (attempt === 1) {
@@ -5672,6 +5681,13 @@ export class MoqtPlayer {
     }, delays[Math.min(attempt, delays.length) - 1]!);
   }
 
+  /** With no draft configured: the draft `conn` negotiated, to offer alone when redialling its relay. */
+  private sessionDraftHint(conn: MoqtConnection): { draftVersion: DraftVersion } | undefined {
+    if (this.config.draftVersion !== undefined) return undefined;
+    const draftVersion = (conn.session as MoqtConnection['session'] | undefined) ? conn.draftVersion : undefined;
+    return draftVersion !== undefined ? { draftVersion } : undefined;
+  }
+
   private clearGoawayRetry(): void {
     if (this.goawayRetry !== null) clearTimeout(this.goawayRetry);
     this.goawayRetry = null;
@@ -5693,11 +5709,11 @@ export class MoqtPlayer {
     }
   }
 
-  private async migrateToUrl(newConnection: MoqtConnection, url: string): Promise<void> {
+  private async migrateToUrl(newConnection: MoqtConnection, url: string, hint?: TransportConnectHint): Promise<void> {
     const createTransport = this.config.createTransport!;
     const setupOptions = buildSetupOptions(this.config, url);
     this.connUrls.set(newConnection, url);
-    await this.runMigrationTransaction(newConnection, () => createTransport(buildConnectUrl(this.config, url)), setupOptions);
+    await this.runMigrationTransaction(newConnection, () => createTransport(buildConnectUrl(this.config, url), hint), setupOptions);
 
     this._stats.recordReconnect();
     this.log.info('Session migrated to %s', url);
@@ -11640,8 +11656,12 @@ export class MoqtPlayer {
           MoqtPlayer.RESTART_RETRY_MS, MoqtPlayer.RESTART_RETRY_WINDOW_US / 1_000_000);
       }
       const restartUntilUs = restarting ? this.clock.now() + MoqtPlayer.RESTART_RETRY_WINDOW_US : 0;
+      const draftVersion = restarting ? this.sessionDraftHint(this.connection!)?.draftVersion : undefined;
+      const restartHint = draftVersion !== undefined
+        ? { url: this.connUrls.get(this.connection!) ?? this.config.url, draftVersion }
+        : null;
       this.reconnect = {
-        attempt: carried, carried, restartUntilUs, restartAnnounced: false, tries: 0, timer: null, closeReason,
+        attempt: carried, carried, restartUntilUs, restartHint, restartAnnounced: false, tries: 0, timer: null, closeReason,
       };
     }
     const r = this.reconnect;
@@ -11717,7 +11737,10 @@ export class MoqtPlayer {
     if (this._destroyed || this.reconnect !== r) return;
     const conn = this.config.createConnection!();
     const moved = r.tries++ % 2 === 0 ? this.movedToUrl : null;
-    (moved !== null ? this.migrateToUrl(conn, moved) : this.migrate(conn)).then(
+    const h = r.restartHint;
+    const hint = h && this.clock.now() < r.restartUntilUs && sameUrl(moved ?? this.config.url, h.url)
+      ? { draftVersion: h.draftVersion } : undefined;
+    (moved !== null ? this.migrateToUrl(conn, moved, hint) : this.migrateConfigured(conn, hint)).then(
       () => {
         if (this.reconnect !== r) return;
         this.reconnect = null;
