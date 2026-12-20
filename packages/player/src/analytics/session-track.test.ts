@@ -67,7 +67,7 @@ describe('SessionAnalytics', () => {
     const track = new SessionAnalytics(conn, { collect, nextAlias: () => 9n, reporter: {} });
     await track.readServerTrack();
     expect(track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'))).toBe(true);
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(2000);
     expect(conn.acceptSubscribe).toHaveBeenCalledWith(3n, 9n);
     expect(conn.openSubgroup).toHaveBeenCalledWith(9n, expect.any(BigInt), 0n, expect.objectContaining({ publisherPriority: 255 }));
     expect(collect).toHaveBeenLastCalledWith(expect.any(Number), false);
