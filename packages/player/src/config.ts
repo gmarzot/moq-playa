@@ -774,6 +774,13 @@ export interface DebugConfig {
   readonly analytics?: boolean;
 
   /**
+   * Serve this session's Metric Reports on `.session/analytics` when the relay subscribes, and
+   * follow the guidance on the relay's own (draft-marzot-moq-client-analytics, Session-Level
+   * Analytics Track; draft 18 and later). Default false; `analytics: false` turns it off too.
+   */
+  readonly sessionAnalytics?: boolean;
+
+  /**
    * Whether to dial an analytics collector the catalog names in `connectionURI`
    * (MSF-02 §13.6: only endpoints local policy permits). Default: the relay's host only.
    */

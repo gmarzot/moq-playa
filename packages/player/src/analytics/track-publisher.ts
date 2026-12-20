@@ -1,6 +1,7 @@
 /**
- * Publishes Metric Reports on an analytics track with PUBLISH: one report per group, the group
- * id the report's generatedAt (kept increasing), one object per group, lowest priority.
+ * Publishes Metric Reports on an analytics track, by PUBLISH or for a peer's accepted SUBSCRIBE: one
+ * report per group, the group id the report's generatedAt (kept increasing), one object per group,
+ * lowest priority.
  *
  * @see draft-marzot-moq-analytics, Analytics Tracks
  * @module
@@ -24,6 +25,8 @@ export interface AnalyticsPublishConnection {
   publishDone(requestId: bigint, statusCode: Varint, reason: string): Promise<void>;
   /** False while the peer holds the track at Forward State 0. */
   getPublishForwardState?(requestId: bigint): boolean | undefined;
+  /** The same for a subscription we accepted. */
+  getSubscribeForwardState?(requestId: bigint): boolean | undefined;
 }
 
 export interface AnalyticsLog {
@@ -46,6 +49,8 @@ export class AnalyticsTrackPublisher {
   /** Responses seen before publish() returned the request id: the peer can answer first. */
   private early: ControlMessage[] = [];
   private paused = false;
+  /** Serving a peer's SUBSCRIBE rather than our PUBLISH. */
+  private accepted = false;
 
   constructor(
     private readonly conn: AnalyticsPublishConnection,
@@ -71,6 +76,14 @@ export class AnalyticsTrackPublisher {
     const early = this.early;
     this.early = [];
     for (const msg of early) this.onControlMessage(msg);
+  }
+
+  /** Serve the peer's SUBSCRIBE `requestId`, already accepted with this track's alias, instead of sending PUBLISH. */
+  serveAccepted(requestId: bigint): void {
+    if (this._state !== 'idle') return;
+    this.requestId = requestId;
+    this.accepted = true;
+    this._state = 'active';
   }
 
   /** Claim this track's responses. Returns true when the message was this track's. */
@@ -155,7 +168,9 @@ export class AnalyticsTrackPublisher {
 
   /** Whether the peer holds the track at Forward State 0; logs each change. */
   private forwardPaused(): boolean {
-    const paused = this.requestId !== null && this.conn.getPublishForwardState?.(this.requestId) === false;
+    const id = this.requestId;
+    const paused = id !== null && (this.accepted
+      ? this.conn.getSubscribeForwardState?.(id) : this.conn.getPublishForwardState?.(id)) === false;
     if (paused !== this.paused) {
       this.paused = paused;
       this.log?.info(paused ? 'Analytics: %s paused (Forward State 0)' : 'Analytics: %s resumed', this.label());

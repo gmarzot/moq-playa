@@ -6771,6 +6771,23 @@ describe('draft-18 inbound reserved namespace → REQUEST_ERROR DOES_NOT_EXIST (
     expect(s.getIncomingSubscription(1n)).toBeUndefined(); // no dangling request state
     expect(noClose(actions)).toBe(true); // per-request error, NOT a session close
   });
+  it('a served session track admits its SUBSCRIBE; other .session names and FETCH are still refused', () => {
+    const s = client18();
+    s.serveSessionTrack('analytics');
+    const ok = s.handleControlMessage({ ...inSubscribe(1n, [f('.session')]), trackName: f('analytics') } as never);
+    expect(reqError(ok)).toBeUndefined();
+    expect(s.getIncomingSubscription(1n)).toBeDefined();
+    const other = s.handleControlMessage({ ...inSubscribe(3n, [f('.session')]), trackName: f('metrics') } as never);
+    expect(reqError(other)?.errorCode).toBe(RequestError.DOES_NOT_EXIST);
+    const nested = s.handleControlMessage({ ...inSubscribe(5n, [f('.session'), f('x')]), trackName: f('analytics') } as never);
+    expect(reqError(nested)?.errorCode).toBe(RequestError.DOES_NOT_EXIST);
+    const fetch = s.handleControlMessage({
+      type: 'FETCH', requestId: 7n,
+      fetch: { fetchType: 0x1, trackNamespace: [f('.session')], trackName: f('analytics'), startLocation: { group: 0n, object: 0n }, endLocation: { group: 9n, object: 0n } },
+      parameters: new Map(),
+    } as never);
+    expect(reqError(fetch)?.errorCode).toBe(RequestError.DOES_NOT_EXIST);
+  });
   it('inbound SUBSCRIBE under a single-period "." namespace → DOES_NOT_EXIST', () => {
     const s = client18();
     const actions = s.handleControlMessage(inSubscribe(1n, [f('.')]) as never);

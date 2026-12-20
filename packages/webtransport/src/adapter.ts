@@ -421,6 +421,14 @@ export class MoqtConnection {
     return this.session.sessionUid;
   }
 
+  private readonly servedSessionTracks = new Set<string>();
+
+  /** Admit a peer's SUBSCRIBE to `.session/<trackName>` (draft 18 and later); answer it from onSubscribe. Call before connect. */
+  serveSessionTrack(trackName: string): void {
+    this.servedSessionTracks.add(trackName);
+    this.session?.serveSessionTrack(trackName);
+  }
+
   /**
    * Transport statistics as the implementation reports them — RTT, loss,
    * send rate, stream and datagram counts — flattened to numbers one level
@@ -1509,6 +1517,7 @@ export class MoqtConnection {
     // PATH/AUTHORITY are forbidden over WebTransport but carry native-QUIC
     // routing information. The sans-I/O gate enforces the selected binding.
     this.session = new Session(this._role, version, { webtransport: transportKind === 'webtransport' });
+    for (const name of this.servedSessionTracks) this.session.serveSessionTrack(name);
     if (isRequestStreamDraft(version)) {
       this.codec = createControlCodec(version);
       this.framer = new ControlStreamFramer(this.codec);

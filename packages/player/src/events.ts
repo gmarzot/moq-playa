@@ -102,6 +102,20 @@ export interface SessionReconnectingEvent {
 }
 
 /**
+ * The session-level analytics track changed: the relay's own track answered (`serverTrack`),
+ * the relay's guidance changed (`delivery`), or reporting to the relay started, changed or
+ * ended (`intervalMs`, null when ended).
+ * @see draft-marzot-moq-client-analytics, Session-Level Analytics Track
+ */
+export interface SessionAnalyticsEvent {
+  readonly type: 'session_analytics';
+  readonly serverTrack?: boolean;
+  readonly delivery?: 'session' | 'collector' | 'none';
+  readonly metricSets?: readonly string[];
+  readonly intervalMs?: number | null;
+}
+
+/**
  * Session error (protocol violation, transport error).
  * @deprecated Use `error` event with structured PlayerError instead.
  * Retained for backward compatibility — fires alongside `error`.
@@ -787,6 +801,7 @@ export interface PlayerEventMap {
   session_migrated: SessionMigratedEvent;
   session_closed: SessionClosedEvent;
   session_reconnecting: SessionReconnectingEvent;
+  session_analytics: SessionAnalyticsEvent;
   session_error: SessionErrorEvent;
 
   // Errors (structured)
