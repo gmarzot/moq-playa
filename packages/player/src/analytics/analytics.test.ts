@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { CatalogTrack } from '@openmoq/msf';
 import type { ControlMessage, DraftVersion } from '@openmoq/transport';
 import {
-  AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, analyticsNamespace, findAnalyticsRequest,
+  AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, countSince, analyticsNamespace, findAnalyticsRequest,
   metricSet, bitrateSince, sessionSet, transportSet, LostPackets, ANALYTICS_PUBLISHER_PRIORITY,
   collectorTokens, sameHostCollector, tokenBytes, reporterInfo, framesPerSecondSince, inboundMediaSet, ArrivalJitter,
 } from './index.js';
@@ -390,6 +390,13 @@ describe('InboundTrackCounters', () => {
     c.record('video', 8n, 0n, 20);
     expect(c.sessionSnapshot('video')).toMatchObject({ objectsReceived: 1, bytesReceived: 20, groupsReceived: 1 });
     expect(c.snapshot('video')).toMatchObject({ objectsReceived: 2, bytesReceived: 30, groupsReceived: 2 });
+  });
+
+  it('counts from a base, and from zero when the count went back', () => {
+    expect(countSince(61, 31)).toBe(30);
+    expect(countSince(12, 31)).toBe(12);
+    expect(countSince(undefined, 31)).toBeUndefined();
+    expect(countSince(null, 31)).toBeNull();
   });
 
   it('derives a received bitrate between snapshots', () => {

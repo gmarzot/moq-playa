@@ -107,7 +107,7 @@ import {
 } from './timeline-manager.js';
 import { isDraft22, isRequestStreamDraft } from '@openmoq/transport';
 import {
-  AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, setLabel, newReporterId, bitrateSince,
+  AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, setLabel, newReporterId, bitrateSince, countSince,
   framesPerSecondSince, sessionSet, transportSet, collectorTokens, sameHostCollector, detectClient, inboundMediaSet,
   ArrivalJitter, LostPackets, RenderIntervals, EnvironmentMonitor, SessionAnalytics, isSessionAnalyticsTrack,
   SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS,
@@ -818,6 +818,8 @@ export class MoqtPlayer {
   private sessionCount = 0;
   /** Per-track receive counters for the analytics `inbound-track` sets. */
   private readonly inboundTracks = new InboundTrackCounters();
+  /** Decode counts when the current session began, so its inbound-media sets count from zero. */
+  private decodeBase = { framesDecoded: 0, framesDropped: 0, keyFramesDecoded: 0, mseFrames: 0, mseDropped: 0 };
   /** Each session's `.session/analytics`, with its own report marks. */
   private readonly sessionTracks = new Map<MoqtConnection, { readonly track: SessionAnalytics; readonly marks: ReportMarks }>();
   /** Reporter fields for Metric Reports, resolved once. */
@@ -6616,6 +6618,13 @@ export class MoqtPlayer {
   private beginAnalyticsSession(conn: MoqtConnection): void {
     this.sessionNumber(conn);
     this.inboundTracks.newSession();
+    const stats = this.stats;
+    const quality = this.mediaSource?.getPlaybackQuality?.() ?? null;
+    this.decodeBase = {
+      framesDecoded: stats.framesDecoded ?? 0, framesDropped: stats.framesDropped ?? 0,
+      keyFramesDecoded: stats.keyFramesDecoded ?? 0,
+      mseFrames: quality?.totalFrames ?? 0, mseDropped: quality?.droppedFrames ?? 0,
+    };
     const measures = this.reportMeasures;
     if (measures) {
       measures.renderIntervals.stop();
@@ -6712,7 +6721,9 @@ export class MoqtPlayer {
       const mse = this.usesMse(catalogTrack(name)?.packaging);
       // MSE decodes inside the media element, so its frame counts come from there.
       const quality = video && mse ? this.mediaSource?.getPlaybackQuality?.() ?? null : undefined;
-      const framesDecoded = !video ? undefined : quality !== undefined ? quality?.totalFrames : stats.framesDecoded;
+      const base = this.decodeBase;
+      const framesDecoded = !video ? undefined : quality !== undefined
+        ? countSince(quality?.totalFrames, base.mseFrames) : countSince(stats.framesDecoded, base.framesDecoded);
       const framesPerSecond = framesPerSecondSince(marks.decodedFrameMarks.get(name), framesDecoded, now);
       if (framesDecoded != null) marks.decodedFrameMarks.set(name, { frames: framesDecoded, atMs: now });
       sets.push(inboundMediaSet({
@@ -6724,8 +6735,9 @@ export class MoqtPlayer {
         bitrate,
         objectsReceived: snap.objectsReceived,
         framesDecoded,
-        framesDropped: quality !== undefined ? quality?.droppedFrames : stats.framesDropped,
-        keyFramesDecoded: stats.keyFramesDecoded,
+        framesDropped: quality !== undefined
+          ? countSince(quality?.droppedFrames, base.mseDropped) : countSince(stats.framesDropped, base.framesDropped),
+        keyFramesDecoded: countSince(stats.keyFramesDecoded, base.keyFramesDecoded),
         framesPerSecond,
         jitter: measures.jitter.seconds(name),
         width: stats.currentResolution?.width,

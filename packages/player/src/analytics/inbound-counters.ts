@@ -98,6 +98,11 @@ export class InboundTrackCounters {
   }
 }
 
+/** A count since `base`; one that went back, as a new media element's does, counts from zero. */
+export function countSince<T extends number | null | undefined>(value: T, base: number): T {
+  return (value == null || value < base ? value : value - base) as T;
+}
+
 /** Bitrate from a previous byte count to this one, bits per second; undefined without an interval. */
 export function bitrateSince(
   previous: { readonly bytes: number; readonly atMs: number } | undefined,
