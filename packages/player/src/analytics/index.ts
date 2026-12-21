@@ -5,10 +5,10 @@
  */
 export {
   ANALYTICS_PACKAGING, ANALYTICS_ROLE, ANALYTICS_JSON_MIME_TYPE, ANALYTICS_REPORT_VERSION,
-  metricSet, encodeReportJson, newReporterId, reporterInfo, reporterLocationProblem, DEVICE_TYPES,
+  metricSet, setLabel, encodeReportJson, newReporterId, reporterInfo, reporterLocationProblem, DEVICE_TYPES,
 } from './report.js';
 export type {
-  MetricSet, MetricReport, ReporterRole, ReportedLocation, ReporterInfo, ReporterClient, ReporterLocation, DeviceType,
+  MetricSet, MetricReport, ReportedLocation, ReporterInfo, ReporterClient, ReporterLocation, DeviceType,
 } from './report.js';
 export { detectClient } from './client-info.js';
 export type { NavigatorLike } from './client-info.js';
@@ -24,9 +24,9 @@ export type { AnalyticsSessionOptions } from './reporter.js';
 export {
   SessionAnalytics, parseGuidance, isSessionAnalyticsTrack, SESSION_TRACK_NAMESPACE, SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS,
 } from './session-track.js';
-export type { Guidance, GuidanceDelivery, SessionAnalyticsOptions, SessionTrackConnection } from './session-track.js';
-export { InboundTrackCounters, bitrateSince, framesPerSecondSince } from './inbound-counters.js';
-export { inboundMediaSet } from './media-sets.js';
+export type { Guidance, SessionAnalyticsOptions, SessionTrackConnection } from './session-track.js';
+export { CountsSince, InboundTrackCounters, bitrateSince, framesPerSecondSince } from './inbound-counters.js';
+export { inboundMediaSet, ArrivalJitter } from './media-sets.js';
 export type { InboundMediaInput } from './media-sets.js';
 export type { InboundTrackSnapshot } from './inbound-counters.js';
 export { transportSet, sessionSet, LostPackets } from './transport-sets.js';

@@ -45,8 +45,12 @@ const compatParam = parseCompat(new URLSearchParams(location.search).get('compat
 
 /** `?locmaf=frame`: LOCMAF tracks through WebCodecs instead of MSE (the default). */
 const locmafFrame = new URLSearchParams(location.search).get('locmaf') === 'frame';
-/** `?analytics=0`: never publish the Metric Reports a catalog asks for (draft-marzot-moq-analytics). */
-let analyticsOff = new URLSearchParams(location.search).get('analytics') === '0';
+/**
+ * Analytics on unless `?analytics=0`: publish the Metric Reports a catalog asks for and those the relay
+ * reads on .session/analytics (draft-marzot-moq-analytics).
+ */
+const analyticsFromQuery = (p: URLSearchParams): boolean => p.get('analytics') !== '0';
+let analyticsSetting = analyticsFromQuery(new URLSearchParams(location.search));
 /** `?analyticsUserId=`, `?analyticsCountry=`, `?analyticsRegion=`: reporter fields for Metric Reports. */
 const pageReporter = analyticsReporterFromQuery(new URLSearchParams(location.search), 'G5 Player');
 /** G5 starts from the current group unless `?warmStart=0`. */
@@ -503,7 +507,7 @@ async function main(): Promise<void> {
     ...(debug ? { logLevel: 'debug' as const } : {}),
     ...(compatParam.compat.length ? { compat: compatParam.compat } : {}),
     ...(locmafFrame ? { locmafDecoding: 'frame' as const } : {}),
-    ...(analyticsOff ? { analytics: false } : {}),
+    analytics: analyticsSetting,
     analyticsReporter: pageReporter.reporter,
     // Reports on .session/analytics when the relay asks; ?analytics=0 turns these off too.
     sessionAnalytics: true,
@@ -1832,11 +1836,8 @@ async function main(): Promise<void> {
   (player as any).engine?.on('session_analytics', (e: any) => {
     if (e.serverTrack !== undefined) {
       log(e.serverTrack ? 'Analytics: the relay serves session analytics' : 'Analytics: the relay has no session analytics');
-    } else if (e.delivery !== undefined) {
-      const where = e.delivery === 'session' ? 'reports on this session'
-        : e.delivery === 'none' ? 'no reports on this session'
-        : 'reports to a collector (not supported: none on this session)';
-      log(`Analytics: relay guidance: ${where}${e.metricSets ? `, sets ${e.metricSets.join(', ')}` : ''}`
+    } else if (e.guidance) {
+      log(`Analytics: relay guidance${e.metricSets ? `: sets ${e.metricSets.join(', ')}` : ''}`
         + `${e.intervalMs ? `, every ${e.intervalMs / 1000} s` : ''}`);
     } else if (e.intervalMs !== undefined) {
       log(e.intervalMs === null ? 'Analytics: the relay stopped asking for reports on this session'
@@ -2548,7 +2549,7 @@ async function main(): Promise<void> {
   const logAnalytics = (): void => {
     if (!analyticsRequest) return;
     const { namespace, trackName, intervalMs } = analyticsRequest;
-    log(analyticsOff ? 'Analytics: the broadcast asks for reports; off in Settings'
+    log(!analyticsSetting ? 'Analytics: the broadcast asks for reports; off in Settings'
       : `Analytics: reporting to ${namespace}/${trackName} every ${intervalMs / 1000} s`);
   };
   // The version as sent too: draft-01 and draft-02 parse to the same catalog.
@@ -2703,12 +2704,12 @@ async function main(): Promise<void> {
       renderCushionMaxMs: p.renderCushionMaxMs,
       maxCatchUpRate: p.catchUpRate,
       logLevel: p.debug ? 'debug' : undefined,
-      analytics: query.get('analytics') === '0' ? false : undefined,
+      analytics: analyticsFromQuery(query),
     });
     latency = next;
     applyDeliveryTimeout(p.targetLatencyMs, catalogMs);
-    const analyticsWasOff = analyticsOff;
-    analyticsOff = query.get('analytics') === '0';
+    const analyticsWas = analyticsSetting;
+    analyticsSetting = analyticsFromQuery(query);
     ({ renderCushionFloorMs, renderCushionMaxMs, catchUpRate, debug, targetLatencyMs: targetLatencyOverrideMs } = p);
     targetLatencyMs = targetLatencyOverrideMs ?? catalogTargetLatencyMs;
     targetLabel = targetText(targetLatencyOverrideMs, catalogMs);
@@ -2722,7 +2723,7 @@ async function main(): Promise<void> {
     if (catchUpRate !== undefined) parts.push(`catch-up ${catchUpRate}x`);
     if (debug) parts.push('debug');
     log(`Playback settings applied: ${parts.join(', ')}`);
-    if (analyticsOff !== analyticsWasOff) logAnalytics();
+    if (analyticsSetting !== analyticsWas) logAnalytics();
   };
   document.addEventListener('click', (e) => {
     if (!volumeGroup.contains(e.target as Node)) setVolumePopOpen(false);

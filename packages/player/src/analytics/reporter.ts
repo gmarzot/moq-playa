@@ -9,18 +9,19 @@
 import { analyticsNamespace } from './catalog.js';
 import type { AnalyticsRequest } from './catalog.js';
 import { ANALYTICS_REPORT_VERSION, newReporterId, reporterInfo } from './report.js';
-import type { MetricReport, MetricSet, ReporterInfo, ReporterRole } from './report.js';
+import type { MetricReport, MetricSet, ReporterInfo } from './report.js';
 import { AnalyticsTrackPublisher } from './track-publisher.js';
 import type { AnalyticsLog, AnalyticsPublishConnection } from './track-publisher.js';
 import type { ControlMessage } from '@openmoq/transport';
 
 export interface AnalyticsSessionOptions {
-  readonly role: ReporterRole;
   /** The host's metric sets at time `now` (ms since the epoch). */
   readonly collect: (now: number) => MetricSet[] | Promise<MetricSet[]>;
   /** Track alias for the PUBLISH; must not collide with the host's other published tracks. */
   readonly trackAlias: bigint;
   readonly reporterId?: string;
+  /** The next `sequence`, shared with the reporter this one continues; absent, it starts at 0. */
+  readonly sequence?: { next: number };
   /** userId, client and location for every report; a promise is awaited before the first. */
   readonly reporter?: ReporterInfo | Promise<ReporterInfo>;
   readonly log?: AnalyticsLog;
@@ -36,7 +37,7 @@ export class AnalyticsSession {
   private readonly now: () => number;
   private readonly info: Promise<ReporterInfo>;
   private timer: ReturnType<typeof setInterval> | null = null;
-  private sequence = 0;
+  private readonly sequence: { next: number };
   private stopped = false;
 
   constructor(
@@ -45,6 +46,7 @@ export class AnalyticsSession {
     private readonly opts: AnalyticsSessionOptions,
   ) {
     this.reporterId = opts.reporterId ?? newReporterId();
+    this.sequence = opts.sequence ?? { next: 0 };
     this.namespace = analyticsNamespace(request.namespace, this.reporterId);
     this.now = opts.now ?? Date.now;
     this.info = Promise.resolve(opts.reporter).then(reporterInfo, (err: unknown) => {
@@ -78,7 +80,7 @@ export class AnalyticsSession {
 
   /** Collect and send one report now. */
   async tick(): Promise<boolean> {
-    if (this.stopped || this.publisher.state !== 'active') return false;
+    if (this.stopped || !this.publisher.ready) return false;
     const now = this.now();
     let sets: MetricSet[];
     try {
@@ -89,15 +91,17 @@ export class AnalyticsSession {
     }
     const wanted = this.request.metricSets;
     const info = await this.info;
+    // Only for a report that goes out now; taken before the send and never given back.
+    if (this.stopped || !this.publisher.ready) return false;
+    const sequence = this.sequence.next++;
     const report: MetricReport = {
       version: ANALYTICS_REPORT_VERSION,
-      reporter: { id: this.reporterId, role: this.opts.role, ...info },
+      reporter: { id: this.reporterId, ...info },
       generatedAt: now,
-      sequence: this.sequence,
+      sequence,
       sets: wanted ? sets.filter((s) => wanted.includes(s.type)) : sets,
     };
     const sent = await this.publisher.send(report);
-    if (sent) this.sequence++;
     if (this.publisherStopped()) this.clearTimer();
     return sent;
   }

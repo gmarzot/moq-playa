@@ -54,13 +54,15 @@ export function transportSet(
 }
 
 export interface SessionSetInput {
+  /** The reporter's role in the session. */
+  readonly role?: 'client' | 'server';
   readonly transportId?: string;
   readonly draftVersion?: number;
   readonly binding?: 'quic' | 'webtransport';
   readonly state?: 'connecting' | 'established' | 'draining' | 'closed';
   /** ms from connection start to MoQT setup complete. */
   readonly setupTimeMs?: number | null;
-  /** The ID the relay gave the reported session. */
+  /** The 64-bit ID the relay gave the reported session, 8 bytes big-endian; other lengths are not reported. */
   readonly sessionUid?: Uint8Array | undefined;
 }
 
@@ -68,11 +70,12 @@ const hex = (bytes: Uint8Array): string => Array.from(bytes, (b) => b.toString(1
 
 export function sessionSet(id: string, timestamp: number, input: SessionSetInput): MetricSet {
   return metricSet('session', id, timestamp, {
+    role: input.role,
     transportId: input.transportId,
     version: input.draftVersion !== undefined ? `draft-${input.draftVersion}` : undefined,
     binding: input.binding,
     state: input.state,
     setupTime: input.setupTimeMs != null ? input.setupTimeMs / 1000 : undefined,
-    sessionUid: input.sessionUid !== undefined ? hex(input.sessionUid) : undefined,
+    sessionUid: input.sessionUid?.length === 8 ? hex(input.sessionUid) : undefined,
   });
 }

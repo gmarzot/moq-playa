@@ -107,38 +107,34 @@ import {
 } from './timeline-manager.js';
 import { isDraft22, isRequestStreamDraft } from '@openmoq/transport';
 import {
-  AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, bitrateSince, framesPerSecondSince,
-  sessionSet, transportSet, collectorTokens, sameHostCollector, detectClient, inboundMediaSet,
-  LostPackets, RenderIntervals, EnvironmentMonitor, SessionAnalytics, isSessionAnalyticsTrack,
+  AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, setLabel, newReporterId, bitrateSince, CountsSince,
+  framesPerSecondSince, sessionSet, transportSet, collectorTokens, sameHostCollector, detectClient, inboundMediaSet,
+  ArrivalJitter, LostPackets, RenderIntervals, EnvironmentMonitor, SessionAnalytics, isSessionAnalyticsTrack,
   SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS,
 } from './analytics/index.js';
-import type { AnalyticsRequest, Guidance, MetricSet, ReporterInfo } from './analytics/index.js';
+import type { AnalyticsRequest, MetricSet, ReporterInfo } from './analytics/index.js';
 
-/** What reports need observed between them, from their start to their end. */
-interface ReportProbes {
-  readonly lost: LostPackets;
-  readonly renderIntervals: RenderIntervals;
-  /** Only when the `environment` set is asked for. */
-  environment: EnvironmentMonitor | null;
+/** One analytics track's marks for the rates between its reports. */
+interface ReportMarks {
   /** Bytes received per track at the previous report, for the received bitrate. */
   readonly inboundRateMarks: Map<string, { bytes: number; atMs: number }>;
   /** Frames decoded at each track's previous report, for `framesPerSecond`. */
   readonly decodedFrameMarks: Map<string, { frames: number; atMs: number }>;
 }
 
-function newReportProbes(environmentIntervalMs: number | null): ReportProbes {
-  return {
-    lost: new LostPackets(),
-    renderIntervals: new RenderIntervals(),
-    environment: environmentIntervalMs !== null ? new EnvironmentMonitor(environmentIntervalMs) : null,
-    inboundRateMarks: new Map(),
-    decodedFrameMarks: new Map(),
-  };
+function newReportMarks(): ReportMarks {
+  return { inboundRateMarks: new Map(), decodedFrameMarks: new Map() };
 }
 
-function stopReportProbes(probes: ReportProbes | null | undefined): void {
-  probes?.renderIntervals.stop();
-  probes?.environment?.stop();
+/** Counters and histograms shared by all of the player's analytics tracks, so that one set label has one value. */
+interface ReportMeasures {
+  /** The current session's. */
+  renderIntervals: RenderIntervals;
+  /** The current session's. */
+  jitter: ArrivalJitter;
+  readonly lost: WeakMap<MoqtConnection, LostPackets>;
+  /** Once the `environment` set is asked for. */
+  environment: EnvironmentMonitor | null;
 }
 
 // ─── Constants ──────────────────────────────────────────────────────
@@ -812,11 +808,20 @@ export class MoqtPlayer {
   private analyticsConn: MoqtConnection | null = null;
   /** The session to the catalog's collector, when it names one. */
   private analyticsCollector: MoqtConnection | null = null;
-  private reportProbes: ReportProbes | null = null;
+  /** The reporter id of every Metric Report, for as long as the player runs. */
+  private readonly reporterId = newReporterId();
+  /** `sequence` of the catalog-requested reports; it continues across sessions and collectors. */
+  private readonly reportSequence = { next: 0 };
+  private reportMeasures: ReportMeasures | null = null;
+  /** Sessions numbered from 1 in the order they began, for set labels. */
+  private readonly sessionNumbers = new WeakMap<MoqtConnection, number>();
+  private sessionCount = 0;
   /** Per-track receive counters for the analytics `inbound-track` sets. */
   private readonly inboundTracks = new InboundTrackCounters();
-  /** Each session's `.session/analytics`, with its own report probes. */
-  private readonly sessionTracks = new Map<MoqtConnection, { readonly track: SessionAnalytics; readonly probes: ReportProbes }>();
+  /** Decode counts since the current session began, for its inbound-media sets. */
+  private readonly decodeCounts = new CountsSince<'framesDecoded' | 'framesDropped' | 'keyFramesDecoded' | 'mseFrames' | 'mseDropped'>();
+  /** Each session's `.session/analytics`, with its own report marks. */
+  private readonly sessionTracks = new Map<MoqtConnection, { readonly track: SessionAnalytics; readonly marks: ReportMarks }>();
   /** Reporter fields for Metric Reports, resolved once. */
   private reporterInfoPromise: Promise<ReporterInfo> | null = null;
 
@@ -1775,13 +1780,15 @@ export class MoqtPlayer {
       this.audioRepairAlias = null;
       this.audioPipeline?.setMinGapTimeoutUs(0);
     }
+    if ((prev.analytics === true) !== (next.analytics === true)) {
+      if (next.analytics !== true) this.stopAnalytics();
+      else if (this._catalogState) this.maybeStartAnalytics(this._catalogState);
+    }
     if ((prev.analytics === false) !== (next.analytics === false)) {
       if (next.analytics === false) {
-        this.stopAnalytics();
         for (const conn of [...this.sessionTracks.keys()]) this.endSessionTrack(conn);
-      } else {
-        if (this._catalogState) this.maybeStartAnalytics(this._catalogState);
-        if (this.connection) this.startSessionAnalytics(this.connection);
+      } else if (this.connection) {
+        this.startSessionAnalytics(this.connection);
       }
     }
   }
@@ -2391,7 +2398,7 @@ export class MoqtPlayer {
     if (obj.kind === 'data') {
       const bytes = obj.payload ? obj.payload.byteLength : 0;
       this._stats.recordMediaObject(bytes);
-      this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
+      this.recordInbound(trackName, obj, bytes);
       this.recordDeliverySpans(obj);
       if (mediaType === 'video' || mediaType === 'audio') {
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
@@ -2913,6 +2920,7 @@ export class MoqtPlayer {
     const description = mediaType === 'video' ? this.locmafDescription(trackName) : null;
     const timescale = decoded.chunk.timescale;
     const firstId = this.nextLocmafFrameId(trackName, groupId, frames.length);
+    const arrivalUs = this.clock.now();
     for (const frame of frames) {
       const synthetic: MoqtObject = {
         kind: 'data',
@@ -2946,6 +2954,7 @@ export class MoqtPlayer {
             }
           : {}),
       };
+      this.reportMeasures?.jitter.frame(trackName, arrivalUs, Number(headers.captureTimestamp));
       this.routeLocmafFrame(mediaType, trackName, synthetic, headers);
     }
   }
@@ -3918,6 +3927,7 @@ export class MoqtPlayer {
       this._adapterOwned = true;
     }
     this.connection = conn;
+    this.beginAnalyticsSession(conn);
 
     // Wire connection callbacks before connect
     this.wireConnection(conn);
@@ -4013,7 +4023,7 @@ export class MoqtPlayer {
       if (obj.kind === 'data') {
         const bytes = obj.payload ? obj.payload.byteLength : 0;
         this._stats.recordMediaObject(bytes);
-        this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
+        this.recordInbound(trackName, obj, bytes);
         this.recordDeliverySpans(obj);
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
         if (this.resumeAsks.size > 0) this.askPastCurrentGroup(obj);
@@ -4036,6 +4046,9 @@ export class MoqtPlayer {
       }
 
       this.lastMediaArrivalUs = this.clock.now();
+      if (obj.kind === 'data' && headers.captureTimestamp !== undefined) {
+        this.reportMeasures?.jitter.frame(trackName, this.lastMediaArrivalUs, Number(headers.captureTimestamp));
+      }
       if (mediaType === 'video' && obj.kind === 'data' && headers.captureTimestamp !== undefined
           && trackName === this.qualityController?.currentVideoTrack?.name) {
         this.recordVideoLag(trackName, Number(headers.captureTimestamp), this.lastMediaArrivalUs);
@@ -4098,7 +4111,7 @@ export class MoqtPlayer {
       if (obj.kind === 'data') {
         const bytes = obj.payload ? obj.payload.byteLength : 0;
         this._stats.recordMediaObject(bytes);
-        this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
+        this.recordInbound(trackName, obj, bytes);
         this.recordDeliverySpans(obj);
         if (mediaType === 'video' || mediaType === 'audio') {
           this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
@@ -4983,8 +4996,7 @@ export class MoqtPlayer {
     this.mediaSource?.setPlaybackIntent?.(false);
     this._stats.recordPlayStop();
     this._stats.recordPause();
-    this.reportProbes?.renderIntervals.interrupt();
-    if (this.connection) this.sessionTracks.get(this.connection)?.probes.renderIntervals.interrupt();
+    this.reportMeasures?.renderIntervals.interrupt();
     this.stopTicking();
     this.clearStallPark();
     this.clearRaiseHold();
@@ -5507,6 +5519,7 @@ export class MoqtPlayer {
       audio: playing.audio ?? this.qualityController?.currentAudioTrack?.name,
     };
     this.connection = newConnection;
+    this.beginAnalyticsSession(newConnection);
     if (this.subscriptionManager) this.subscriptionManager.draftVersion = newConnection.draftVersion;
     void this.followNamespace(newConnection);
     this.startSessionAnalytics(newConnection);
@@ -6488,18 +6501,16 @@ export class MoqtPlayer {
 
   /**
    * Publish Metric Reports on the current session when the catalog asks for them and
-   * `config.analytics` allows it.
+   * `config.analytics` enables reporting.
    * @see draft-marzot-moq-analytics, Catalog-Directed Delivery
    */
   private maybeStartAnalytics(catalog: CatalogState): void {
     const conn = this.connection;
-    if (this.config.analytics === false || !conn) return;
+    if (this.config.analytics !== true || !conn) return;
     if (this.analyticsConn === conn) return;
     const namespace = typeof this.config.namespace === 'string' ? this.config.namespace : this.config.namespace.join('/');
     const request = findAnalyticsRequest(catalog.publishTracks, namespace);
     if (!request) return;
-    // The relay's guidance decides whether reverse-path tracks go on its session.
-    if (request.connectionURI === undefined && (this.sessionTracks.get(conn)?.track.delivery ?? 'session') !== 'session') return;
     this.stopAnalytics();
     this.analyticsConn = conn;
     if (request.connectionURI !== undefined) {
@@ -6511,15 +6522,16 @@ export class MoqtPlayer {
 
   /** Report the media session's metric sets on `publishConn`. */
   private startAnalyticsOn(publishConn: MoqtConnection, request: AnalyticsRequest, mediaConn: MoqtConnection): void {
-    this.stopReportProbes();
-    const probes = newReportProbes(request.metricSets?.includes('environment') ? request.intervalMs : null);
-    this.reportProbes = probes;
+    const marks = newReportMarks();
+    const environmentMs = request.metricSets?.includes('environment') ? request.intervalMs : null;
+    this.reportMeasuresFor(environmentMs);
     const session = new AnalyticsSession(publishConn, request, {
-      role: 'subscriber',
       trackAlias: ++this.analyticsAlias,
+      reporterId: this.reporterId,
+      sequence: this.reportSequence,
       reporter: this.analyticsReporterInfo(),
       log: this.log,
-      collect: (now) => this.collectMetricSets(now, mediaConn, probes),
+      collect: (now) => this.collectMetricSets(now, mediaConn, marks, environmentMs),
     });
     this.analytics = session;
     // A relay that holds the track at Forward State 0 resumes it with a REQUEST_UPDATE, whose answer carries this.
@@ -6576,7 +6588,6 @@ export class MoqtPlayer {
       const session = this.analytics;
       this.analytics = null;
       this.analyticsCollector = null;
-      this.stopReportProbes();
       void session?.stop();
     };
     this.analyticsCollector = collector;
@@ -6589,13 +6600,56 @@ export class MoqtPlayer {
     this.analytics = null;
     this.analyticsConn = null;
     this.analyticsCollector = null;
-    this.stopReportProbes();
     void session?.stop().finally(() => { void collector?.close(); });
   }
 
-  private stopReportProbes(): void {
-    stopReportProbes(this.reportProbes);
-    this.reportProbes = null;
+  /** The number of `conn` in set labels. */
+  private sessionNumber(conn: MoqtConnection): number {
+    let n = this.sessionNumbers.get(conn);
+    if (n === undefined) {
+      n = ++this.sessionCount;
+      this.sessionNumbers.set(conn, n);
+    }
+    return n;
+  }
+
+  /** `conn` became the current session: it takes its number, and its track counts, render intervals and jitter start anew. */
+  private beginAnalyticsSession(conn: MoqtConnection): void {
+    this.sessionNumber(conn);
+    this.inboundTracks.newSession();
+    const stats = this.stats;
+    const quality = this.mediaSource?.getPlaybackQuality?.() ?? null;
+    this.decodeCounts.mark({
+      framesDecoded: stats.framesDecoded, framesDropped: stats.framesDropped, keyFramesDecoded: stats.keyFramesDecoded,
+      mseFrames: quality?.totalFrames, mseDropped: quality?.droppedFrames,
+    });
+    const measures = this.reportMeasures;
+    if (measures) {
+      measures.renderIntervals.stop();
+      measures.renderIntervals = new RenderIntervals();
+      measures.jitter = new ArrivalJitter();
+    }
+  }
+
+  /** Count a received object; one the draining session delivers stays out of the current session's counts. */
+  private recordInbound(trackName: string, obj: MoqtObject, bytes: number): void {
+    this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes,
+      this.bridge?.media.isRoute(BigInt(obj.trackAlias)) !== true);
+  }
+
+  /** The shared measures, made on first use; `environmentIntervalMs` also starts the environment monitor. */
+  private reportMeasuresFor(environmentIntervalMs: number | null): ReportMeasures {
+    const measures = this.reportMeasures ??= {
+      renderIntervals: new RenderIntervals(), jitter: new ArrivalJitter(), lost: new WeakMap(), environment: null,
+    };
+    if (environmentIntervalMs !== null) measures.environment ??= new EnvironmentMonitor(environmentIntervalMs);
+    return measures;
+  }
+
+  private stopReportMeasures(): void {
+    this.reportMeasures?.renderIntervals.stop();
+    this.reportMeasures?.environment?.stop();
+    this.reportMeasures = null;
   }
 
   /** Detected client fields, with the application's userId, client and location over them. */
@@ -6612,13 +6666,23 @@ export class MoqtPlayer {
     return this.reporterInfoPromise;
   }
 
-  /** The player's metric sets: session, transport, inbound tracks and media, playback, and environment when asked for. */
-  private async collectMetricSets(now: number, conn: MoqtConnection, probes: ReportProbes): Promise<MetricSet[]> {
+  /**
+   * The player's metric sets for `conn`: session and transport, and for the current session also inbound tracks
+   * and media, playback, and environment when asked for (`environmentIntervalMs` not null).
+   */
+  private async collectMetricSets(
+    now: number, conn: MoqtConnection, marks: ReportMarks, environmentIntervalMs: number | null,
+  ): Promise<MetricSet[]> {
+    const measures = this.reportMeasuresFor(environmentIntervalMs);
+    const n = this.sessionNumber(conn);
+    const sessionId = setLabel('session', n);
+    const transportId = setLabel('transport', n);
     const transport = await conn.getTransportStats();
     const stats = this.stats;
     const sets: MetricSet[] = [
-      sessionSet('S1', now, {
-        ...(transport ? { transportId: 'T1' } : {}),
+      sessionSet(sessionId, now, {
+        role: 'client',
+        ...(transport ? { transportId } : {}),
         draftVersion: conn.draftVersion,
         ...(this.transportBinding !== undefined ? { binding: this.transportBinding } : {}),
         state: 'established',
@@ -6626,33 +6690,42 @@ export class MoqtPlayer {
         sessionUid: conn.sessionUid,
       }),
     ];
-    if (transport) sets.push(transportSet('T1', 'S1', now, transport, probes.lost));
+    if (transport) {
+      let lost = measures.lost.get(conn);
+      if (!lost) measures.lost.set(conn, lost = new LostPackets());
+      sets.push(transportSet(transportId, sessionId, now, transport, lost));
+    }
+    if (conn !== this.connection) return sets;
 
     const playing: Array<{ name: string; kind: 'video' | 'audio' }> = [];
     if (this.currentVideoTrack !== undefined) playing.push({ name: this.currentVideoTrack, kind: 'video' });
     if (this.currentAudioTrack !== undefined) playing.push({ name: this.currentAudioTrack, kind: 'audio' });
     const catalogTrack = (name: string): CatalogTrack | undefined => this._catalogState?.tracks.find((t) => t.name === name);
-    for (const name of this.inboundTracks.trackNames()) {
-      const snap = this.inboundTracks.snapshot(name)!;
-      const trackNamespace = catalogTrack(name)?.namespace;
-      sets.push(metricSet('inbound-track', `IT:${name}`, now, {
-        ...(trackNamespace !== undefined ? { namespace: trackNamespace.split('/') } : {}),
+    // Every media track is subscribed in the configured namespace.
+    const namespace = typeof this.config.namespace === 'string' ? this.config.namespace.split('/') : [...this.config.namespace];
+    for (const name of this.inboundTracks.sessionTrackNames()) {
+      const snap = this.inboundTracks.sessionSnapshot(name)!;
+      sets.push(metricSet('inbound-track', setLabel('inbound-track', n, name), now, {
+        namespace,
         trackName: name,
-        sessionId: 'S1',
+        sessionId,
         ...snap,
       }));
-      const bitrate = bitrateSince(probes.inboundRateMarks.get(name), snap.bytesReceived, now);
-      probes.inboundRateMarks.set(name, { bytes: snap.bytesReceived, atMs: now });
+      const bitrate = bitrateSince(marks.inboundRateMarks.get(name), snap.bytesReceived, now);
+      marks.inboundRateMarks.set(name, { bytes: snap.bytesReceived, atMs: now });
       const kind = playing.find((p) => p.name === name)?.kind;
       if (kind === undefined) continue;
       const video = kind === 'video';
       const mse = this.usesMse(catalogTrack(name)?.packaging);
       // MSE decodes inside the media element, so its frame counts come from there.
       const quality = video && mse ? this.mediaSource?.getPlaybackQuality?.() ?? null : undefined;
-      const framesDecoded = !video ? undefined : quality !== undefined ? quality?.totalFrames : stats.framesDecoded;
-      const framesPerSecond = framesPerSecondSince(probes.decodedFrameMarks.get(name), framesDecoded, now);
-      if (framesDecoded != null) probes.decodedFrameMarks.set(name, { frames: framesDecoded, atMs: now });
+      const counts = this.decodeCounts;
+      const framesDecoded = !video ? undefined : quality !== undefined
+        ? counts.since('mseFrames', quality?.totalFrames) : counts.since('framesDecoded', stats.framesDecoded);
+      const framesPerSecond = framesPerSecondSince(marks.decodedFrameMarks.get(name), framesDecoded, now);
+      if (framesDecoded != null) marks.decodedFrameMarks.set(name, { frames: framesDecoded, atMs: now });
       sets.push(inboundMediaSet({
+        session: n,
         name,
         kind,
         mse,
@@ -6660,14 +6733,15 @@ export class MoqtPlayer {
         bitrate,
         objectsReceived: snap.objectsReceived,
         framesDecoded,
-        framesDropped: quality !== undefined ? quality?.droppedFrames : stats.framesDropped,
-        keyFramesDecoded: stats.keyFramesDecoded,
+        framesDropped: quality !== undefined
+          ? counts.since('mseDropped', quality?.droppedFrames) : counts.since('framesDropped', stats.framesDropped),
+        keyFramesDecoded: counts.since('keyFramesDecoded', stats.keyFramesDecoded),
         framesPerSecond,
-        jitterMs: mse ? null : (video ? this.videoPipeline : this.audioPipeline)?.arrivalJitterMs ?? null,
+        jitter: measures.jitter.seconds(name),
         width: stats.currentResolution?.width,
         height: stats.currentResolution?.height,
         decodeQueue: this.commandDispatcher?.decodeQueue(kind),
-        renderInterval: video ? probes.renderIntervals.snapshot(name) : undefined,
+        renderInterval: video ? measures.renderIntervals.snapshot(name) : undefined,
       }, now));
     }
 
@@ -6677,8 +6751,8 @@ export class MoqtPlayer {
     // LOC video waits in the renderer's queue instead.
     const videoAheadMs = mseVideoAheadMs ?? this.commandDispatcher?.videoQueuedAheadMs ?? null;
     const videoTrack = this.currentVideoTrack !== undefined ? catalogTrack(this.currentVideoTrack) : undefined;
-    sets.push(metricSet('playback', 'P1', now, {
-      trackIds: playing.filter((p) => this.inboundTracks.snapshot(p.name)).map((p) => `IT:${p.name}`),
+    sets.push(metricSet('playback', setLabel('playback', 1), now, {
+      trackIds: playing.filter((p) => this.inboundTracks.sessionSnapshot(p.name)).map((p) => setLabel('inbound-track', n, p.name)),
       renderGroup: videoTrack?.renderGroup,
       state: this.state === 'loading' ? 'startup'
         : this.state === 'playing' ? (stats.ongoingStallMs > 0 ? 'stalled' : 'playing')
@@ -6691,9 +6765,11 @@ export class MoqtPlayer {
       totalStallTime: stats.totalStallDurationMs / 1000,
       pauseCount: stats.timeToFirstFrameMs !== null ? stats.pauseCount : undefined,
       totalPauseTime: stats.timeToFirstFrameMs !== null ? stats.totalPauseDurationMs / 1000 : undefined,
-      switches: stats.qualitySwitchCount,
+      switchCount: stats.qualitySwitchCount,
     }));
-    if (probes.environment) sets.push(probes.environment.sample('E1', now));
+    if (environmentIntervalMs !== null && measures.environment) {
+      sets.push(measures.environment.sample(setLabel('environment', 1), now));
+    }
     return sets;
   }
 
@@ -8187,6 +8263,7 @@ export class MoqtPlayer {
     this.endBridge();
     this.stopAnalytics();
     for (const conn of [...this.sessionTracks.keys()]) this.endSessionTrack(conn);
+    this.stopReportMeasures();
     if (this.reconnect?.timer) clearTimeout(this.reconnect.timer);
     this.reconnect = null;
     this.clearGoawayRetry();
@@ -9323,55 +9400,33 @@ export class MoqtPlayer {
   private sessionTrackFor(conn: MoqtConnection): SessionAnalytics {
     const existing = this.sessionTracks.get(conn);
     if (existing) return existing.track;
-    const probes = newReportProbes(null);
+    const marks = newReportMarks();
     const emit = (e: Omit<SessionAnalyticsEvent, 'type'>): void => {
       this.emitter.emit('session_analytics', { type: 'session_analytics', ...e });
     };
     const track: SessionAnalytics = new SessionAnalytics(conn, {
       nextAlias: () => ++this.analyticsAlias,
+      reporterId: this.reporterId,
       reporter: this.analyticsReporterInfo(),
       log: this.log,
-      collect: async (now, environment) => {
-        if (environment && !probes.environment) {
-          probes.environment = new EnvironmentMonitor(track.guidance?.intervalMs ?? DEFAULT_SESSION_REPORT_INTERVAL_MS);
-        }
-        const sets = await this.collectMetricSets(now, conn, probes);
-        // Media sets describe the current session only.
-        return conn === this.connection ? sets : sets.filter((s) => s.type === 'session' || s.type === 'transport');
-      },
+      collect: (now, environment) => this.collectMetricSets(now, conn, marks,
+        environment ? track.guidance?.intervalMs ?? DEFAULT_SESSION_REPORT_INTERVAL_MS : null),
       onServerTrack: (served) => emit({ serverTrack: served }),
-      onGuidance: (guidance) => {
-        emit({
-          delivery: guidance.delivery,
-          ...(guidance.metricSets ? { metricSets: guidance.metricSets } : {}),
-          ...(guidance.intervalMs !== undefined ? { intervalMs: guidance.intervalMs } : {}),
-        });
-        this.applySessionGuidance(conn, guidance);
-      },
+      onGuidance: (guidance) => emit({
+        guidance: true,
+        ...(guidance.metricSets ? { metricSets: guidance.metricSets } : {}),
+        ...(guidance.intervalMs !== undefined ? { intervalMs: guidance.intervalMs } : {}),
+      }),
       onReporting: (intervalMs) => emit({ intervalMs }),
     });
-    this.sessionTracks.set(conn, { track, probes });
+    this.sessionTracks.set(conn, { track, marks });
     return track;
-  }
-
-  /** `delivery` other than `session` keeps reverse-path tracks off the relay's session; `session` lets them back. */
-  private applySessionGuidance(conn: MoqtConnection, guidance: Guidance): void {
-    if (conn !== this.connection) return;
-    if (guidance.delivery !== 'session') {
-      if (this.analytics && this.analyticsConn === conn && this.analyticsCollector === null) {
-        this.log.info('Analytics: guidance from the relay ends reports on this session (delivery %s)', guidance.delivery);
-        this.stopAnalytics();
-      }
-    } else if (this._catalogState && this.analyticsConn !== conn) {
-      this.maybeStartAnalytics(this._catalogState);
-    }
   }
 
   private endSessionTrack(conn: MoqtConnection): void {
     const entry = this.sessionTracks.get(conn);
     if (!entry) return;
     this.sessionTracks.delete(conn);
-    stopReportProbes(entry.probes);
     void entry.track.stop();
   }
 
@@ -10461,8 +10516,7 @@ export class MoqtPlayer {
       onFrameRendered: (_captureTimestampUs, actualRenderUs) => {
         this._stats.recordFrameRendered();
         if (this.currentVideoTrack !== undefined) {
-          this.reportProbes?.renderIntervals.frame(this.currentVideoTrack, actualRenderUs);
-          if (this.connection) this.sessionTracks.get(this.connection)?.probes.renderIntervals.frame(this.currentVideoTrack, actualRenderUs);
+          this.reportMeasures?.renderIntervals.frame(this.currentVideoTrack, actualRenderUs);
         }
         this.lastLocFrameUs = this.clock.now();
         this.clearStallPark();

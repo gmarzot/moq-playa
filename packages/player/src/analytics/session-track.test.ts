@@ -29,12 +29,12 @@ function fakeConn(draftVersion: 16 | 18 | 22 = 18) {
 }
 
 describe('parseGuidance', () => {
-  it('reads delivery, metricSets and reportInterval; absent fields take their defaults', () => {
-    expect(parseGuidance({ delivery: 'none', metricSets: ['playback'], reportInterval: 5000 }))
-      .toEqual({ delivery: 'none', metricSets: ['playback'], intervalMs: 5000 });
-    expect(parseGuidance({})).toEqual({ delivery: 'session' });
-    expect(parseGuidance({ delivery: 'elsewhere', metricSets: [1], reportInterval: 'x' })).toEqual({ delivery: 'session' });
-    expect(parseGuidance({ reportInterval: 10 })).toEqual({ delivery: 'session', intervalMs: 500 });
+  it('reads metricSets and reportInterval, and nothing else', () => {
+    expect(parseGuidance({ metricSets: ['playback'], reportInterval: 5000 }))
+      .toEqual({ metricSets: ['playback'], intervalMs: 5000 });
+    expect(parseGuidance({})).toEqual({});
+    expect(parseGuidance({ delivery: 'none', metricSets: [1], reportInterval: 'x' })).toEqual({});
+    expect(parseGuidance({ reportInterval: 10 })).toEqual({ intervalMs: 500 });
     expect(parseGuidance(null)).toBeNull();
     expect(parseGuidance([])).toBeNull();
   });
@@ -61,8 +61,8 @@ describe('SessionAnalytics', () => {
     vi.useFakeTimers();
     const { conn, deliver } = fakeConn();
     const collect = vi.fn((now: number, environment: boolean) => [
-      { type: 'session', id: 'S1', timestamp: now },
-      ...(environment ? [{ type: 'environment', id: 'E1', timestamp: now }] : []),
+      { type: 'session', id: 'session:1', timestamp: now },
+      ...(environment ? [{ type: 'environment', id: 'environment:1', timestamp: now }] : []),
     ]);
     const track = new SessionAnalytics(conn, { collect, nextAlias: () => 9n, reporter: {} });
     await track.readServerTrack();
@@ -89,7 +89,7 @@ describe('SessionAnalytics', () => {
     vi.useFakeTimers();
     const { conn } = fakeConn();
     conn.getSubscribeForwardState.mockReturnValue(false);
-    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'S1', timestamp: now }], nextAlias: () => 1n });
+    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 1n });
     track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
     await vi.advanceTimersByTimeAsync(3000);
     expect(conn.openSubgroup).not.toHaveBeenCalled();

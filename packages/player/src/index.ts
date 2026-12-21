@@ -205,8 +205,8 @@ export {
 } from './analytics/index.js';
 /** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */
 export type {
-  MetricSet, MetricReport, ReporterRole, ReportedLocation, AnalyticsRequest, AnalyticsPublishConnection,
+  MetricSet, MetricReport, ReportedLocation, AnalyticsRequest, AnalyticsPublishConnection,
   AnalyticsLog, AnalyticsTrackState, AnalyticsSessionOptions, InboundTrackSnapshot, FlatTransportStats, SessionSetInput,
   ReporterInfo, ReporterClient, ReporterLocation, DeviceType, NavigatorLike,
-  Guidance, GuidanceDelivery, SessionAnalyticsOptions, SessionTrackConnection,
+  Guidance, SessionAnalyticsOptions, SessionTrackConnection,
 } from './analytics/index.js';

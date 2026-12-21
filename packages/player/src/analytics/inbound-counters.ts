@@ -26,30 +26,53 @@ interface TrackCounts {
 /** Groups remembered to tell a new group from a late object of an old one. */
 const RECENT_GROUPS = 64;
 
+function count(tracks: Map<string, TrackCounts>, trackName: string, g: bigint, o: bigint, bytes: number): void {
+  let t = tracks.get(trackName);
+  if (!t) {
+    t = { objects: 0, bytes: 0, groups: 0, largestGroup: g, largestObject: o, recentGroups: new Set() };
+    tracks.set(trackName, t);
+  }
+  t.objects++;
+  t.bytes += bytes;
+  if (!t.recentGroups.has(g)) {
+    t.groups++;
+    t.recentGroups.add(g);
+    if (t.recentGroups.size > RECENT_GROUPS) {
+      t.recentGroups.delete(t.recentGroups.values().next().value as bigint);
+    }
+  }
+  if (g > t.largestGroup || (g === t.largestGroup && o > t.largestObject)) {
+    t.largestGroup = g;
+    t.largestObject = o;
+  }
+}
+
+function snapshotOf(t: TrackCounts | undefined): InboundTrackSnapshot | undefined {
+  if (!t) return undefined;
+  return {
+    objectsReceived: t.objects,
+    bytesReceived: t.bytes,
+    groupsReceived: t.groups,
+    largestLocation: { group: Number(t.largestGroup), object: Number(t.largestObject) },
+  };
+}
+
+/** Counts per track over the player's lifetime, and over the current session for the sets bound to it. */
 export class InboundTrackCounters {
   private readonly tracks = new Map<string, TrackCounts>();
+  private session = new Map<string, TrackCounts>();
 
-  record(trackName: string, groupId: bigint | number, objectId: bigint | number, bytes: number): void {
+  /** Count an object; one that did not arrive on the current session (`current` false) counts over the lifetime only. */
+  record(trackName: string, groupId: bigint | number, objectId: bigint | number, bytes: number, current = true): void {
     const g = BigInt(groupId);
     const o = BigInt(objectId);
-    let t = this.tracks.get(trackName);
-    if (!t) {
-      t = { objects: 0, bytes: 0, groups: 0, largestGroup: g, largestObject: o, recentGroups: new Set() };
-      this.tracks.set(trackName, t);
-    }
-    t.objects++;
-    t.bytes += bytes;
-    if (!t.recentGroups.has(g)) {
-      t.groups++;
-      t.recentGroups.add(g);
-      if (t.recentGroups.size > RECENT_GROUPS) {
-        t.recentGroups.delete(t.recentGroups.values().next().value as bigint);
-      }
-    }
-    if (g > t.largestGroup || (g === t.largestGroup && o > t.largestObject)) {
-      t.largestGroup = g;
-      t.largestObject = o;
-    }
+    count(this.tracks, trackName, g, o, bytes);
+    if (current) count(this.session, trackName, g, o, bytes);
+  }
+
+  /** A new session: its counts start from zero. */
+  newSession(): void {
+    this.session = new Map();
   }
 
   trackNames(): string[] {
@@ -57,18 +80,38 @@ export class InboundTrackCounters {
   }
 
   snapshot(trackName: string): InboundTrackSnapshot | undefined {
-    const t = this.tracks.get(trackName);
-    if (!t) return undefined;
-    return {
-      objectsReceived: t.objects,
-      bytesReceived: t.bytes,
-      groupsReceived: t.groups,
-      largestLocation: { group: Number(t.largestGroup), object: Number(t.largestObject) },
-    };
+    return snapshotOf(this.tracks.get(trackName));
+  }
+
+  /** Tracks received in the current session. */
+  sessionTrackNames(): string[] {
+    return [...this.session.keys()];
+  }
+
+  sessionSnapshot(trackName: string): InboundTrackSnapshot | undefined {
+    return snapshotOf(this.session.get(trackName));
   }
 
   clear(): void {
     this.tracks.clear();
+    this.session.clear();
+  }
+}
+
+/** Counts since the bases last marked; a count that goes back, as a new media element's does, counts from zero on. */
+export class CountsSince<K extends string> {
+  private base = new Map<K, number>();
+
+  mark(values: Readonly<Record<K, number | null | undefined>>): void {
+    this.base = new Map();
+    for (const key of Object.keys(values) as K[]) this.base.set(key, values[key] ?? 0);
+  }
+
+  since<T extends number | null | undefined>(key: K, value: T): T {
+    if (value == null) return value;
+    let base = this.base.get(key) ?? 0;
+    if (value < base) this.base.set(key, base = 0);
+    return (value - base) as T;
   }
 }
 

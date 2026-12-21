@@ -14,8 +14,6 @@ export const ANALYTICS_JSON_MIME_TYPE = 'application/moq-analytics+json';
 /** Metric Report format version this build writes. */
 export const ANALYTICS_REPORT_VERSION = 'draft-00';
 
-export type ReporterRole = 'publisher' | 'subscriber' | 'relay';
-
 export type DeviceType = 'desktop' | 'phone' | 'tablet' | 'tv' | 'other';
 
 /** The reporter's software and device; each field only when known. */
@@ -36,7 +34,7 @@ export interface ReporterLocation {
   readonly region?: string;
 }
 
-/** What a report says about its reporter beyond id and role. */
+/** What a report says about its reporter beyond its id. */
 export interface ReporterInfo {
   /** Opaque id the application supplies; never generated here. */
   readonly userId?: string;
@@ -55,7 +53,7 @@ export interface MetricSet {
 
 export interface MetricReport {
   readonly version: string;
-  readonly reporter: { readonly id: string; readonly role: ReporterRole } & ReporterInfo;
+  readonly reporter: { readonly id: string } & ReporterInfo;
   /** ms since the Unix epoch. */
   readonly generatedAt: number;
   readonly sequence?: number;
@@ -66,6 +64,11 @@ export interface MetricReport {
 export interface ReportedLocation {
   readonly group: number;
   readonly object: number;
+}
+
+/** A set label: the set type and a natural key, joined with ':', such as `inbound-track:1:video`. */
+export function setLabel(type: string, ...key: ReadonlyArray<string | number>): string {
+  return [type, ...key].join(':');
 }
 
 /**
@@ -92,7 +95,7 @@ export function encodeReportJson(report: MetricReport): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(report));
 }
 
-/** A random reporter id for one session: 16 hex digits, not linkable across sessions. */
+/** A random reporter id: 16 hex digits. */
 export function newReporterId(): string {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);

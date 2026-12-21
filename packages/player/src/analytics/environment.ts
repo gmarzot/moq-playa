@@ -96,7 +96,7 @@ export class EnvironmentMonitor {
       networkRttEstimate: net?.rtt !== undefined ? net.rtt / 1000 : undefined,
       saveData: net?.saveData,
       cpuPressure: pressure && this.now() - pressure.atMs <= this.pressureStaleMs ? pressure.state : undefined,
-      blockedTime: this.longTasks ? this.blockedMs / 1000 : undefined,
+      totalBlockedTime: this.longTasks ? this.blockedMs / 1000 : undefined,
     });
   }
 

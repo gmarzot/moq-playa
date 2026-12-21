@@ -32,9 +32,6 @@ export const SetupParam = {
  */
 export const SESSION_UID_OPTION = varint(0xa11c1c);
 
-/** SESSION_UID as 16 bytes, read when {@link SESSION_UID_OPTION} is absent. */
-export const SESSION_UID_BYTES_OPTION = varint(0xa11c1d);
-
 /**
  * Message parameter type codes (version-specific).
  * @see draft-ietf-moq-transport-16 §9.2.2
