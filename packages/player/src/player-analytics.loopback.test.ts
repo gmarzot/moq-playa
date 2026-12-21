@@ -186,7 +186,8 @@ describe('player analytics over the d18 loopback', () => {
             }
             await server.closeSubgroup(sid);
         }
-        const full = (r: MetricReport) => r.sets.some((s) => s.type === 'inbound-media' && s['jitter'] !== undefined);
+        const full = (r: MetricReport) => r.sets.some((s) => s.type === 'inbound-media' && s['jitter'] !== undefined)
+            && r.sets.some((s) => s.type === 'inbound-track' && s['objectsReceived'] === 9);
         await waitFor(() => reportsOf(received.objects).some(full), 3000);
         const report = reportsOf(received.objects).find(full)!;
         const byType = new Map(report.sets.map((s) => [s.type, s]));

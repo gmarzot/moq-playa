@@ -62,11 +62,12 @@ export class InboundTrackCounters {
   private readonly tracks = new Map<string, TrackCounts>();
   private session = new Map<string, TrackCounts>();
 
-  record(trackName: string, groupId: bigint | number, objectId: bigint | number, bytes: number): void {
+  /** Count an object; one that did not arrive on the current session (`current` false) counts over the lifetime only. */
+  record(trackName: string, groupId: bigint | number, objectId: bigint | number, bytes: number, current = true): void {
     const g = BigInt(groupId);
     const o = BigInt(objectId);
     count(this.tracks, trackName, g, o, bytes);
-    count(this.session, trackName, g, o, bytes);
+    if (current) count(this.session, trackName, g, o, bytes);
   }
 
   /** A new session: its counts start from zero. */

@@ -130,7 +130,8 @@ function newReportMarks(): ReportMarks {
 interface ReportMeasures {
   /** The current session's. */
   renderIntervals: RenderIntervals;
-  readonly jitter: ArrivalJitter;
+  /** The current session's. */
+  jitter: ArrivalJitter;
   readonly lost: WeakMap<MoqtConnection, LostPackets>;
   /** Once the `environment` set is asked for. */
   environment: EnvironmentMonitor | null;
@@ -988,8 +989,9 @@ export class MoqtPlayer {
   private bridge: { readonly conn: MoqtConnection; readonly media: SessionBridge } | null = null;
   /** How long the old session's last group may trail the new session's first. */
   private static readonly BRIDGE_TAIL_MS = 1_000;
-  /** Routing aliases of bridged tracks, clear of any a relay hands out in practice. */
-  private nextBridgeAlias = 1n << 61n;
+  /** Routing aliases of bridged tracks start here, clear of any a relay hands out in practice. */
+  private static readonly BRIDGE_ALIAS_FLOOR = 1n << 61n;
+  private nextBridgeAlias = MoqtPlayer.BRIDGE_ALIAS_FLOOR;
   /** Where a GOAWAY last moved the session; a reconnect alternates between it and the configured URL. */
   private movedToUrl: string | null = null;
 
@@ -2395,7 +2397,7 @@ export class MoqtPlayer {
     if (obj.kind === 'data') {
       const bytes = obj.payload ? obj.payload.byteLength : 0;
       this._stats.recordMediaObject(bytes);
-      this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
+      this.recordInbound(trackName, obj, bytes);
       this.recordDeliverySpans(obj);
       if (mediaType === 'video' || mediaType === 'audio') {
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
@@ -4020,7 +4022,7 @@ export class MoqtPlayer {
       if (obj.kind === 'data') {
         const bytes = obj.payload ? obj.payload.byteLength : 0;
         this._stats.recordMediaObject(bytes);
-        this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
+        this.recordInbound(trackName, obj, bytes);
         this.recordDeliverySpans(obj);
         this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
         if (this.resumeAsks.size > 0) this.askPastCurrentGroup(obj);
@@ -4108,7 +4110,7 @@ export class MoqtPlayer {
       if (obj.kind === 'data') {
         const bytes = obj.payload ? obj.payload.byteLength : 0;
         this._stats.recordMediaObject(bytes);
-        this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes);
+        this.recordInbound(trackName, obj, bytes);
         this.recordDeliverySpans(obj);
         if (mediaType === 'video' || mediaType === 'audio') {
           this.noteGroupSequence(mediaType, trackName, BigInt(obj.trackAlias), BigInt(obj.groupId));
@@ -6610,7 +6612,7 @@ export class MoqtPlayer {
     return n;
   }
 
-  /** `conn` became the current session: it takes its number, and its track counts and render intervals start anew. */
+  /** `conn` became the current session: it takes its number, and its track counts, render intervals and jitter start anew. */
   private beginAnalyticsSession(conn: MoqtConnection): void {
     this.sessionNumber(conn);
     this.inboundTracks.newSession();
@@ -6618,7 +6620,14 @@ export class MoqtPlayer {
     if (measures) {
       measures.renderIntervals.stop();
       measures.renderIntervals = new RenderIntervals();
+      measures.jitter = new ArrivalJitter();
     }
+  }
+
+  /** Count a received object; one the draining session delivers stays out of the current session's counts. */
+  private recordInbound(trackName: string, obj: MoqtObject, bytes: number): void {
+    this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes,
+      BigInt(obj.trackAlias) < MoqtPlayer.BRIDGE_ALIAS_FLOOR);
   }
 
   /** The shared measures, made on first use; `environmentIntervalMs` also starts the environment monitor. */

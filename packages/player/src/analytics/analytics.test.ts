@@ -227,6 +227,29 @@ describe('AnalyticsSession', () => {
     }
     expect(sent).toEqual([0, 1, 2, 3]);
   });
+
+  it('never repeats a sequence when the reporter that replaces it reports during its send', async () => {
+    vi.useFakeTimers();
+    const sequence = { next: 0 };
+    let release = (): void => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const slow = fakeConnection();
+    const send = slow.sendObject.bind(slow);
+    slow.sendObject = async (...args) => { await send(...args); await gate; };
+    const fast = fakeConnection();
+    const sessions = [slow, fast].map((conn) => new AnalyticsSession(conn, findAnalyticsRequest([entry])!, {
+      trackAlias: 3n, reporterId: 'abc', sequence, collect: () => [],
+    }));
+    for (const s of sessions) { await s.start(); s.onControlMessage(ok(7n)); }
+    const first = sessions[0]!.tick();
+    await sessions[1]!.tick();
+    release();
+    await first;
+    const seqs = [slow, fast].flatMap((c) => c.calls.filter((x) => x.op === 'sendObject').map((x) => decode(x.args[2]).sequence));
+    expect(seqs.sort()).toEqual([0, 1]);
+    expect(sequence.next).toBe(2);
+    for (const s of sessions) await s.stop();
+  });
 });
 
 describe('AnalyticsSession reporter info', () => {
@@ -357,6 +380,16 @@ describe('InboundTrackCounters', () => {
       objectsReceived: 1, bytesReceived: 10, groupsReceived: 1, largestLocation: { group: 7, object: 0 },
     });
     expect(c.snapshot('video')).toMatchObject({ objectsReceived: 2, bytesReceived: 110, groupsReceived: 2 });
+  });
+
+  it('keeps an object of a draining session out of the current session\'s counts', () => {
+    const c = new InboundTrackCounters();
+    c.newSession();
+    c.record('video', 7n, 0n, 10, false);
+    expect(c.sessionSnapshot('video')).toBeUndefined();
+    c.record('video', 8n, 0n, 20);
+    expect(c.sessionSnapshot('video')).toMatchObject({ objectsReceived: 1, bytesReceived: 20, groupsReceived: 1 });
+    expect(c.snapshot('video')).toMatchObject({ objectsReceived: 2, bytesReceived: 30, groupsReceived: 2 });
   });
 
   it('derives a received bitrate between snapshots', () => {

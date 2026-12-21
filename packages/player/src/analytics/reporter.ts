@@ -91,15 +91,18 @@ export class AnalyticsSession {
     }
     const wanted = this.request.metricSets;
     const info = await this.info;
+    // Taken before the send: a reporter that replaces this one mid-send takes the next number.
+    const sequence = this.sequence.next++;
     const report: MetricReport = {
       version: ANALYTICS_REPORT_VERSION,
       reporter: { id: this.reporterId, ...info },
       generatedAt: now,
-      sequence: this.sequence.next,
+      sequence,
       sets: wanted ? sets.filter((s) => wanted.includes(s.type)) : sets,
     };
     const sent = await this.publisher.send(report);
-    if (sent) this.sequence.next++;
+    // Unsent and still the latest taken: given back, so no gap.
+    if (!sent && this.sequence.next === sequence + 1) this.sequence.next = sequence;
     if (this.publisherStopped()) this.clearTimer();
     return sent;
   }
