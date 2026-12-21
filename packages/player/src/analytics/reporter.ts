@@ -80,7 +80,7 @@ export class AnalyticsSession {
 
   /** Collect and send one report now. */
   async tick(): Promise<boolean> {
-    if (this.stopped || this.publisher.state !== 'active') return false;
+    if (this.stopped || !this.publisher.ready) return false;
     const now = this.now();
     let sets: MetricSet[];
     try {
@@ -91,7 +91,8 @@ export class AnalyticsSession {
     }
     const wanted = this.request.metricSets;
     const info = await this.info;
-    // Taken before the send, never given back: a gap, never a repeat.
+    // Only for a report that goes out now; taken before the send and never given back.
+    if (this.stopped || !this.publisher.ready) return false;
     const sequence = this.sequence.next++;
     const report: MetricReport = {
       version: ANALYTICS_REPORT_VERSION,

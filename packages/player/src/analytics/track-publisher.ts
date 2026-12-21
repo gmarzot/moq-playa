@@ -113,9 +113,13 @@ export class AnalyticsTrackPublisher {
   }
 
   /** Send one report as a new group. False when not active, paused by the peer, or a send is in flight. */
+  /** A send() now would go out: the track is active, not paused, and no send is in flight. */
+  get ready(): boolean {
+    return this._state === 'active' && !this.sending && !this.forwardPaused();
+  }
+
   async send(report: MetricReport): Promise<boolean> {
-    if (this._state !== 'active' || this.sending) return false;
-    if (this.forwardPaused()) return false;
+    if (!this.ready) return false;
     this.sending = true;
     const groupId = Math.max(report.generatedAt, this.lastGroupId + 1);
     try {

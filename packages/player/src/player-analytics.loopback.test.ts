@@ -237,14 +237,14 @@ describe('player analytics over the d18 loopback', () => {
         await player.destroy();
     });
 
-    it('holds reports while the track is at Forward State 0 and sends once it is resumed', async () => {
+    it('holds reports while the track is at Forward State 0 and sends once it is resumed, with no gap in sequence', async () => {
         const { player, received, errors, server } = await startPlayer(catalog([ANALYTICS_ENTRY]), undefined, true);
         await waitFor(() => received.publishes.length === 1, 2000);
-        await sleep(700);
+        await sleep(1600);
         expect(received.objects.filter((o) => o.kind === 'data')).toEqual([]);
         await server.requestUpdate(received.publishes[0]!.requestId, { forward: ForwardState.ACTIVE });
-        await waitFor(() => received.objects.some((o) => o.kind === 'data'), 2000);
-        expect(received.objects.filter((o) => o.kind === 'data').length).toBeGreaterThan(0);
+        await waitFor(() => reportsOf(received.objects).length >= 2, 3000);
+        expect(reportsOf(received.objects).slice(0, 2).map((r) => r.sequence)).toEqual([0, 1]);
         expect(errors).toEqual([]);
         await player.destroy();
     });
