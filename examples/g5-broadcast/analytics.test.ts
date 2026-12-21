@@ -3,7 +3,7 @@ import { parseCatalog } from '@openmoq/msf';
 import { findAnalyticsRequest } from '@openmoq/player';
 import { buildCatalogPayload } from './catalog-publisher.js';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
-import { BroadcastMetrics, BroadcastReporting, VIEWER_METRIC_SETS, analyticsLog, analyticsOptionsFromParams, broadcasterRequest } from './analytics.js';
+import { BroadcastMetrics, BroadcastReporting, RequestTally, VIEWER_METRIC_SETS, analyticsLog, analyticsOptionsFromParams, broadcasterRequest } from './analytics.js';
 import type { BroadcastSample } from './analytics.js';
 
 const PARAMS: BroadcastCatalogParams = {
@@ -79,9 +79,15 @@ describe('BroadcastMetrics', () => {
   const sample = (now: number, scale: number): BroadcastSample => ({
     now, draftVersion: 18, namespace: 'g5/abc',
     transport: { smoothedRtt: 20, bytesSent: 1000 * scale },
-    counters: { videoFrames: 30 * scale, keyframes: scale, videoBytes: 250_000 * scale, audioChunks: 50 * scale, audioBytes: 16_000 * scale },
-    video: { codec: 'avc1.42001f', width: 1280, height: 720, keyFrameIntervalSec: 2, largest: { group: 1_797_000_000_000n + BigInt(scale), object: 29n } },
-    audio: { codec: 'opus', deliveryMode: 'subgroup', largest: { group: 1_797_001_000_000n, object: 0n } },
+    counters: {
+      videoFrames: 30 * scale, keyframes: scale, videoBytes: 250_000 * scale, audioChunks: 50 * scale, audioBytes: 16_000 * scale,
+      videoGroups: scale, audioGroups: 5 * scale, videoDropped: 0, audioDropped: 2,
+    },
+    video: {
+      codec: 'avc1.42001f', width: 1280, height: 720, keyFrameIntervalSec: 2,
+      largest: { group: 1_797_000_000_000n + BigInt(scale), object: 29n }, priority: 128, subscriptions: 1,
+    },
+    audio: { codec: 'opus', deliveryMode: 'subgroup', largest: { group: 1_797_001_000_000n, object: 0n }, priority: 64, subscriptions: 1 },
     encodeMsTotal: 90 * scale,
     setupTimeMs: 180, startedAt: 1_796_999_999_000, goawayCount: 0,
   });
@@ -96,10 +102,14 @@ describe('BroadcastMetrics', () => {
       setupTime: 0.18, startedAt: 1_796_999_999_000, goawayCount: 0,
     });
     expect(sets.find((s) => s.id === 'outbound-track:2:video')).toMatchObject({
-      namespace: ['g5', 'abc'], trackName: 'video', sessionId: 'session:2', deliveryMode: 'subgroup',
-      objectsSent: 30, bytesSent: 250_000, largestLocation: { group: 1_797_000_000_001, object: 29 },
+      namespace: ['g5', 'abc'], trackName: 'video', sessionId: 'session:2', deliveryMode: 'subgroup', priority: 128,
+      objectsSent: 30, bytesSent: 250_000, groupsSent: 1, objectsDropped: 0, subscriptions: 1,
+      largestLocation: { group: 1_797_000_000_001, object: 29 },
     });
-    expect(sets.find((s) => s.id === 'outbound-track:2:audio')).toMatchObject({ deliveryMode: 'subgroup', largestLocation: { group: 1_797_001_000_000, object: 0 } });
+    expect(sets.find((s) => s.id === 'outbound-track:2:audio')).toMatchObject({
+      deliveryMode: 'subgroup', priority: 64, groupsSent: 5, objectsDropped: 2, subscriptions: 1,
+      largestLocation: { group: 1_797_001_000_000, object: 0 },
+    });
     const video = sets.find((s) => s.id === 'media-source:2:video')!;
     expect(video).toMatchObject({
       trackId: 'outbound-track:2:video', framesEncoded: 30, keyFramesEncoded: 1, keyFrameInterval: 2,
@@ -164,6 +174,57 @@ describe('BroadcastMetrics', () => {
     expect(final.find((s) => s.id === 'media-source:3:video')).not.toHaveProperty('framesPerSecond');
     expect(new BroadcastMetrics(1).finalSets(1)).toEqual([]);
     expect(m.finalSets(3_000)[0]).not.toHaveProperty('errorCode');
+  });
+});
+
+describe('RequestTally', () => {
+  it('counts requests per kind and direction, with outcomes, response times and error codes', () => {
+    let t = 0;
+    const r = new RequestTally(() => t);
+    r.received('subscribe', 1n);
+    r.received('subscribe', 3n);
+    r.received('subscribe', 5n);
+    t = 4;
+    r.answered('subscribe', 1n);
+    t = 30;
+    r.answered('subscribe', 3n, 0x10n);
+    r.sent('publish');
+    t = 130;
+    r.responded('publish', 9n);
+    r.answered('fetch', 7n, 0x5n);
+    const sets = r.sets(2, 1_000);
+    expect(sets.map((s) => s.id)).toEqual(['requests:2:subscribe:incoming', 'requests:2:publish:outgoing', 'requests:2:fetch:incoming']);
+    const sub = sets[0]!;
+    expect(sub).toMatchObject({
+      type: 'requests', timestamp: 1_000, kind: 'subscribe', direction: 'incoming', sessionId: 'session:2',
+      count: 3, succeeded: 1, failed: 1, active: 1, errorCodes: [[16, 1]],
+    });
+    expect(sub['responseTime']).toMatchObject({ count: 2, min: 0.004, max: 0.03 });
+    expect(sets[1]).toMatchObject({ kind: 'publish', direction: 'outgoing', count: 1, succeeded: 1, active: 0 });
+    expect((sets[1]!['responseTime'] as { sum: number }).sum).toBeCloseTo(0.1);
+    // Answered without being seen: counted, with no response time.
+    expect(sets[2]).toMatchObject({ count: 1, failed: 1, succeeded: 0, active: 0, errorCodes: [[5, 1]] });
+    expect(sets[2]).not.toHaveProperty('responseTime');
+  });
+
+  it('orders error codes and reports nothing before the first request', () => {
+    const r = new RequestTally(() => 0);
+    expect(r.sets(1, 0)).toEqual([]);
+    for (const [id, code] of [[1n, 4n], [2n, 1n], [3n, 4n]] as const) {
+      r.received('track-status', id);
+      r.answered('track-status', id, code);
+    }
+    expect(r.sets(1, 0)[0]).toMatchObject({ failed: 3, errorCodes: [[1, 1], [4, 2]] });
+  });
+
+  it('goes into the session\'s report after the transport set', () => {
+    const requests = new RequestTally(() => 0);
+    requests.received('subscribe', 1n);
+    const sets = new BroadcastMetrics(1).sets({
+      now: 5, draftVersion: 18, namespace: 'g5', transport: { smoothedRtt: 20 }, counters: null,
+      video: { codec: 'avc1', width: 1, height: 1 }, encodeMsTotal: null, requests,
+    });
+    expect(sets.map((s) => s.id)).toEqual(['session:1', 'transport:1', 'requests:1:subscribe:incoming']);
   });
 });
 

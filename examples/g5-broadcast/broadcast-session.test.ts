@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { BroadcastSession, refusalRetryDelayMs } from './broadcast-session.js';
-import type { BroadcastSessionConnection, CarriedCatalog } from './broadcast-session.js';
+import type { BroadcastSessionConnection, CarriedCatalog, RequestLog } from './broadcast-session.js';
 import type { Fetch, TrackStatus } from '@openmoq/transport';
 import { readLocation, RequestError22 } from '@openmoq/transport';
 import { buildCatalogPayload } from './catalog-publisher.js';
@@ -96,6 +96,7 @@ function makeSession(conn: BroadcastSessionConnection, hooks: {
   shutdownGraceMs?: number;
   catalogIntervalMs?: number;
   catalogReady?: () => Promise<void>;
+  requests?: RequestLog;
 } = {}) {
   const { catalog, shutdownGraceMs, catalogIntervalMs, ...rest } = hooks;
   return new BroadcastSession(conn, {
@@ -1257,5 +1258,55 @@ describe('BroadcastSession — the namespace of a SUBSCRIBE', () => {
     await settle();
     expect(conn.calls).toContain('acceptSubscribe');
     expect(session.publisher.aliasesOf('video')).toEqual([1n]);
+  });
+});
+
+describe('BroadcastSession — request log', () => {
+  const statusOf = (name: string): TrackStatus => ({
+    type: 'TRACK_STATUS', requestId: 9n, trackNamespace: [], trackName: new TextEncoder().encode(name), parameters: new Map(),
+  } as TrackStatus);
+  const recorder = () => {
+    const log: string[] = [];
+    const requests: RequestLog = {
+      received: (kind, id) => { log.push(`${kind} ${id} received`); },
+      answered: (kind, id, code) => { log.push(`${kind} ${id} ${code === undefined ? 'ok' : `error ${code}`}`); },
+    };
+    return { log, requests };
+  };
+
+  it('logs each SUBSCRIBE and TRACK_STATUS it receives and its answer, and counts subscriptions per track', async () => {
+    const conn = recordingConnection();
+    const { log, requests } = recorder();
+    const session = makeSession(conn, { requests });
+    session.handleSubscribe(1n, 'catalog');
+    session.handleSubscribe(3n, 'video');
+    session.handleSubscribe(5n, 'video');
+    session.handleSubscribe(7n, 'bogus');
+    session.handleTrackStatus(9n, statusOf('video'));
+    session.handleTrackStatus(11n, statusOf('nope'));
+    await settle();
+    expect(log).toEqual(expect.arrayContaining([
+      'subscribe 1 received', 'subscribe 1 ok', 'subscribe 3 received', 'subscribe 3 ok', 'subscribe 5 ok',
+      'subscribe 7 received', 'subscribe 7 error 0', 'track-status 9 received', 'track-status 9 ok',
+      'track-status 11 received',
+    ]));
+    expect(log.some((l) => /^track-status 11 error \d+$/.test(l))).toBe(true);
+    expect(log.filter((l) => l.endsWith('received'))).toHaveLength(6);
+    expect(session.subscriptionCount('video')).toBe(2);
+    expect(session.subscriptionCount('catalog')).toBe(1);
+    expect(session.subscriptionCount('audio')).toBe(0);
+    session.handleSubscribeClosed(3n);
+    expect(session.subscriptionCount('video')).toBe(1);
+    session.handleClose(0, 'test');
+  });
+
+  it('logs a FETCH it refuses', async () => {
+    const conn = recordingConnection();
+    const { log, requests } = recorder();
+    const session = new BroadcastSession(conn, { catalog: CATALOG, publisher: { wrapInt, draft: 14 }, log: () => {}, requests });
+    session.handleFetch(13n, {} as Fetch);
+    await settle();
+    expect(log).toEqual(['fetch 13 received', `fetch 13 error ${conn.fetchErrors[0]!.code}`]);
+    session.handleClose(0, 'test');
   });
 });

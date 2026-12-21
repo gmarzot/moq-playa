@@ -24,7 +24,7 @@ import type { AttemptResources } from './broadcast-attempt.js';
 import { buildCatalogPayload } from './catalog-publisher.js';
 import { AnalyticsSession, detectClient, invalidGoawayUriReason, webTransportUri } from '@openmoq/player';
 import {
-  ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, BroadcastReporting, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
+  ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, BroadcastReporting, RequestTally, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
   broadcasterRequest,
 } from './analytics.js';
 import type { AnalyticsOptions, SessionEnd } from './analytics.js';
@@ -32,7 +32,8 @@ import type { BroadcastCatalogParams } from './catalog-publisher.js';
 import type { MediaPublisher, MediaPublisherOptions } from './media-publisher.js';
 import { UploadBitrate } from './upload-bitrate.js';
 import {
-  CMAF_AUDIO_TRACK_ID, CMAF_VIDEO_TRACK_ID, DEFAULT_AUDIO_FRAMES_PER_GROUP, parseAudioFramesPerGroup,
+  AUDIO_PRIORITY, CMAF_AUDIO_TRACK_ID, CMAF_VIDEO_TRACK_ID, DEFAULT_AUDIO_FRAMES_PER_GROUP, VIDEO_PRIORITY,
+  parseAudioFramesPerGroup,
 } from './media-publisher.js';
 import {
   aacAudioSpecificConfig, buildAudioInit, buildVideoInit, MICROSECOND_TIMESCALE, opusHead,
@@ -1111,6 +1112,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
   let sessionUpSinceMs: number | null = null;
   /** The broadcast's reporter ID, report sequence and session count, kept across reconnects and moves. */
   const reporting = new BroadcastReporting();
+  /** The current session's requests. */
+  let sessionRequests: RequestTally | null = null;
   /** Where the next session goes; null for the page's own relay. */
   let nextRelayUrl: string | null = null;
   /** The relay a GOAWAY moved the broadcast to; reconnects alternate between it and the page's own. */
@@ -1503,6 +1506,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       log(`Connecting to ${relayUrl}...`);
       const connectStartMs = performance.now();
       let goawayCount = 0;
+      const requests = new RequestTally();
+      sessionRequests = requests;
       const transportFactory = createWebTransport({
         ...(certHash ? { certHash } : {}),
         draftVersion: broadcastDraft,
@@ -1540,8 +1545,10 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         const rid = (msg as { requestId?: unknown }).requestId;
         if (rid === undefined || nsRequestId === null || String(rid) !== nsRequestId) return;
         if (msg.type === 'REQUEST_OK' || msg.type === 'PUBLISH_NAMESPACE_OK') {
+          requests.responded('publish-namespace', BigInt(rid as bigint));
           nsBadgeState = { tone: 'ok', detail: `PUBLISH_NAMESPACE reqId=${nsRequestId} · ${msg.type}` };
         } else if (msg.type === 'REQUEST_ERROR' || msg.type === 'PUBLISH_NAMESPACE_ERROR') {
+          requests.responded('publish-namespace', BigInt(rid as bigint), BigInt((msg as { errorCode?: bigint | number }).errorCode ?? 0));
           const why = (msg as { errorReason?: string; reasonPhrase?: string }).errorReason
             ?? (msg as { reasonPhrase?: string }).reasonPhrase ?? '';
           const delayMs = msg.type === 'REQUEST_ERROR' ? refusalRetryDelayMs(msg.retryInterval) : null;
@@ -1617,6 +1624,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       sessionCatalog = catalog;
       const session = ctx.adopt(new BroadcastSession(conn as unknown as BroadcastSessionConnection, {
         catalog,
+        requests,
         namespace: namespace.split('/').map((p) => new TextEncoder().encode(p)),
         ...(packaging !== 'loc' ? { catalogReady: () => attachCmafInit(catalog) }
           : locNeedsConfig() ? { catalogReady: () => attachLocConfig(catalog) } : {}),
@@ -1724,6 +1732,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // The relay asks which namespaces we publish under a prefix (§10.18):
       // accept, and report ours when it falls under that prefix.
       conn.onSubscribeNamespace = (requestId, msg) => {
+        requests.received('subscribe-namespace', BigInt(requestId));
+        requests.answered('subscribe-namespace', BigInt(requestId));
         const ours = namespace.split('/').map((p) => new TextEncoder().encode(p));
         const prefix = msg.trackNamespacePrefix;
         const under = prefix.length <= ours.length
@@ -1759,15 +1769,20 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
                 counters: {
                   videoFrames: p.frameCount, keyframes: p.keyframeCount, videoBytes: p.videoByteCount,
                   audioChunks: p.audioChunkCount, audioBytes: p.audioByteCount,
+                  videoGroups: p.videoGroupCount, audioGroups: p.audioGroupCount,
+                  videoDropped: p.videoDropCount, audioDropped: p.audioDropCount,
                 },
                 video: {
                   codec: catalog.videoCodec, width: catalog.width, height: catalog.height,
                   keyFrameIntervalSec, largest: p.largestLocation('video'),
+                  priority: VIDEO_PRIORITY, subscriptions: session.subscriptionCount('video'),
                 },
                 ...(catalog.audio ? { audio: {
                   codec: catalog.audio.codec ?? 'opus', deliveryMode: audioOnDatagrams ? 'datagram' as const : 'subgroup' as const,
                   largest: p.largestLocation('audio'),
+                  priority: AUDIO_PRIORITY, subscriptions: session.subscriptionCount('audio'),
                 } } : {}),
+                requests,
                 encodeMsTotal: encodeMsCumulative,
                 setupTimeMs,
                 startedAt,
@@ -1803,10 +1818,17 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         } else {
           const reporter = report(conn);
           const routeControl = conn.onMessage;
+          let publishAnswered = false;
           conn.onMessage = (msg) => {
-            reporter.onControlMessage(msg);
+            if (reporter.onControlMessage(msg) && !publishAnswered && 'requestId' in msg) {
+              const rid = BigInt((msg as { requestId: bigint | number }).requestId);
+              if (msg.type === 'PUBLISH_OK' || msg.type === 'REQUEST_OK') requests.responded('publish', rid);
+              else if (msg.type === 'REQUEST_ERROR') requests.responded('publish', rid, BigInt(msg.errorCode));
+              publishAnswered = msg.type === 'PUBLISH_OK' || msg.type === 'REQUEST_OK' || msg.type === 'REQUEST_ERROR';
+            }
             routeControl?.(msg);
           };
+          requests.sent('publish');
           log(`Analytics: viewers report to ${target}; this broadcaster reports as ${reporter.reporterId}`);
           void reporter.start();
         }
@@ -1826,7 +1848,9 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         log('GOAWAY before PUBLISH_NAMESPACE: announcing at the relay it names');
         return;
       }
+      const tally = sessionRequests;
       const nsRid = await nsConn.publishNamespace(nsBytes);
+      tally?.sent('publish-namespace', BigInt(nsRid));
       announcedOn = nsConn;
       let liveNsRid = nsRid;
       let nsRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1839,6 +1863,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         nsRetryTimer = setTimeout(() => {
           nsRetryTimer = null;
           void nsConn.publishNamespace(nsBytes).then((rid) => {
+            tally?.sent('publish-namespace', BigInt(rid));
             // Stopped while it was in flight: withdraw it and leave a newer broadcast's state alone.
             if (nsRetired) {
               void nsConn.publishNamespaceDone(rid).catch(() => {});
