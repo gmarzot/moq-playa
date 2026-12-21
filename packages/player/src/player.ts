@@ -991,9 +991,8 @@ export class MoqtPlayer {
   private bridge: { readonly conn: MoqtConnection; readonly media: SessionBridge } | null = null;
   /** How long the old session's last group may trail the new session's first. */
   private static readonly BRIDGE_TAIL_MS = 1_000;
-  /** Routing aliases of bridged tracks start here, clear of any a relay hands out in practice. */
-  private static readonly BRIDGE_ALIAS_FLOOR = 1n << 61n;
-  private nextBridgeAlias = MoqtPlayer.BRIDGE_ALIAS_FLOOR;
+  /** Routing aliases of bridged tracks, clear of any a relay hands out in practice. */
+  private nextBridgeAlias = 1n << 61n;
   /** Where a GOAWAY last moved the session; a reconnect alternates between it and the configured URL. */
   private movedToUrl: string | null = null;
 
@@ -6635,7 +6634,7 @@ export class MoqtPlayer {
   /** Count a received object; one the draining session delivers stays out of the current session's counts. */
   private recordInbound(trackName: string, obj: MoqtObject, bytes: number): void {
     this.inboundTracks.record(trackName, obj.groupId, obj.objectId, bytes,
-      BigInt(obj.trackAlias) < MoqtPlayer.BRIDGE_ALIAS_FLOOR);
+      this.bridge?.media.isRoute(BigInt(obj.trackAlias)) !== true);
   }
 
   /** The shared measures, made on first use; `environmentIntervalMs` also starts the environment monitor. */

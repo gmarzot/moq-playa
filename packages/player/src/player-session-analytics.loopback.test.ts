@@ -189,6 +189,7 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
     await waitFor(() => events.some((e) => e.guidance), 2000);
     const sent = relay.published.length;
     await waitFor(() => relay.published.length > sent, 3000);
+    expect(relay.published.length).toBeGreaterThan(sent);
     expect((player as any).analytics).not.toBeNull();
     expect(relay.publishes).toHaveLength(1);
     expect(errors).toEqual([]);

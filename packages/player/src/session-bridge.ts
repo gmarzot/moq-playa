@@ -38,11 +38,18 @@ const MAX_GROUP_DISTANCE = 5n;
 
 export class SessionBridge {
   private readonly byAlias = new Map<bigint, TrackState>();
+  private readonly routes = new Set<bigint>();
 
   /** @param tracks By the draining session's own track alias. */
   constructor(tracks: ReadonlyMap<bigint, BridgedTrack>) {
-    for (const [alias, t] of tracks) this.byAlias.set(alias, { ...t, last: t.lastGroup, cut: null, done: false });
+    for (const [alias, t] of tracks) {
+      this.byAlias.set(alias, { ...t, last: t.lastGroup, cut: null, done: false });
+      this.routes.add(t.routeAlias);
+    }
   }
+
+  /** `alias` routes objects of the draining session. */
+  isRoute(alias: bigint): boolean { return this.routes.has(alias); }
 
   get tracks(): readonly BridgedTrack[] { return [...this.byAlias.values()]; }
 

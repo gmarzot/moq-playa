@@ -7,6 +7,14 @@ const bridge = (lastGroup: bigint | null = 10n) => new SessionBridge(new Map([
 ]));
 
 describe('SessionBridge', () => {
+  it('knows its own routing aliases only', () => {
+    const b = bridge();
+    expect(b.isRoute(100n)).toBe(true);
+    expect(b.isRoute(101n)).toBe(true);
+    expect(b.isRoute(3n)).toBe(false);
+    expect(b.isRoute(1n << 61n)).toBe(false);
+  });
+
   it('plays the old session until the new one starts, then changes over at that group', () => {
     const b = bridge();
     expect(b.fromOld(3n, 10n)).toBe(100n);
