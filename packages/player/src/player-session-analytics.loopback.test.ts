@@ -135,7 +135,7 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
   it('serves its reports on .session/analytics when the relay subscribes, without a catalog request', async () => {
     const { player, relay, errors, events } = await start(draft);
     const { reports, objects } = await readPlayerTrack(relay.server);
-    await waitFor(() => reports.length >= 2, 3500);
+    await waitFor(() => reports.length >= 2, 5500);
 
     expect(reports.length).toBeGreaterThanOrEqual(2);
     expect(reports[0]!.reporter).toMatchObject({ role: 'subscriber' });
@@ -147,13 +147,13 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
     expect(types).not.toContain('environment');
     const data = objects.filter((o) => o.kind === 'data');
     expect(BigInt(data[0]!.groupId)).toBe(BigInt(reports[0]!.generatedAt));
-    expect(reports[1]!.generatedAt - reports[0]!.generatedAt).toBeGreaterThanOrEqual(900);
+    expect(reports[1]!.generatedAt - reports[0]!.generatedAt).toBeGreaterThanOrEqual(1900);
     expect(relay.publishes).toEqual([]);
     expect(events).toContainEqual({ type: 'session_analytics', serverTrack: false });
-    expect(events).toContainEqual({ type: 'session_analytics', intervalMs: 1000 });
+    expect(events).toContainEqual({ type: 'session_analytics', intervalMs: 2000 });
     expect(errors).toEqual([]);
     await player.destroy();
-  });
+  }, 10_000);
 
   it('follows the guidance on the relay\'s own track: metric sets and interval', async () => {
     const { player, relay, errors, events } = await start(draft, { serves: true });
@@ -264,17 +264,17 @@ describe('player session analytics across a migration (d18)', () => {
     await player.load();
     await settle();
     const first = await readPlayerTrack(relays[0]!.relay.server);
-    await waitFor(() => first.reports.length >= 1, 2500);
+    await waitFor(() => first.reports.length >= 1, 3500);
 
     await player.migrate(new Connection(18) as unknown as MoqtConnection);
     const second = await readPlayerTrack(relays[1]!.relay.server);
-    await waitFor(() => second.reports.length >= 1, 2500);
+    await waitFor(() => second.reports.length >= 1, 3500);
     const n = first.reports.length;
-    await sleep(1200);
+    await sleep(2200);
     expect(first.reports.length).toBe(n);
     expect(second.reports.length).toBeGreaterThanOrEqual(2);
     expect(second.reports[0]!.reporter.id).not.toBe(first.reports[0]!.reporter.id);
     expect((player as any).sessionTracks.size).toBe(1);
     await player.destroy();
-  });
+  }, 12_000);
 });

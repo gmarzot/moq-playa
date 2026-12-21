@@ -17,7 +17,7 @@ import type { AnalyticsLog, AnalyticsPublishConnection } from './track-publisher
 export const SESSION_TRACK_NAMESPACE = '.session';
 export const SESSION_ANALYTICS_TRACK = 'analytics';
 /** Report interval without guidance, ms. */
-export const DEFAULT_SESSION_REPORT_INTERVAL_MS = 1000;
+export const DEFAULT_SESSION_REPORT_INTERVAL_MS = 2000;
 
 /** Whether a Full Track Name is `.session/analytics`. */
 export function isSessionAnalyticsTrack(namespace: readonly Uint8Array[], trackName: Uint8Array): boolean {
