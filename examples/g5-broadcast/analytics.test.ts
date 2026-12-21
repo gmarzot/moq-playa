@@ -3,7 +3,7 @@ import { parseCatalog } from '@openmoq/msf';
 import { findAnalyticsRequest } from '@openmoq/player';
 import { buildCatalogPayload } from './catalog-publisher.js';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
-import { BroadcastMetrics, VIEWER_METRIC_SETS, analyticsLog, analyticsOptionsFromParams, broadcasterRequest } from './analytics.js';
+import { BroadcastMetrics, BroadcastReporting, VIEWER_METRIC_SETS, analyticsLog, analyticsOptionsFromParams, broadcasterRequest } from './analytics.js';
 import type { BroadcastSample } from './analytics.js';
 
 const PARAMS: BroadcastCatalogParams = {
@@ -80,43 +80,110 @@ describe('BroadcastMetrics', () => {
     now, draftVersion: 18, namespace: 'g5/abc',
     transport: { smoothedRtt: 20, bytesSent: 1000 * scale },
     counters: { videoFrames: 30 * scale, keyframes: scale, videoBytes: 250_000 * scale, audioChunks: 50 * scale, audioBytes: 16_000 * scale },
-    video: { codec: 'avc1.42001f', width: 1280, height: 720 },
-    audio: { codec: 'opus' },
+    video: { codec: 'avc1.42001f', width: 1280, height: 720, keyFrameIntervalSec: 2, largest: { group: 1_797_000_000_000n + BigInt(scale), object: 29n } },
+    audio: { codec: 'opus', deliveryMode: 'subgroup', largest: { group: 1_797_001_000_000n, object: 0n } },
     encodeMsTotal: 90 * scale,
+    setupTimeMs: 180, startedAt: 1_796_999_999_000, goawayCount: 0,
+  });
+
+  it('labels each set by type, session number and track, and names members as the drafts do', () => {
+    const sets = new BroadcastMetrics(2).sets(sample(1_000, 1));
+    expect(sets.map((s) => s.id)).toEqual([
+      'session:2', 'transport:2', 'outbound-track:2:video', 'media-source:2:video', 'outbound-track:2:audio', 'media-source:2:audio',
+    ]);
+    expect(sets[0]).toMatchObject({
+      role: 'client', transportId: 'transport:2', version: 'draft-18', binding: 'webtransport', state: 'established',
+      setupTime: 0.18, startedAt: 1_796_999_999_000, goawayCount: 0,
+    });
+    expect(sets.find((s) => s.id === 'outbound-track:2:video')).toMatchObject({
+      namespace: ['g5', 'abc'], trackName: 'video', sessionId: 'session:2', deliveryMode: 'subgroup',
+      objectsSent: 30, bytesSent: 250_000, largestLocation: { group: 1_797_000_000_001, object: 29 },
+    });
+    expect(sets.find((s) => s.id === 'outbound-track:2:audio')).toMatchObject({ deliveryMode: 'subgroup', largestLocation: { group: 1_797_001_000_000, object: 0 } });
+    const video = sets.find((s) => s.id === 'media-source:2:video')!;
+    expect(video).toMatchObject({
+      trackId: 'outbound-track:2:video', framesEncoded: 30, keyFramesEncoded: 1, keyFrameInterval: 2,
+      frameWidth: 1280, frameHeight: 720, totalEncodeTime: 0.09,
+    });
+    expect(video).not.toHaveProperty('width');
+    expect(video).not.toHaveProperty('height');
   });
 
   it('reports counters at once and rates from the second sample', () => {
-    const m = new BroadcastMetrics();
+    const m = new BroadcastMetrics(1);
     const first = m.sets(sample(1_000, 1));
-    expect(first.map((s) => s.type)).toEqual(['session', 'transport', 'outbound-track', 'media-source', 'outbound-track', 'media-source']);
-    const video = first.find((s) => s.id === 'MS:video')!;
-    expect(video).toMatchObject({ framesEncoded: 30, keyFramesEncoded: 1, width: 1280, totalEncodeTime: 0.09 });
-    expect(video['bitrate']).toBeUndefined();
-    expect(video['framesPerSecond']).toBeUndefined();
-    expect(first.find((s) => s.id === 'OT:video')).toMatchObject({ namespace: ['g5', 'abc'], trackName: 'video', objectsSent: 30, bytesSent: 250_000 });
-
+    expect(first.find((s) => s.id === 'media-source:1:video')).not.toHaveProperty('bitrate');
+    expect(first.find((s) => s.id === 'media-source:1:video')).not.toHaveProperty('framesPerSecond');
     const second = m.sets(sample(2_000, 2));
-    expect(second.find((s) => s.id === 'MS:video')).toMatchObject({ bitrate: 2_000_000, framesPerSecond: 30 });
-    expect(second.find((s) => s.id === 'MS:audio')).toMatchObject({ bitrate: 128_000 });
+    expect(second.find((s) => s.id === 'media-source:1:video')).toMatchObject({ bitrate: 2_000_000, framesPerSecond: 30 });
+    expect(second.find((s) => s.id === 'media-source:1:audio')).toMatchObject({ bitrate: 128_000 });
   });
 
   it('reports sent bytes with overhead and a loss count that never goes down', () => {
-    const m = new BroadcastMetrics();
+    const m = new BroadcastMetrics(1);
     const at = (packetsLost: number) => m.sets({ ...sample(1, 1), transport: { bytesSent: 900, bytesSentOverhead: 100, packetsLost } })[1];
     expect(at(4)).toMatchObject({ type: 'transport', bytesSent: 1000, packetsLost: 4 });
     expect(at(2)).toMatchObject({ packetsLost: 4 });
   });
 
   it('reports the session ID the relay gave the broadcast', () => {
-    const [session] = new BroadcastMetrics().sets({ ...sample(1, 1), sessionUid: new Uint8Array(8).fill(0xab) });
+    const [session] = new BroadcastMetrics(1).sets({ ...sample(1, 1), sessionUid: new Uint8Array(8).fill(0xab) });
     expect(session).toMatchObject({ type: 'session', sessionUid: 'ab'.repeat(8) });
   });
 
-  it('reports only the session and transport before the publisher has counters', () => {
-    const sets = new BroadcastMetrics().sets({ ...sample(1, 1), counters: null, transport: null });
+  it('reports only the session before the publisher has counters, and no transport without stats', () => {
+    const sets = new BroadcastMetrics(1).sets({ ...sample(1, 1), counters: null, transport: null });
     expect(sets.map((s) => s.type)).toEqual(['session']);
     expect(sets[0]).not.toHaveProperty('transportId');
-    expect(new BroadcastMetrics().sets(sample(1, 1))[0]).toMatchObject({ transportId: 'T1' });
+  });
+
+  it('leaves out members it has no value for', () => {
+    const sets = new BroadcastMetrics(1).sets({
+      ...sample(1, 1), setupTimeMs: undefined, startedAt: undefined, goawayCount: undefined,
+      video: { codec: 'avc1.42001f', width: 1280, height: 720 }, audio: { codec: 'opus' },
+    });
+    expect(sets[0]).not.toHaveProperty('setupTime');
+    expect(sets[0]).not.toHaveProperty('startedAt');
+    expect(sets.find((s) => s.id === 'media-source:1:video')).not.toHaveProperty('keyFrameInterval');
+    expect(sets.find((s) => s.id === 'outbound-track:1:audio')).not.toHaveProperty('deliveryMode');
+    expect(sets.find((s) => s.id === 'outbound-track:1:video')).not.toHaveProperty('largestLocation');
+  });
+
+  it('gives each set once more with ended, the session closed with its error, and no rates', () => {
+    const m = new BroadcastMetrics(3);
+    m.sets(sample(1_000, 1));
+    m.sets(sample(2_000, 2));
+    const final = m.finalSets(2_500, { errorCode: 0x10, reason: 'GOAWAY timeout' });
+    expect(final.map((s) => s.id)).toEqual([
+      'session:3', 'transport:3', 'outbound-track:3:video', 'media-source:3:video', 'outbound-track:3:audio', 'media-source:3:audio',
+    ]);
+    expect(final.every((s) => s['ended'] === true && s.timestamp === 2_500)).toBe(true);
+    expect(final[0]).toMatchObject({ state: 'closed', errorCode: 0x10, reason: 'GOAWAY timeout', setupTime: 0.18 });
+    expect(final.find((s) => s.id === 'outbound-track:3:video')).toMatchObject({ objectsSent: 60 });
+    expect(final.find((s) => s.id === 'media-source:3:video')).not.toHaveProperty('bitrate');
+    expect(final.find((s) => s.id === 'media-source:3:video')).not.toHaveProperty('framesPerSecond');
+    expect(new BroadcastMetrics(1).finalSets(1)).toEqual([]);
+    expect(m.finalSets(3_000)[0]).not.toHaveProperty('errorCode');
+  });
+});
+
+describe('BroadcastReporting', () => {
+  it('numbers sessions from 1 and keeps one reporter ID and sequence across them', () => {
+    const r = new BroadcastReporting();
+    expect(r.reporterId).toMatch(/^[0-9a-f]{16}$/);
+    expect([r.nextSession(), r.nextSession()]).toEqual([1, 2]);
+    r.sequence.next = 7;
+    expect(r.sequence).toEqual({ next: 7 });
+    expect(new BroadcastReporting().reporterId).not.toBe(r.reporterId);
+  });
+
+  it('sends an ended session\'s final sets once', () => {
+    const r = new BroadcastReporting();
+    const m = new BroadcastMetrics(r.nextSession());
+    m.sets({ now: 1, draftVersion: 18, namespace: 'g5', transport: null, counters: null, video: { codec: 'avc1', width: 1, height: 1 }, encodeMsTotal: null });
+    r.sessionEnded(m.finalSets(2));
+    expect(r.takeEnded().map((s) => [s.id, s['ended']])).toEqual([['session:1', true]]);
+    expect(r.takeEnded()).toEqual([]);
   });
 });
 

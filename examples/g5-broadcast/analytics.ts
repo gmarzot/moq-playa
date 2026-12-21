@@ -4,7 +4,7 @@
  */
 import {
   ANALYTICS_JSON_MIME_TYPE, ANALYTICS_PACKAGING, ANALYTICS_ROLE, REPORTER_ID_PLACEHOLDER,
-  metricSet, bitrateSince, sessionSet, transportSet, LostPackets,
+  metricSet, newReporterId, bitrateSince, sessionSet, transportSet, LostPackets,
 } from '@openmoq/player';
 import type { AnalyticsLog, AnalyticsRequest, FlatTransportStats, MetricSet } from '@openmoq/player';
 
@@ -116,6 +116,12 @@ export interface BroadcastCounters {
   readonly audioBytes: number;
 }
 
+/** A MoQT location as the broadcaster holds it. */
+export interface TrackLocation {
+  readonly group: bigint;
+  readonly object: bigint;
+}
+
 export interface BroadcastSample {
   readonly now: number;
   readonly draftVersion: number;
@@ -124,51 +130,125 @@ export interface BroadcastSample {
   readonly transport: FlatTransportStats | null;
   /** Null before the media publisher exists. */
   readonly counters: BroadcastCounters | null;
-  readonly video: { readonly codec: string; readonly width: number; readonly height: number };
-  readonly audio?: { readonly codec: string };
+  readonly video: {
+    readonly codec: string; readonly width: number; readonly height: number;
+    readonly keyFrameIntervalSec?: number | undefined;
+    readonly largest?: TrackLocation | null | undefined;
+  };
+  readonly audio?: {
+    readonly codec: string;
+    readonly deliveryMode?: 'subgroup' | 'datagram' | undefined;
+    readonly largest?: TrackLocation | null | undefined;
+  };
   /** Cumulative encode time, ms; null when not measured. */
   readonly encodeMsTotal: number | null;
+  /** ms from the start of the connection to setup complete. */
+  readonly setupTimeMs?: number | undefined;
+  /** When setup completed, ms since the epoch. */
+  readonly startedAt?: number | undefined;
+  /** GOAWAY messages received on the session. */
+  readonly goawayCount?: number | undefined;
 }
 
-/** Builds the broadcaster's sets; keeps the previous sample for rates. */
+/** How a session ended, for its final sets. */
+export interface SessionEnd {
+  readonly errorCode?: number | undefined;
+  readonly reason?: string | undefined;
+}
+
+const location = (l: TrackLocation | null | undefined) =>
+  (l ? { group: Number(l.group), object: Number(l.object) } : undefined);
+
+/** Builds one session's sets, `session:N` and the sets under it; keeps the previous sample for rates. */
 export class BroadcastMetrics {
   private readonly lost = new LostPackets();
   private previous: { atMs: number; videoBytes: number; audioBytes: number; videoFrames: number } | undefined;
+  private last: MetricSet[] = [];
+
+  /** @param session The session's number within the broadcast, from 1. */
+  constructor(private readonly session: number) {}
 
   sets(s: BroadcastSample): MetricSet[] {
+    const n = this.session;
+    const sessionId = `session:${n}`;
+    const transportId = `transport:${n}`;
+    const { type, id, timestamp, ...session } = sessionSet(sessionId, s.now, {
+      role: 'client',
+      ...(s.transport ? { transportId } : {}),
+      draftVersion: s.draftVersion, binding: 'webtransport', state: 'established',
+      setupTimeMs: s.setupTimeMs ?? null, sessionUid: s.sessionUid,
+    });
     const sets: MetricSet[] = [
-      sessionSet('S1', s.now, {
-        ...(s.transport ? { transportId: 'T1' } : {}),
-        draftVersion: s.draftVersion, binding: 'webtransport', state: 'established', sessionUid: s.sessionUid,
-      }),
+      metricSet(type, id, timestamp, { ...session, startedAt: s.startedAt, goawayCount: s.goawayCount }),
     ];
-    if (s.transport) sets.push(transportSet('T1', 'S1', s.now, s.transport, this.lost));
+    if (s.transport) sets.push(transportSet(transportId, sessionId, s.now, s.transport, this.lost));
     const c = s.counters;
-    if (!c) return sets;
-    const namespace = s.namespace.split('/');
-    const prev = this.previous;
-    const mark = (bytes: number | undefined) => (prev && bytes !== undefined ? { bytes, atMs: prev.atMs } : undefined);
-    sets.push(metricSet('outbound-track', 'OT:video', s.now, {
-      namespace, trackName: 'video', sessionId: 'S1', objectsSent: c.videoFrames, bytesSent: c.videoBytes,
-    }));
-    sets.push(metricSet('media-source', 'MS:video', s.now, {
-      trackId: 'OT:video', kind: 'video', codec: s.video.codec,
-      bitrate: bitrateSince(mark(prev?.videoBytes), c.videoBytes, s.now),
-      framesEncoded: c.videoFrames, keyFramesEncoded: c.keyframes,
-      framesPerSecond: prev && s.now > prev.atMs ? ((c.videoFrames - prev.videoFrames) * 1000) / (s.now - prev.atMs) : undefined,
-      width: s.video.width, height: s.video.height,
-      totalEncodeTime: s.encodeMsTotal !== null ? s.encodeMsTotal / 1000 : undefined,
-    }));
-    if (s.audio) {
-      sets.push(metricSet('outbound-track', 'OT:audio', s.now, {
-        namespace, trackName: 'audio', sessionId: 'S1', objectsSent: c.audioChunks, bytesSent: c.audioBytes,
+    if (c) {
+      const namespace = s.namespace.split('/');
+      const prev = this.previous;
+      const mark = (bytes: number | undefined) => (prev && bytes !== undefined ? { bytes, atMs: prev.atMs } : undefined);
+      sets.push(metricSet('outbound-track', `outbound-track:${n}:video`, s.now, {
+        namespace, trackName: 'video', sessionId, deliveryMode: 'subgroup',
+        objectsSent: c.videoFrames, bytesSent: c.videoBytes, largestLocation: location(s.video.largest),
       }));
-      sets.push(metricSet('media-source', 'MS:audio', s.now, {
-        trackId: 'OT:audio', kind: 'audio', codec: s.audio.codec,
-        bitrate: bitrateSince(mark(prev?.audioBytes), c.audioBytes, s.now),
+      sets.push(metricSet('media-source', `media-source:${n}:video`, s.now, {
+        trackId: `outbound-track:${n}:video`, kind: 'video', codec: s.video.codec,
+        bitrate: bitrateSince(mark(prev?.videoBytes), c.videoBytes, s.now),
+        framesEncoded: c.videoFrames, keyFramesEncoded: c.keyframes,
+        framesPerSecond: prev && s.now > prev.atMs ? ((c.videoFrames - prev.videoFrames) * 1000) / (s.now - prev.atMs) : undefined,
+        keyFrameInterval: s.video.keyFrameIntervalSec,
+        frameWidth: s.video.width, frameHeight: s.video.height,
+        totalEncodeTime: s.encodeMsTotal !== null ? s.encodeMsTotal / 1000 : undefined,
       }));
+      if (s.audio) {
+        sets.push(metricSet('outbound-track', `outbound-track:${n}:audio`, s.now, {
+          namespace, trackName: 'audio', sessionId, deliveryMode: s.audio.deliveryMode,
+          objectsSent: c.audioChunks, bytesSent: c.audioBytes, largestLocation: location(s.audio.largest),
+        }));
+        sets.push(metricSet('media-source', `media-source:${n}:audio`, s.now, {
+          trackId: `outbound-track:${n}:audio`, kind: 'audio', codec: s.audio.codec,
+          bitrate: bitrateSince(mark(prev?.audioBytes), c.audioBytes, s.now),
+        }));
+      }
+      this.previous = { atMs: s.now, videoBytes: c.videoBytes, audioBytes: c.audioBytes, videoFrames: c.videoFrames };
     }
-    this.previous = { atMs: s.now, videoBytes: c.videoBytes, audioBytes: c.audioBytes, videoFrames: c.videoFrames };
+    this.last = sets;
+    return sets;
+  }
+
+  /** The session's sets once more with `ended`, from the last sample; the session set carries how it ended. */
+  finalSets(now: number, end: SessionEnd = {}): MetricSet[] {
+    return this.last.map((set) => {
+      const rates = set.type === 'media-source' ? { bitrate: undefined, framesPerSecond: undefined } : {};
+      const closed = set.type === 'session'
+        ? { state: 'closed', errorCode: end.errorCode, reason: end.reason || undefined } : {};
+      const { type, id, timestamp: _t, ...members } = set;
+      return metricSet(type, id, now, { ...members, ...rates, ...closed, ended: true });
+    });
+  }
+}
+
+/** What a broadcast's reports keep across its sessions: one reporter ID, one `sequence`, the session count. */
+export class BroadcastReporting {
+  readonly reporterId = newReporterId();
+  readonly sequence = { next: 0 };
+  private sessions = 0;
+  private ended: MetricSet[] = [];
+
+  /** A new session: its number for set IDs. */
+  nextSession(): number {
+    return ++this.sessions;
+  }
+
+  /** An ended session's final sets, sent with the next report. */
+  sessionEnded(sets: readonly MetricSet[]): void {
+    this.ended.push(...sets);
+  }
+
+  /** The final sets not yet sent; each goes out once. */
+  takeEnded(): MetricSet[] {
+    const sets = this.ended;
+    this.ended = [];
     return sets;
   }
 }

@@ -24,10 +24,10 @@ import type { AttemptResources } from './broadcast-attempt.js';
 import { buildCatalogPayload } from './catalog-publisher.js';
 import { AnalyticsSession, detectClient, invalidGoawayUriReason, webTransportUri } from '@openmoq/player';
 import {
-  ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
+  ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, BroadcastReporting, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
   broadcasterRequest,
 } from './analytics.js';
-import type { AnalyticsOptions } from './analytics.js';
+import type { AnalyticsOptions, SessionEnd } from './analytics.js';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
 import type { MediaPublisher, MediaPublisherOptions } from './media-publisher.js';
 import { UploadBitrate } from './upload-bitrate.js';
@@ -1109,6 +1109,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
   let restartingConn: MoqtConnection | null = null;
   let restartUntilMs = 0;
   let sessionUpSinceMs: number | null = null;
+  /** The broadcast's reporter ID, report sequence and session count, kept across reconnects and moves. */
+  const reporting = new BroadcastReporting();
   /** Where the next session goes; null for the page's own relay. */
   let nextRelayUrl: string | null = null;
   /** The relay a GOAWAY moved the broadcast to; reconnects alternate between it and the page's own. */
@@ -1499,6 +1501,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       resolvedRelayUrl = relayUrl;
 
       log(`Connecting to ${relayUrl}...`);
+      const connectStartMs = performance.now();
+      let goawayCount = 0;
       const transportFactory = createWebTransport({
         ...(certHash ? { certHash } : {}),
         draftVersion: broadcastDraft,
@@ -1516,6 +1520,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       connection = conn;
       // Set before SETUP: a relay that sends new sessions on sends GOAWAY right after it.
       conn.onGoawayNotice = (notice) => {
+        goawayCount++;
         if (ctx.cancelled || notice.scope !== 'session' || connection !== conn) return;
         if (settling) pendingGoaway = { uri: notice.newSessionUri, conn };
         else followGoaway(notice.newSessionUri, conn, 1);
@@ -1562,6 +1567,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         ...(compatParam.compat.includes('request-credit') ? { requestsUncappedUntilMaxRequestId: true } : {}),
       });
       handshaking = false;
+      const setupTimeMs = performance.now() - connectStartMs;
+      const startedAt = Date.now();
       ctx.throwIfCancelled();
       if (conn.session?.uncappedRequestCredit.active) {
         log('Relay granted no request credit (SERVER_SETUP without MAX_REQUEST_ID); '
@@ -1677,7 +1684,11 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
 
       // No await between connect resolution and these assignments — nothing
       // can be missed. Handlers reference only this attempt's session.
+      /** Queues this session's final sets for the broadcast's next report; set when it reports. */
+      let endReport: ((end: SessionEnd) => void) | null = null;
       conn.onClose = (error, reason) => {
+        endReport?.({ errorCode: error, reason });
+        endReport = null;
         if (connection !== conn) {
           log(`Previous session closed: ${reason ?? 'clean'}`);
           session.handleClose(error, reason);
@@ -1723,18 +1734,23 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       };
       if (analyticsOn) {
         for (const problem of [...analyticsProblems, ...pageReporter.problems]) log(`Analytics: ${problem}`);
-        const metrics = new BroadcastMetrics();
+        const metrics = new BroadcastMetrics(reporting.nextSession());
+        endReport = (end) => reporting.sessionEnded(metrics.finalSets(Date.now(), end));
+        const keyFrameIntervalSec = videoDynamicGroups ? undefined : keyframeIntervalFor(catalog.fps) / catalog.fps;
         const reporterInfo = detectClient().catch(() => ({})).then((client) => ({
           ...pageReporter.reporter, client: { ...client, ...pageReporter.reporter.client },
         }));
         const report = (publishConn: MoqtConnection): AnalyticsSession => {
           const reporter = ctx.adopt(new AnalyticsSession(publishConn, broadcasterRequest(namespace, analyticsOptions), {
             trackAlias: ANALYTICS_TRACK_ALIAS,
+            reporterId: reporting.reporterId,
+            sequence: reporting.sequence,
             reporter: reporterInfo,
             log: analyticsLog(log),
             collect: async (now) => {
               const p = session.publisher;
-              return metrics.sets({
+              const ended = reporting.takeEnded();
+              return [...ended, ...metrics.sets({
                 now,
                 draftVersion: conn.draftVersion,
                 sessionUid: conn.sessionUid,
@@ -1744,10 +1760,19 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
                   videoFrames: p.frameCount, keyframes: p.keyframeCount, videoBytes: p.videoByteCount,
                   audioChunks: p.audioChunkCount, audioBytes: p.audioByteCount,
                 },
-                video: { codec: catalog.videoCodec, width: catalog.width, height: catalog.height },
-                ...(catalog.audio ? { audio: { codec: catalog.audio.codec ?? 'opus' } } : {}),
+                video: {
+                  codec: catalog.videoCodec, width: catalog.width, height: catalog.height,
+                  keyFrameIntervalSec, largest: p.largestLocation('video'),
+                },
+                ...(catalog.audio ? { audio: {
+                  codec: catalog.audio.codec ?? 'opus', deliveryMode: audioOnDatagrams ? 'datagram' as const : 'subgroup' as const,
+                  largest: p.largestLocation('audio'),
+                } } : {}),
                 encodeMsTotal: encodeMsCumulative,
-              });
+                setupTimeMs,
+                startedAt,
+                goawayCount,
+              })];
             },
           }), (a) => a.stop());
           analytics = reporter;
