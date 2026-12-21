@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { CatalogTrack } from '@openmoq/msf';
 import type { ControlMessage, DraftVersion } from '@openmoq/transport';
 import {
-  AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, countSince, analyticsNamespace, findAnalyticsRequest,
+  AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, CountsSince, analyticsNamespace, findAnalyticsRequest,
   metricSet, bitrateSince, sessionSet, transportSet, LostPackets, ANALYTICS_PUBLISHER_PRIORITY,
   collectorTokens, sameHostCollector, tokenBytes, reporterInfo, framesPerSecondSince, inboundMediaSet, ArrivalJitter,
 } from './index.js';
@@ -392,11 +392,15 @@ describe('InboundTrackCounters', () => {
     expect(c.snapshot('video')).toMatchObject({ objectsReceived: 2, bytesReceived: 30, groupsReceived: 2 });
   });
 
-  it('counts from a base, and from zero when the count went back', () => {
-    expect(countSince(61, 31)).toBe(30);
-    expect(countSince(12, 31)).toBe(12);
-    expect(countSince(undefined, 31)).toBeUndefined();
-    expect(countSince(null, 31)).toBeNull();
+  it('counts from the marked base, and from zero on once a count goes back', () => {
+    const c = new CountsSince<'frames'>();
+    c.mark({ frames: 1000 });
+    expect(c.since('frames', 1030)).toBe(30);
+    expect(c.since('frames', 999)).toBe(999);
+    expect(c.since('frames', 1000)).toBe(1000);
+    expect(c.since('frames', undefined)).toBeUndefined();
+    c.mark({ frames: null });
+    expect(c.since('frames', 5)).toBe(5);
   });
 
   it('derives a received bitrate between snapshots', () => {
