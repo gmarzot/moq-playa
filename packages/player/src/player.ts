@@ -112,7 +112,7 @@ import {
   ArrivalJitter, LostPackets, RenderIntervals, EnvironmentMonitor, SessionAnalytics, isSessionAnalyticsTrack,
   SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS,
 } from './analytics/index.js';
-import type { AnalyticsRequest, Guidance, MetricSet, ReporterInfo } from './analytics/index.js';
+import type { AnalyticsRequest, MetricSet, ReporterInfo } from './analytics/index.js';
 
 /** One analytics track's marks for the rates between its reports. */
 interface ReportMarks {
@@ -6508,8 +6508,6 @@ export class MoqtPlayer {
     const namespace = typeof this.config.namespace === 'string' ? this.config.namespace : this.config.namespace.join('/');
     const request = findAnalyticsRequest(catalog.publishTracks, namespace);
     if (!request) return;
-    // The relay's guidance decides whether reverse-path tracks go on its session.
-    if (request.connectionURI === undefined && (this.sessionTracks.get(conn)?.track.delivery ?? 'session') !== 'session') return;
     this.stopAnalytics();
     this.analyticsConn = conn;
     if (request.connectionURI !== undefined) {
@@ -9395,31 +9393,15 @@ export class MoqtPlayer {
       collect: (now, environment) => this.collectMetricSets(now, conn, marks,
         environment ? track.guidance?.intervalMs ?? DEFAULT_SESSION_REPORT_INTERVAL_MS : null),
       onServerTrack: (served) => emit({ serverTrack: served }),
-      onGuidance: (guidance) => {
-        emit({
-          delivery: guidance.delivery,
-          ...(guidance.metricSets ? { metricSets: guidance.metricSets } : {}),
-          ...(guidance.intervalMs !== undefined ? { intervalMs: guidance.intervalMs } : {}),
-        });
-        this.applySessionGuidance(conn, guidance);
-      },
+      onGuidance: (guidance) => emit({
+        guidance: true,
+        ...(guidance.metricSets ? { metricSets: guidance.metricSets } : {}),
+        ...(guidance.intervalMs !== undefined ? { intervalMs: guidance.intervalMs } : {}),
+      }),
       onReporting: (intervalMs) => emit({ intervalMs }),
     });
     this.sessionTracks.set(conn, { track, marks });
     return track;
-  }
-
-  /** `delivery` other than `session` keeps reverse-path tracks off the relay's session; `session` lets them back. */
-  private applySessionGuidance(conn: MoqtConnection, guidance: Guidance): void {
-    if (conn !== this.connection) return;
-    if (guidance.delivery !== 'session') {
-      if (this.analytics && this.analyticsConn === conn && this.analyticsCollector === null) {
-        this.log.info('Analytics: guidance from the relay ends reports on this session (delivery %s)', guidance.delivery);
-        this.stopAnalytics();
-      }
-    } else if (this._catalogState && this.analyticsConn !== conn) {
-      this.maybeStartAnalytics(this._catalogState);
-    }
   }
 
   private endSessionTrack(conn: MoqtConnection): void {

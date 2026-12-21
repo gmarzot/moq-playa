@@ -162,12 +162,12 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
       version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: Date.now(), sets: [],
       guidance: { metricSets: ['session', 'playback'], reportInterval: 500 },
     });
-    await waitFor(() => events.some((e) => e.delivery !== undefined), 2000);
+    await waitFor(() => events.some((e) => e.guidance), 2000);
     const { reports } = await readPlayerTrack(relay.server);
     await waitFor(() => reports.length >= 3, 3000);
 
     expect(events).toContainEqual({ type: 'session_analytics', serverTrack: true });
-    expect(events).toContainEqual({ type: 'session_analytics', delivery: 'session', metricSets: ['session', 'playback'], intervalMs: 500 });
+    expect(events).toContainEqual({ type: 'session_analytics', guidance: true, metricSets: ['session', 'playback'], intervalMs: 500 });
     expect(events).toContainEqual({ type: 'session_analytics', intervalMs: 500 });
     for (const r of reports) expect(new Set(r.sets.map((s) => s.type))).toEqual(new Set(['session', 'playback']));
     const gaps = reports.slice(1).map((r, i) => r.generatedAt - reports[i]!.generatedAt);
@@ -176,21 +176,21 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
     await player.destroy();
   });
 
-  it.runIf(draft === 18)('guidance with delivery none ends the catalog-requested track on the session, and session lets it back', async () => {
-    const { player, relay, errors } = await start(draft, { serves: true, doc: catalog([ANALYTICS_ENTRY]), extra: { analytics: true } });
+  it.runIf(draft === 18)('guidance leaves the catalog-requested track alone', async () => {
+    const { player, relay, errors, events } = await start(draft, { serves: true, doc: catalog([ANALYTICS_ENTRY]), extra: { analytics: true } });
     await waitFor(() => relay.published.some((o) => o.kind === 'data'), 3000);
     expect(relay.publishes).toHaveLength(1);
 
-    await relay.sendReport({ version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: Date.now(), sets: [], guidance: { delivery: 'none' } });
-    await waitFor(() => (player as any).analytics === null, 2000);
-    expect((player as any).analytics).toBeNull();
+    // A field the drafts no longer define is ignored.
+    await relay.sendReport({
+      version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: Date.now(), sets: [],
+      guidance: { delivery: 'none', metricSets: ['session'] },
+    });
+    await waitFor(() => events.some((e) => e.guidance), 2000);
     const sent = relay.published.length;
-    await sleep(800);
-    expect(relay.published.length).toBe(sent);
-
-    await relay.sendReport({ version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: Date.now(), sets: [], guidance: { delivery: 'session' } });
-    await waitFor(() => relay.publishes.length === 2, 2000);
-    expect(relay.publishes).toHaveLength(2);
+    await waitFor(() => relay.published.length > sent, 3000);
+    expect((player as any).analytics).not.toBeNull();
+    expect(relay.publishes).toHaveLength(1);
     expect(errors).toEqual([]);
     await player.destroy();
   });

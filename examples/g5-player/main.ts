@@ -46,11 +46,10 @@ const compatParam = parseCompat(new URLSearchParams(location.search).get('compat
 /** `?locmaf=frame`: LOCMAF tracks through WebCodecs instead of MSE (the default). */
 const locmafFrame = new URLSearchParams(location.search).get('locmaf') === 'frame';
 /**
- * `?analytics=1`: publish the Metric Reports a catalog asks for (draft-marzot-moq-analytics); `?analytics=0`
- * also ends the reports on .session/analytics.
+ * Analytics on unless `?analytics=0`: publish the Metric Reports a catalog asks for and those the relay
+ * reads on .session/analytics (draft-marzot-moq-analytics).
  */
-const analyticsFromQuery = (p: URLSearchParams): boolean | undefined =>
-  p.get('analytics') === '1' ? true : p.get('analytics') === '0' ? false : undefined;
+const analyticsFromQuery = (p: URLSearchParams): boolean => p.get('analytics') !== '0';
 let analyticsSetting = analyticsFromQuery(new URLSearchParams(location.search));
 /** `?analyticsUserId=`, `?analyticsCountry=`, `?analyticsRegion=`: reporter fields for Metric Reports. */
 const pageReporter = analyticsReporterFromQuery(new URLSearchParams(location.search), 'G5 Player');
@@ -343,7 +342,7 @@ function log(msg: string): void {
     fCc.value = p.get('congestionControl') ?? '';
     fAuthority.value = p.get('authority') ?? '';
     fHash.value = p.get('hash') ?? '';
-    fAnalytics.checked = p.get('analytics') === '1';
+    fAnalytics.checked = p.get('analytics') !== '0';
     fStatus.checked = p.get('status') === '1';
     fDebug.checked = p.get('debug') === '1';
     // Unless this tab chose otherwise, Advanced opens when anything in it is set.
@@ -368,8 +367,7 @@ function log(msg: string): void {
     set('congestionControl', fCc.value);
     set('authority', fAuthority.value.trim());
     set('hash', fHash.value.trim());
-    if (fAnalytics.checked) next.set('analytics', '1');
-    else if (new URLSearchParams(location.search).get('analytics') === '0') next.set('analytics', '0');
+    if (!fAnalytics.checked) next.set('analytics', '0');
     if (fStatus.checked) next.set('status', '1');
     if (fDebug.checked) next.set('debug', '1');
     return next;
@@ -509,7 +507,7 @@ async function main(): Promise<void> {
     ...(debug ? { logLevel: 'debug' as const } : {}),
     ...(compatParam.compat.length ? { compat: compatParam.compat } : {}),
     ...(locmafFrame ? { locmafDecoding: 'frame' as const } : {}),
-    ...(analyticsSetting !== undefined ? { analytics: analyticsSetting } : {}),
+    analytics: analyticsSetting,
     analyticsReporter: pageReporter.reporter,
     // Reports on .session/analytics when the relay asks; ?analytics=0 turns these off too.
     sessionAnalytics: true,
@@ -1838,11 +1836,8 @@ async function main(): Promise<void> {
   (player as any).engine?.on('session_analytics', (e: any) => {
     if (e.serverTrack !== undefined) {
       log(e.serverTrack ? 'Analytics: the relay serves session analytics' : 'Analytics: the relay has no session analytics');
-    } else if (e.delivery !== undefined) {
-      const where = e.delivery === 'session' ? 'reports on this session'
-        : e.delivery === 'none' ? 'no reports on this session'
-        : 'reports to a collector (not supported: none on this session)';
-      log(`Analytics: relay guidance: ${where}${e.metricSets ? `, sets ${e.metricSets.join(', ')}` : ''}`
+    } else if (e.guidance) {
+      log(`Analytics: relay guidance${e.metricSets ? `: sets ${e.metricSets.join(', ')}` : ''}`
         + `${e.intervalMs ? `, every ${e.intervalMs / 1000} s` : ''}`);
     } else if (e.intervalMs !== undefined) {
       log(e.intervalMs === null ? 'Analytics: the relay stopped asking for reports on this session'
@@ -2554,7 +2549,7 @@ async function main(): Promise<void> {
   const logAnalytics = (): void => {
     if (!analyticsRequest) return;
     const { namespace, trackName, intervalMs } = analyticsRequest;
-    log(analyticsSetting !== true ? 'Analytics: the broadcast asks for reports; off in Settings'
+    log(!analyticsSetting ? 'Analytics: the broadcast asks for reports; off in Settings'
       : `Analytics: reporting to ${namespace}/${trackName} every ${intervalMs / 1000} s`);
   };
   // The version as sent too: draft-01 and draft-02 parse to the same catalog.
@@ -2728,7 +2723,7 @@ async function main(): Promise<void> {
     if (catchUpRate !== undefined) parts.push(`catch-up ${catchUpRate}x`);
     if (debug) parts.push('debug');
     log(`Playback settings applied: ${parts.join(', ')}`);
-    if ((analyticsSetting === true) !== (analyticsWas === true)) logAnalytics();
+    if (analyticsSetting !== analyticsWas) logAnalytics();
   };
   document.addEventListener('click', (e) => {
     if (!volumeGroup.contains(e.target as Node)) setVolumePopOpen(false);

@@ -29,12 +29,12 @@ function fakeConn(draftVersion: 16 | 18 | 22 = 18) {
 }
 
 describe('parseGuidance', () => {
-  it('reads delivery, metricSets and reportInterval; absent fields take their defaults', () => {
-    expect(parseGuidance({ delivery: 'none', metricSets: ['playback'], reportInterval: 5000 }))
-      .toEqual({ delivery: 'none', metricSets: ['playback'], intervalMs: 5000 });
-    expect(parseGuidance({})).toEqual({ delivery: 'session' });
-    expect(parseGuidance({ delivery: 'elsewhere', metricSets: [1], reportInterval: 'x' })).toEqual({ delivery: 'session' });
-    expect(parseGuidance({ reportInterval: 10 })).toEqual({ delivery: 'session', intervalMs: 500 });
+  it('reads metricSets and reportInterval, and nothing else', () => {
+    expect(parseGuidance({ metricSets: ['playback'], reportInterval: 5000 }))
+      .toEqual({ metricSets: ['playback'], intervalMs: 5000 });
+    expect(parseGuidance({})).toEqual({});
+    expect(parseGuidance({ delivery: 'none', metricSets: [1], reportInterval: 'x' })).toEqual({});
+    expect(parseGuidance({ reportInterval: 10 })).toEqual({ intervalMs: 500 });
     expect(parseGuidance(null)).toBeNull();
     expect(parseGuidance([])).toBeNull();
   });

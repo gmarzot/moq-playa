@@ -26,25 +26,19 @@ export function isSessionAnalyticsTrack(namespace: readonly Uint8Array[], trackN
     && td.decode(trackName) === SESSION_ANALYTICS_TRACK;
 }
 
-/** Where the client's reverse-path analytics tracks go: this session, a collector, or nowhere. */
-export type GuidanceDelivery = 'session' | 'collector' | 'none';
-
 /** The server's guidance, as this client applies it. */
 export interface Guidance {
-  readonly delivery: GuidanceDelivery;
   readonly metricSets?: readonly string[];
   readonly intervalMs?: number;
 }
 
-/** Guidance from a report's `guidance` member; null when absent or not a map. Absent fields take their defaults. */
+/** Guidance from a report's `guidance` member; null when absent or not a map. */
 export function parseGuidance(value: unknown): Guidance | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const g = value as Record<string, unknown>;
-  const delivery: GuidanceDelivery = g['delivery'] === 'collector' || g['delivery'] === 'none' ? g['delivery'] : 'session';
   const sets = g['metricSets'];
   const interval = g['reportInterval'];
   return {
-    delivery,
     ...(Array.isArray(sets) && sets.every((s) => typeof s === 'string') ? { metricSets: sets as string[] } : {}),
     ...(typeof interval === 'number' && Number.isFinite(interval)
       ? { intervalMs: Math.max(MIN_REPORT_INTERVAL_MS, Math.round(interval)) } : {}),
@@ -104,9 +98,6 @@ export class SessionAnalytics {
 
   /** The guidance in effect; null before any. */
   get guidance(): Guidance | null { return this.guidanceInEffect; }
-
-  /** Where reverse-path analytics tracks go on this session. */
-  get delivery(): GuidanceDelivery { return this.guidanceInEffect?.delivery ?? 'session'; }
 
   /** SUBSCRIBE to the server's track, once. A refusal ends it; the session goes on. */
   async readServerTrack(): Promise<void> {

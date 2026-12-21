@@ -57,7 +57,7 @@ each (1-100, default 10; `1` gives every frame its own group). Datagram audio st
 per group, and LOCMAF audio groups follow video.
 
 **Analytics** (Advanced, or `analytics=1`) asks viewers for analytics (draft-marzot-moq-analytics): each G5
-player with Analytics on (its own `analytics=1`) publishes a JSON Metric Report every 2 s on
+player, unless its own `analytics=0` turns Analytics off, publishes a JSON Metric Report every 2 s on
 `<ns>/analytics/<reporter id>`, track `analytics`, over its own session, and the broadcaster reports its own sets on the same layout.
 With `analyticsCollector=URL` as well, the catalog names that collector (`connectionURI`):
 players and the broadcaster report to it on a session of their own. A player dials only a
@@ -138,7 +138,7 @@ load to `targetLatency=X`; `latency=` and `latencyMax=` are dropped. The page lo
 | `warmStart=0` | off: LOC no longer fetches the current group, CMAF/LOCMAF no longer ask for a new one | on |
 | `autoResume=0` | off: a hidden tab waits until it is viewed, retries after a relay refusal included | on |
 | `locmaf=frame` | LOCMAF through WebCodecs instead of MSE | MSE |
-| `analytics=1` | Analytics on: publish the Metric Reports a broadcast's catalog asks for; the checkbox applies without a reload. `analytics=0` (URL only) also ends the reports the relay reads on `.session/analytics` | off |
+| `analytics=0` | Analytics off: never publish the Metric Reports a broadcast's catalog asks for, and refuse the relay's subscription to `.session/analytics` from then on; the checkbox applies without a reload | on |
 | `congestionControl=` | `low-latency` (Low latency) / `throughput` (Smooth): the QUIC hint and the latency posture; see below | browser default |
 | `compat=` | `request-credit`, `empty-objects`: leniency for non-conformant relays | none |
 | `authority=` | CLIENT_SETUP AUTHORITY for tenant-routed relays | none |
