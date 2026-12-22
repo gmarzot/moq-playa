@@ -1845,8 +1845,8 @@ async function main(): Promise<void> {
       log(`Analytics: the relay's report request${e.metricSets ? `: sets ${e.metricSets.join(', ')}` : ''}`
         + `${e.intervalMs ? `, every ${e.intervalMs / 1000} s` : ''}`);
     } else if (e.intervalMs !== undefined) {
-      log(e.intervalMs === null ? 'Analytics: the relay stopped asking for reports on this session'
-        : `Analytics: the relay asks for reports on this session every ${e.intervalMs / 1000} s`);
+      log(e.intervalMs === null ? 'Analytics: reports on this session stopped'
+        : `Analytics: reports on this session every ${e.intervalMs / 1000} s`);
     }
   });
   (player as any).engine?.on('track_subscribed', (e: any) => {
