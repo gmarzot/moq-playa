@@ -10,6 +10,7 @@
 import { Player, pickCaptureTime } from '@openmoq/playa';
 import { findAnalyticsRequest } from '@openmoq/player';
 import type { MetricSet, ServerSessionReport } from '@openmoq/player';
+import type { StreamStatsTotals, TransportInfo } from '@openmoq/webtransport';
 import type { CaptureTimeSource } from '@openmoq/playa';
 import { initBuildInfo } from '../shared/build-info.js';
 import { analyticsReporterFromQuery } from '../shared/analytics-reporter.js';
@@ -2082,16 +2083,33 @@ async function main(): Promise<void> {
     }
     return cells.join('');
   };
+  /** What the browser gives without connection stats: the connection's attributes and its open streams' own stats. */
+  const browserCells = (info: TransportInfo | undefined, streams: StreamStatsTotals | null | undefined): string => {
+    const cells: string[] = [];
+    if (info?.protocol) cells.push(advCell('protocol', esc(info.protocol)));
+    if (info?.congestionControl) cells.push(advCell('congestion control', esc(info.congestionControl)));
+    if (info?.reliability) cells.push(advCell('datagrams', info.reliability === 'supports-unreliable' ? 'supported' : 'not supported'));
+    if (info?.maxDatagramSize !== undefined) cells.push(advCell('max datagram', `${info.maxDatagramSize} B`));
+    if (streams) {
+      cells.push(
+        advCell('streams open in / out', `${streams.receiveStreams} / ${streams.sendStreams}`),
+        advCell('received, unread', kbText(streams.bytesReceived - streams.bytesRead)),
+        advCell('sent, unacked', kbText(streams.bytesSent - streams.bytesAcknowledged)),
+      );
+    }
+    return cells.join('');
+  };
   const renderTransport = async (): Promise<void> => {
     if (!advPanel.open) return;
     const conn = (player as any).engine?.connection;
-    const st = await conn?.getTransportStats?.();
+    const [st, streams] = await Promise.all([conn?.getTransportStats?.(), conn?.getStreamStats?.()]);
+    const own = browserCells(conn?.transportInfo, streams);
     const r = repairStats();
     const repairCell = r ? advCell('audio repair', `${r.fetches} sent · ${r.fetchesFilled} filled · `
       + `${r.fetchesFailed} failed · fill p50/max ${fmtFillMs(r)}`) : '';
     if (!st) {
-      advGrid.innerHTML = advHead('Browser Metrics') + advCell('transport stats',
-        conn ? 'not reported by this transport' : 'not connected') + repairCell + serverReportCells();
+      advGrid.innerHTML = advHead('Browser Metrics') + advCell('connection stats',
+        conn ? 'not offered by this browser' : 'not connected') + own + repairCell + serverReportCells();
       return;
     }
     const num = (k: string): number | undefined => st[k];
@@ -2124,7 +2142,7 @@ async function main(): Promise<void> {
     for (const k of Object.keys(st)) {
       if (k.startsWith('datagrams.')) cells.push(advCell(k.slice(10), String(st[k])));
     }
-    advGrid.innerHTML = advHead('Browser Metrics') + cells.join('') + repairCell + serverReportCells();
+    advGrid.innerHTML = advHead('Browser Metrics') + cells.join('') + own + repairCell + serverReportCells();
   };
   advPanel.addEventListener('toggle', () => { void renderTransport(); });
 

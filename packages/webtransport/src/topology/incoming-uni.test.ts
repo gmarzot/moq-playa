@@ -105,6 +105,7 @@ describe('IncomingUniRouter', () => {
     router.releaseData();
     expect(h.data).toHaveLength(1);
     expect(h.data[0]!.prefix).toEqual(new Uint8Array([0x10, 0x01]));
+    expect(h.data[0]!.source).toBe(object.stream);
     expect(h.violations).toEqual([]);
   });
 

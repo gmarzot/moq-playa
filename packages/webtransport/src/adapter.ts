@@ -404,6 +404,25 @@ function fetchRangeGapStatus(nonExistent: boolean): bigint {
   return nonExistent ? ObjectStatus.OBJECT_DOES_NOT_EXIST : ObjectStatus.NORMAL;
 }
 
+/** Totals over a connection's open streams, from their own stats. */
+export interface StreamStatsTotals {
+  readonly receiveStreams: number;
+  readonly bytesReceived: number;
+  readonly bytesRead: number;
+  readonly sendStreams: number;
+  readonly bytesWritten: number;
+  readonly bytesSent: number;
+  readonly bytesAcknowledged: number;
+}
+
+/** WebTransport attributes of a connection. */
+export interface TransportInfo {
+  readonly protocol?: string;
+  readonly congestionControl?: string;
+  readonly reliability?: string;
+  readonly maxDatagramSize?: number;
+}
+
 export class MoqtConnection {
   /** The underlying sans-I/O session state machine. Set by {@link configureForVersion}. */
   session!: Session;
@@ -436,6 +455,50 @@ export class MoqtConnection {
    * Null when the transport has no getStats() or the call fails, which is
    * the normal case for native QUIC adapters and test doubles.
    */
+  /**
+   * Totals over the open streams' own stats (W3C WebTransport stream getStats()): the data streams being read,
+   * and the subgroup streams this endpoint sends until they close. Null when no open stream offers stats.
+   */
+  async getStreamStats(): Promise<StreamStatsTotals | null> {
+    const statsOf = async (stream: unknown): Promise<Record<string, unknown> | null> => {
+      const getStats = (stream as { getStats?: () => Promise<Record<string, unknown>> } | undefined)?.getStats;
+      if (typeof getStats !== 'function') return null;
+      try { return await getStats.call(stream); } catch { return null; }
+    };
+    const n = (v: unknown): number => (typeof v === 'number' ? v : typeof v === 'bigint' ? Number(v) : 0);
+    const [receive, send] = await Promise.all([
+      Promise.all([...this.openReceiveStreams].map(statsOf)),
+      Promise.all([...this.outgoingStreams.values()].map((entry) => statsOf(entry.source))),
+    ]);
+    const totals = { receiveStreams: 0, bytesReceived: 0, bytesRead: 0, sendStreams: 0, bytesWritten: 0, bytesSent: 0, bytesAcknowledged: 0 };
+    for (const s of receive) {
+      if (!s) continue;
+      totals.receiveStreams++;
+      totals.bytesReceived += n(s['bytesReceived']);
+      totals.bytesRead += n(s['bytesRead']);
+    }
+    for (const s of send) {
+      if (!s) continue;
+      totals.sendStreams++;
+      totals.bytesWritten += n(s['bytesWritten']);
+      totals.bytesSent += n(s['bytesSent']);
+      totals.bytesAcknowledged += n(s['bytesAcknowledged']);
+    }
+    return totals.receiveStreams + totals.sendStreams > 0 ? totals : null;
+  }
+
+  /** Attributes of the connection that need no getStats(); each absent when the transport does not offer it. */
+  get transportInfo(): TransportInfo {
+    const t = this.transport as (WebTransportLike & { reliability?: unknown; datagrams?: { maxDatagramSize?: unknown } }) | null;
+    if (!t) return {};
+    return {
+      ...(typeof t.protocol === 'string' && t.protocol ? { protocol: t.protocol } : {}),
+      ...(typeof t.congestionControl === 'string' ? { congestionControl: t.congestionControl } : {}),
+      ...(typeof t.reliability === 'string' ? { reliability: t.reliability } : {}),
+      ...(typeof t.datagrams?.maxDatagramSize === 'number' ? { maxDatagramSize: t.datagrams.maxDatagramSize } : {}),
+    };
+  }
+
   async getTransportStats(): Promise<Record<string, number> | null> {
     const t = this.transport;
     if (!t?.getStats) return null;
@@ -1229,8 +1292,12 @@ export class MoqtConnection {
    * Open outgoing data streams for publishing.
    * @see draft-ietf-moq-transport-16 §10.4.2
    */
+  /** Data streams being read, until read to their end. */
+  private readonly openReceiveStreams = new Set<ReadableStream<Uint8Array>>();
   private outgoingStreams = new Map<bigint, {
     writer: WritableStreamDefaultWriter<Uint8Array>;
+    /** The send stream itself, for its own stats. */
+    source?: WritableStream<Uint8Array>;
     groupId: bigint;
     hasExtensions: boolean;
     previousObjectId: bigint;
@@ -5594,6 +5661,7 @@ export class MoqtConnection {
       const streamId = this.nextOutgoingStreamId++;
       this.outgoingStreams.set(streamId, {
         writer,
+        source: writable,
         groupId,
         hasExtensions: opts?.hasExtensions ?? false,
         previousObjectId: 0n,
@@ -7412,7 +7480,12 @@ export class MoqtConnection {
     stream: ReadableStream<Uint8Array>,
     streamId: bigint,
   ): Promise<void> {
-    await this.processDataStreamReader(stream.getReader(), streamId, new Uint8Array(0));
+    this.openReceiveStreams.add(stream);
+    try {
+      await this.processDataStreamReader(stream.getReader(), streamId, new Uint8Array(0));
+    } finally {
+      this.openReceiveStreams.delete(stream);
+    }
   }
 
   /** Continue decoding a stream whose draft-18 type prefix was already read. */
@@ -7420,7 +7493,12 @@ export class MoqtConnection {
     stream: RoutedIncomingUniStream,
     streamId: bigint,
   ): Promise<void> {
-    await this.processDataStreamReader(stream.reader, streamId, stream.prefix);
+    if (stream.source) this.openReceiveStreams.add(stream.source);
+    try {
+      await this.processDataStreamReader(stream.reader, streamId, stream.prefix);
+    } finally {
+      if (stream.source) this.openReceiveStreams.delete(stream.source);
+    }
   }
 
   /** Both subgroup and fill streams count toward the alias's terminal budget. */
