@@ -75,6 +75,16 @@ export interface SessionAnalyticsOptions {
   readonly onReporting?: (intervalMs: number | null) => void;
 }
 
+/** The server's latest report about the session: its reporter, and its sets merged by set ID. */
+export interface ServerSessionReport {
+  readonly reporter: Readonly<Record<string, unknown>>;
+  /** The newest report's generatedAt, ms since the epoch. */
+  readonly generatedAt: number | undefined;
+  /** When the newest report arrived, ms since the epoch. */
+  readonly receivedAt: number;
+  readonly sets: readonly MetricSet[];
+}
+
 /** The session track of one session, both directions. */
 export class SessionAnalytics {
   readonly reporterId: string;
@@ -85,6 +95,11 @@ export class SessionAnalytics {
   private serverSub: { unsubscribe(): Promise<void> } | null = null;
   private reading = false;
   private serverSeen = false;
+  private serverReporter: Record<string, unknown> = {};
+  private serverGeneratedAt: number | undefined;
+  private serverReceivedAt = 0;
+  /** The server's sets by ID, each the merge of what its reports said. */
+  private readonly serverSets = new Map<string, MetricSet>();
   private served: { readonly requestId: bigint; readonly publisher: AnalyticsTrackPublisher } | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private sequence = 0;
@@ -98,6 +113,15 @@ export class SessionAnalytics {
 
   /** The guidance in effect; null before any. */
   get guidance(): Guidance | null { return this.guidanceInEffect; }
+
+  /** The server's latest report about this session; null before the first. */
+  get serverReport(): ServerSessionReport | null {
+    if (!this.serverSeen) return null;
+    return {
+      reporter: this.serverReporter, generatedAt: this.serverGeneratedAt, receivedAt: this.serverReceivedAt,
+      sets: [...this.serverSets.values()],
+    };
+  }
 
   /**
    * SUBSCRIBE to the server's track, once. A refusal ends it; the session goes on. Resolves true when subscribed,
@@ -239,11 +263,35 @@ export class SessionAnalytics {
       this.serverSeen = true;
       this.opts.onServerTrack?.(true);
     }
+    this.noteServerReport(report);
     const guidance = parseGuidance((report as { guidance?: unknown } | null)?.guidance);
     if (guidance === null || sameGuidance(this.guidanceInEffect, guidance)) return;
     const intervalChanged = guidance.intervalMs !== this.guidanceInEffect?.intervalMs;
     this.guidanceInEffect = guidance;
     this.opts.onGuidance?.(guidance);
     if (intervalChanged) this.schedule();
+  }
+
+  /**
+   * Keep the server's reporter and sets. A complete report (no `base`) replaces the sets; a delta report (`base`)
+   * updates them by set ID, and removes a set marked ended.
+   */
+  private noteServerReport(report: unknown): void {
+    if (typeof report !== 'object' || report === null) return;
+    const r = report as { reporter?: unknown; generatedAt?: unknown; sets?: unknown; base?: unknown };
+    if (typeof r.reporter === 'object' && r.reporter !== null && !Array.isArray(r.reporter)) {
+      this.serverReporter = r.reporter as Record<string, unknown>;
+    }
+    if (typeof r.generatedAt === 'number' && Number.isFinite(r.generatedAt)) this.serverGeneratedAt = r.generatedAt;
+    this.serverReceivedAt = this.now();
+    if (!Array.isArray(r.sets)) return;
+    if (r.base === undefined) this.serverSets.clear();
+    for (const s of r.sets) {
+      if (typeof s !== 'object' || s === null || Array.isArray(s)) continue;
+      const set = s as MetricSet;
+      if (typeof set.id !== 'string' || typeof set.type !== 'string' || typeof set.timestamp !== 'number') continue;
+      if (set['ended'] === true) this.serverSets.delete(set.id);
+      else this.serverSets.set(set.id, { ...this.serverSets.get(set.id), ...set });
+    }
   }
 }

@@ -57,6 +57,8 @@ type StreamKind = 'setup' | 'subgroup' | 'fetch' | 'padding' | 'terminal';
 export interface RoutedIncomingUniStream {
   readonly reader: ReadableStreamDefaultReader<Uint8Array>;
   readonly prefix: Uint8Array;
+  /** The stream itself, for its own stats. */
+  readonly source?: ReadableStream<Uint8Array>;
 }
 
 interface ClassifiedStream extends RoutedIncomingUniStream {
@@ -188,7 +190,7 @@ export class IncomingUniRouter {
     const reader = stream.getReader();
     this.classifyingReaders.add(reader);
     try {
-      const classified = await classifyIncomingStream(reader);
+      const classified = { ...await classifyIncomingStream(reader), source: stream };
       if (this.terminal) {
         if (this.releaseStreamReaders) {
           try { classified.reader.releaseLock(); } catch { /* already released */ }

@@ -49,6 +49,39 @@ describe('isSessionAnalyticsTrack', () => {
 });
 
 describe('SessionAnalytics', () => {
+  it('keeps the server\'s report: a complete one replaces the sets, a delta updates them by ID', async () => {
+    const { conn, deliver } = fakeConn();
+    const track = new SessionAnalytics(conn, { collect: () => [], nextAlias: () => 1n, now: () => 5_000 });
+    expect(track.serverReport).toBeNull();
+    await track.readServerTrack();
+    deliver({
+      version: 'draft-00', reporter: { id: 'r', relay: true }, generatedAt: 1_000, sets: [
+        { type: 'session', id: 'session:1', timestamp: 1_000, state: 'established', transportId: 'transport:1' },
+        { type: 'transport', id: 'transport:1', timestamp: 1_000, smoothedRtt: 0.02, bytesSent: 10 },
+        { type: 'subscription', id: 'subscription:1:4', timestamp: 1_000, trackName: 'video', state: 'active' },
+        { id: 'no-type', timestamp: 1 }, 'junk', null,
+      ],
+    });
+    expect(track.serverReport).toMatchObject({ reporter: { id: 'r', relay: true }, generatedAt: 1_000, receivedAt: 5_000 });
+    expect(track.serverReport!.sets.map((s) => s.id)).toEqual(['session:1', 'transport:1', 'subscription:1:4']);
+
+    // A delta: unchanged sets stay, a changed one is updated, an ended one goes.
+    deliver({
+      version: 'draft-00', reporter: { id: 'r', relay: true }, generatedAt: 3_000, base: 1_000, sets: [
+        { type: 'transport', id: 'transport:1', timestamp: 3_000, bytesSent: 20 },
+        { type: 'subscription', id: 'subscription:1:4', timestamp: 3_000, ended: true },
+      ],
+    });
+    expect(track.serverReport!.sets.find((s) => s.id === 'transport:1')).toMatchObject({ smoothedRtt: 0.02, bytesSent: 20, timestamp: 3_000 });
+    expect(track.serverReport!.sets.map((s) => s.id)).toEqual(['session:1', 'transport:1']);
+
+    // A complete report replaces them all.
+    deliver({ version: 'draft-00', reporter: { id: 'r' }, generatedAt: 40_000, sets: [{ type: 'transport', id: 'transport:2', timestamp: 40_000 }] });
+    expect(track.serverReport!.sets.map((s) => s.id)).toEqual(['transport:2']);
+    expect(track.serverReport!.reporter).toEqual({ id: 'r' });
+    await track.stop();
+  });
+
   it('reads nothing before draft 18', async () => {
     const { conn } = fakeConn(16);
     const onServerTrack = vi.fn();

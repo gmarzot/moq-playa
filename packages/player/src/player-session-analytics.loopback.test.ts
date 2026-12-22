@@ -156,6 +156,23 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
     await player.destroy();
   }, 10_000);
 
+  it('keeps the relay\'s report about the session for the page to show', async () => {
+    const { player, relay, errors } = await start(draft, { serves: true });
+    expect(player.serverSessionReport).toBeNull();
+    const now = Date.now();
+    await relay.sendReport({
+      version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: now, sets: [
+        { type: 'session', id: 'session:1', timestamp: now, state: 'established', transportId: 'transport:1' },
+        { type: 'transport', id: 'transport:1', timestamp: now, smoothedRtt: 0.031, congestionWindow: 65536 },
+      ],
+    });
+    await waitFor(() => (player.serverSessionReport?.sets.length ?? 0) === 2, 2000);
+    expect(player.serverSessionReport).toMatchObject({ reporter: { id: 'r1', relay: true }, generatedAt: now });
+    expect(player.serverSessionReport!.sets.find((s) => s.type === 'transport')).toMatchObject({ smoothedRtt: 0.031, congestionWindow: 65536 });
+    expect(errors).toEqual([]);
+    await player.destroy();
+  });
+
   it('follows the guidance on the relay\'s own track: metric sets and interval', async () => {
     const { player, relay, errors, events } = await start(draft, { serves: true });
     await relay.sendReport({
