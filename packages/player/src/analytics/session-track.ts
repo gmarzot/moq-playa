@@ -85,9 +85,6 @@ export interface ServerSessionReport {
   readonly sets: readonly MetricSet[];
 }
 
-/** A set this much older than the newest report is one the server stopped reporting. */
-const SERVER_SET_STALE_MS = 10_000;
-
 /** The session track of one session, both directions. */
 export class SessionAnalytics {
   readonly reporterId: string;
@@ -275,28 +272,26 @@ export class SessionAnalytics {
     if (intervalChanged) this.schedule();
   }
 
-  /** Keep the server's reporter and merge its sets by ID; an ended set, or one gone stale, is dropped. */
+  /**
+   * Keep the server's reporter and sets. A complete report (no `base`) replaces the sets; a delta report (`base`)
+   * updates them by set ID, and removes a set marked ended.
+   */
   private noteServerReport(report: unknown): void {
     if (typeof report !== 'object' || report === null) return;
-    const r = report as { reporter?: unknown; generatedAt?: unknown; sets?: unknown };
+    const r = report as { reporter?: unknown; generatedAt?: unknown; sets?: unknown; base?: unknown };
     if (typeof r.reporter === 'object' && r.reporter !== null && !Array.isArray(r.reporter)) {
       this.serverReporter = r.reporter as Record<string, unknown>;
     }
     if (typeof r.generatedAt === 'number' && Number.isFinite(r.generatedAt)) this.serverGeneratedAt = r.generatedAt;
     this.serverReceivedAt = this.now();
-    if (Array.isArray(r.sets)) {
-      for (const s of r.sets) {
-        if (typeof s !== 'object' || s === null || Array.isArray(s)) continue;
-        const set = s as MetricSet;
-        if (typeof set.id !== 'string' || typeof set.type !== 'string' || typeof set.timestamp !== 'number') continue;
-        if (set['ended'] === true) this.serverSets.delete(set.id);
-        else this.serverSets.set(set.id, { ...this.serverSets.get(set.id), ...set });
-      }
-    }
-    const newest = this.serverGeneratedAt;
-    if (newest === undefined) return;
-    for (const [id, set] of this.serverSets) {
-      if (newest - set.timestamp > SERVER_SET_STALE_MS) this.serverSets.delete(id);
+    if (!Array.isArray(r.sets)) return;
+    if (r.base === undefined) this.serverSets.clear();
+    for (const s of r.sets) {
+      if (typeof s !== 'object' || s === null || Array.isArray(s)) continue;
+      const set = s as MetricSet;
+      if (typeof set.id !== 'string' || typeof set.type !== 'string' || typeof set.timestamp !== 'number') continue;
+      if (set['ended'] === true) this.serverSets.delete(set.id);
+      else this.serverSets.set(set.id, { ...this.serverSets.get(set.id), ...set });
     }
   }
 }
