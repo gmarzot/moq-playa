@@ -204,6 +204,22 @@ describe('SessionAnalytics', () => {
     await track.stop();
   });
 
+  it('after a refused PUBLISH, serves the server\'s SUBSCRIBE and carries its own request there', async () => {
+    vi.useFakeTimers();
+    const { conn } = fakeConn();
+    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 4n });
+    track.setOwnRequest({ metricSets: ['transport'], intervalMs: 2000 });
+    await vi.advanceTimersByTimeAsync(0);
+    track.onControlMessage({ type: 'REQUEST_ERROR', requestId: 0n, errorCode: 0x10n, errorReason: 'does not exist' } as unknown as ControlMessage);
+    expect(track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'))).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(conn.acceptSubscribe).toHaveBeenCalledWith(3n, 4n);
+    expect(conn.publish).toHaveBeenCalledOnce();
+    expect(sentReports(conn).at(-1)).toEqual(expect.objectContaining({ reportRequest: { metricSets: ['transport'], reportInterval: 2000 } }));
+    expect(sentReports(conn).at(-1).sets).toHaveLength(1);
+    await track.stop();
+  });
+
   it('holds reports while the server keeps its subscription at Forward State 0', async () => {
     vi.useFakeTimers();
     const { conn } = fakeConn();
