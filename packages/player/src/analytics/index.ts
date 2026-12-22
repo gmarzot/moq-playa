@@ -22,9 +22,9 @@ export type { AnalyticsPublishConnection, AnalyticsLog, AnalyticsTrackState } fr
 export { AnalyticsSession } from './reporter.js';
 export type { AnalyticsSessionOptions } from './reporter.js';
 export {
-  SessionAnalytics, parseGuidance, isSessionAnalyticsTrack, SESSION_TRACK_NAMESPACE, SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS,
+  SessionAnalytics, parseReportRequest, isSessionAnalyticsTrack, SESSION_TRACK_NAMESPACE, SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS,
 } from './session-track.js';
-export type { Guidance, ServerSessionReport, SessionAnalyticsOptions, SessionTrackConnection } from './session-track.js';
+export type { ReportRequest, ServerSessionReport, SessionAnalyticsOptions, SessionTrackConnection } from './session-track.js';
 export { CountsSince, InboundTrackCounters, bitrateSince, framesPerSecondSince } from './inbound-counters.js';
 export { inboundMediaSet, ArrivalJitter } from './media-sets.js';
 export type { InboundMediaInput } from './media-sets.js';

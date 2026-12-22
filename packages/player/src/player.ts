@@ -112,7 +112,7 @@ import {
   ArrivalJitter, LostPackets, RenderIntervals, EnvironmentMonitor, SessionAnalytics, isSessionAnalyticsTrack,
   SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS, RequestTally, SubscriptionRecords,
 } from './analytics/index.js';
-import type { AnalyticsRequest, MetricSet, ReporterInfo, RequestKind, ServerSessionReport, SubscriptionEnd } from './analytics/index.js';
+import type { AnalyticsRequest, MetricSet, ReportRequest, ReporterInfo, RequestKind, ServerSessionReport, SubscriptionEnd } from './analytics/index.js';
 
 /** One analytics track's marks for the rates between its reports. */
 interface ReportMarks {
@@ -818,6 +818,8 @@ export class MoqtPlayer {
   private sessionCount = 0;
   /** Per-track receive counters for the analytics `inbound-track` sets. */
   private readonly inboundTracks = new InboundTrackCounters();
+  /** The player's own request for the server's `.session/analytics` reports; null when none. */
+  private ownServerReportRequest: Pick<ReportRequest, 'metricSets' | 'intervalMs' | 'deltaReports'> | null = null;
   /** Each session's requests, for its `requests` sets. */
   private readonly sessionRequests = new WeakMap<MoqtConnection, RequestTally>();
   /** The subscriptions the player requested, for the `subscription` sets. */
@@ -9581,9 +9583,21 @@ export class MoqtPlayer {
   /** Read the relay's `.session/analytics` on a session that just became current. */
   private startSessionAnalytics(conn: MoqtConnection): void {
     if (!this.sessionAnalyticsOn() || !isRequestStreamDraft(conn.draftVersion)) return;
+    if (this.ownServerReportRequest) this.sessionTrackFor(conn).setOwnRequest(this.ownServerReportRequest);
     void this.sessionTrackFor(conn).readServerTrack().then((subscribed) => {
       if (subscribed !== null) this.requestsFor(conn).outcome('subscribe', 'outgoing', subscribed ? 'succeeded' : 'failed');
     });
+  }
+
+  /**
+   * Ask the server of each session for its reports on `.session/analytics` (`metricSets`, `intervalMs`,
+   * `deltaReports`), sent in the player's own reports there; null withdraws it. Kept for later sessions too.
+   */
+  requestServerReports(request: Pick<ReportRequest, 'metricSets' | 'intervalMs' | 'deltaReports'> | null): void {
+    this.ownServerReportRequest = request;
+    if (this.connection && this.sessionAnalyticsOn() && isRequestStreamDraft(this.connection.draftVersion)) {
+      this.sessionTrackFor(this.connection).setOwnRequest(request);
+    }
   }
 
   /** The server's latest `.session/analytics` report about the current session; null when none has arrived. */
@@ -9605,12 +9619,12 @@ export class MoqtPlayer {
       reporter: this.analyticsReporterInfo(),
       log: this.log,
       collect: (now, environment) => this.collectMetricSets(now, conn, marks,
-        environment ? track.guidance?.intervalMs ?? DEFAULT_SESSION_REPORT_INTERVAL_MS : null, 'session'),
+        environment ? track.reportRequest?.intervalMs ?? DEFAULT_SESSION_REPORT_INTERVAL_MS : null, 'session'),
       onServerTrack: (served) => emit({ serverTrack: served }),
-      onGuidance: (guidance) => emit({
-        guidance: true,
-        ...(guidance.metricSets ? { metricSets: guidance.metricSets } : {}),
-        ...(guidance.intervalMs !== undefined ? { intervalMs: guidance.intervalMs } : {}),
+      onReportRequest: (request) => emit({
+        reportRequest: true,
+        ...(request.metricSets ? { metricSets: request.metricSets } : {}),
+        ...(request.intervalMs !== undefined ? { intervalMs: request.intervalMs } : {}),
       }),
       onReporting: (intervalMs) => emit({ intervalMs }),
     });

@@ -6732,6 +6732,10 @@ describe('draft-18 Track Namespace rules — empty namespace + reserved .session
   it('publish() throws under the reserved .session namespace (§3.2.2)', () => {
     expect(() => client18().publish([f('.session')], NAME, 1n)).toThrow(/\.session/);
   });
+  it('publish() of a session-level track by the implementation is allowed under .session, never under "."', () => {
+    expect(() => client18().publish([f('.session')], NAME, 1n, { sessionLevel: true })).not.toThrow();
+    expect(() => client18().publish([f('.')], NAME, 1n, { sessionLevel: true })).toThrow(/reserved/i);
+  });
   it('publish() throws under the reserved single-period namespace (§3.2.1)', () => {
     expect(() => client18().publish([f('.')], NAME, 1n)).toThrow(/reserved/i);
   });

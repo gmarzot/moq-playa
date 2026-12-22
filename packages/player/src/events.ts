@@ -103,14 +103,14 @@ export interface SessionReconnectingEvent {
 
 /**
  * The session-level analytics track changed: the relay's own track answered (`serverTrack`),
- * the relay's guidance changed (`guidance`, with what it asks for), or reporting to the relay
+ * the relay's report request changed (`reportRequest`, with what it asks for), or reporting to the relay
  * started, changed or ended (`intervalMs`, null when ended).
  * @see draft-marzot-moq-client-analytics, Session-Level Analytics Track
  */
 export interface SessionAnalyticsEvent {
   readonly type: 'session_analytics';
   readonly serverTrack?: boolean;
-  readonly guidance?: true;
+  readonly reportRequest?: true;
   readonly metricSets?: readonly string[];
   readonly intervalMs?: number | null;
 }
