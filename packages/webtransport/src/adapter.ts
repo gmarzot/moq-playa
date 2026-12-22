@@ -2073,6 +2073,8 @@ export class MoqtConnection {
       trackProperties?: TrackProperties;
       /** draft-22: inherit delivery settings from this accepted SUBSCRIBE_TRACKS. */
       subscribeTracksRequestId?: bigint;
+      /** A session-level track the implementation publishes under `.session`, not the Application. */
+      sessionLevel?: boolean;
     },
   ): Promise<bigint> {
     if (this.authorization) {

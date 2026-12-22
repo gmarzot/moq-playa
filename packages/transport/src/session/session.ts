@@ -3165,10 +3165,12 @@ export class Session {
       trackProperties?: TrackProperties;
       /** draft-22: the accepted SUBSCRIBE_TRACKS that caused this PUBLISH. */
       subscribeTracksRequestId?: bigint;
+      /** A session-level track the implementation publishes under `.session` (§6.5), not the Application. */
+      sessionLevel?: boolean;
     } = {},
   ): RequestResult {
     this.assertEstablishedOrDraining('publish');
-    this.assertNotReservedNamespace(namespace, 'publish');
+    if (!(options.sessionLevel && isReservedSessionNamespace(namespace))) this.assertNotReservedNamespace(namespace, 'publish');
 
     if (this._state === SessionState.DRAINING) {
       throw new SessionDrainingError(

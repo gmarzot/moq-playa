@@ -1841,8 +1841,8 @@ async function main(): Promise<void> {
     if (e.serverTrack !== undefined) {
       serverOffersReport = e.serverTrack;
       log(e.serverTrack ? 'Analytics: the relay serves session analytics' : 'Analytics: the relay has no session analytics');
-    } else if (e.guidance) {
-      log(`Analytics: relay guidance${e.metricSets ? `: sets ${e.metricSets.join(', ')}` : ''}`
+    } else if (e.reportRequest) {
+      log(`Analytics: the relay's report request${e.metricSets ? `: sets ${e.metricSets.join(', ')}` : ''}`
         + `${e.intervalMs ? `, every ${e.intervalMs / 1000} s` : ''}`);
     } else if (e.intervalMs !== undefined) {
       log(e.intervalMs === null ? 'Analytics: the relay stopped asking for reports on this session'
@@ -2144,7 +2144,12 @@ async function main(): Promise<void> {
     }
     advGrid.innerHTML = advHead('Browser Metrics') + cells.join('') + own + repairCell + serverReportCells();
   };
-  advPanel.addEventListener('toggle', () => { void renderTransport(); });
+  // An open panel asks the server for its session, transport and subscription figures; a closed one withdraws it.
+  advPanel.addEventListener('toggle', () => {
+    (player as any).engine?.requestServerReports?.(advPanel.open
+      ? { metricSets: ['session', 'transport', 'subscription'], intervalMs: 2000 } : null);
+    void renderTransport();
+  });
 
   let advTick = 0;
   let latencyRaises = 0;

@@ -1,6 +1,6 @@
 /**
  * A REAL MoqtPlayer over the in-memory loopback, drafts 18 and 22: the relay reads the player's
- * `.session/analytics` and gives guidance on its own (draft-marzot-moq-client-analytics,
+ * `.session/analytics` and gives a report request on its own (draft-marzot-moq-client-analytics,
  * Session-Level Analytics Track), with no catalog request.
  */
 import { describe, it, expect } from 'vitest';
@@ -173,27 +173,30 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
     await player.destroy();
   });
 
-  it('follows the guidance on the relay\'s own track: metric sets and interval', async () => {
+  it('follows the report request on the relay\'s own track: metric sets and interval', async () => {
     const { player, relay, errors, events } = await start(draft, { serves: true });
     await relay.sendReport({
       version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: Date.now(), sets: [],
-      guidance: { metricSets: ['session', 'playback'], reportInterval: 500 },
+      reportRequest: { metricSets: ['session', 'playback'], reportInterval: 500 },
     });
-    await waitFor(() => events.some((e) => e.guidance), 2000);
-    const { reports } = await readPlayerTrack(relay.server);
-    await waitFor(() => reports.length >= 3, 3000);
+    await waitFor(() => events.some((e) => e.reportRequest), 2000);
+    // A request without a collector asks for the player's reports here: the player publishes its track.
+    const reports = () => relay.published.filter((o) => o.kind === 'data')
+      .map((o) => JSON.parse(td.decode((o as { payload: Uint8Array }).payload)) as MetricReport);
+    await waitFor(() => reports().length >= 3, 3000);
+    expect(relay.publishes.map((p) => p.trackNamespace.map((f) => td.decode(f)).join('/'))).toEqual(['.session']);
 
     expect(events).toContainEqual({ type: 'session_analytics', serverTrack: true });
-    expect(events).toContainEqual({ type: 'session_analytics', guidance: true, metricSets: ['session', 'playback'], intervalMs: 500 });
+    expect(events).toContainEqual({ type: 'session_analytics', reportRequest: true, metricSets: ['session', 'playback'], intervalMs: 500 });
     expect(events).toContainEqual({ type: 'session_analytics', intervalMs: 500 });
-    for (const r of reports) expect(new Set(r.sets.map((s) => s.type))).toEqual(new Set(['session', 'playback']));
-    const gaps = reports.slice(1).map((r, i) => r.generatedAt - reports[i]!.generatedAt);
+    for (const r of reports()) expect(new Set(r.sets.map((s) => s.type))).toEqual(new Set(['session', 'playback']));
+    const gaps = reports().slice(1).map((r, i) => r.generatedAt - reports()[i]!.generatedAt);
     expect(Math.max(...gaps)).toBeLessThan(900);
     expect(errors).toEqual([]);
     await player.destroy();
   });
 
-  it.runIf(draft === 18)('guidance leaves the catalog-requested track alone', async () => {
+  it.runIf(draft === 18)('a report request leaves the catalog-requested track alone', async () => {
     const { player, relay, errors, events } = await start(draft, { serves: true, doc: catalog([ANALYTICS_ENTRY]), extra: { analytics: true } });
     await waitFor(() => relay.published.some((o) => o.kind === 'data'), 3000);
     expect(relay.publishes).toHaveLength(1);
@@ -201,14 +204,32 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
     // A field the drafts no longer define is ignored.
     await relay.sendReport({
       version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: Date.now(), sets: [],
-      guidance: { delivery: 'none', metricSets: ['session'] },
+      reportRequest: { delivery: 'none', metricSets: ['session'] },
     });
-    await waitFor(() => events.some((e) => e.guidance), 2000);
+    await waitFor(() => events.some((e) => e.reportRequest), 2000);
     const sent = relay.published.length;
     await waitFor(() => relay.published.length > sent, 3000);
     expect(relay.published.length).toBeGreaterThan(sent);
     expect((player as any).analytics).not.toBeNull();
-    expect(relay.publishes).toHaveLength(1);
+    // The request asks for the player's reports here too: its own track is published beside the catalog's.
+    const namespaces = relay.publishes.map((p) => p.trackNamespace.map((f) => td.decode(f)).join('/'));
+    expect(namespaces.filter((ns) => ns !== '.session')).toHaveLength(1);
+    expect(namespaces.filter((ns) => ns === '.session')).toHaveLength(1);
+    expect(errors).toEqual([]);
+    await player.destroy();
+  });
+
+  it('sends the player\'s own report request on its track, and withdraws it with an empty one', async () => {
+    const { player, relay, errors } = await start(draft, { serves: true });
+    player.requestServerReports({ metricSets: ['session', 'transport', 'subscription'], intervalMs: 2000 });
+    await waitFor(() => relay.publishes.length === 1, 2000);
+    expect(relay.publishes[0]!.trackNamespace.map((f) => td.decode(f))).toEqual(['.session']);
+    const own = () => relay.published.filter((o) => o.kind === 'data').map((o) => JSON.parse(td.decode((o as { payload: Uint8Array }).payload)) as MetricReport & { reportRequest?: unknown });
+    await waitFor(() => own().length >= 1, 2000);
+    expect(own()[0]).toMatchObject({ sets: [], reportRequest: { metricSets: ['session', 'transport', 'subscription'], reportInterval: 2000 } });
+    player.requestServerReports(null);
+    await waitFor(() => own().some((r) => r.reportRequest !== undefined && Object.keys(r.reportRequest as object).length === 0), 2000);
+    expect(own().at(-1)!.reportRequest).toEqual({});
     expect(errors).toEqual([]);
     await player.destroy();
   });

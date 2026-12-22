@@ -1,5 +1,5 @@
 /**
- * The session-level analytics track `.session/analytics`: read the server's for its guidance, and
+ * The session-level analytics track `.session/analytics`: read the server's for its reports and report request, and
  * serve the client's own Metric Reports when the server subscribes.
  *
  * @see draft-marzot-moq-client-analytics, Session-Level Analytics Track
@@ -16,7 +16,7 @@ import type { AnalyticsLog, AnalyticsPublishConnection } from './track-publisher
 
 export const SESSION_TRACK_NAMESPACE = '.session';
 export const SESSION_ANALYTICS_TRACK = 'analytics';
-/** Report interval without guidance, ms. */
+/** Report interval without the server's request, ms. */
 export const DEFAULT_SESSION_REPORT_INTERVAL_MS = 2000;
 
 /** Whether a Full Track Name is `.session/analytics`. */
@@ -26,28 +26,47 @@ export function isSessionAnalyticsTrack(namespace: readonly Uint8Array[], trackN
     && td.decode(trackName) === SESSION_ANALYTICS_TRACK;
 }
 
-/** The server's guidance, as this client applies it. */
-export interface Guidance {
+/** A report request: which metric sets, how often, whether as delta reports, and from a server where. Empty withdraws. */
+export interface ReportRequest {
   readonly metricSets?: readonly string[];
   readonly intervalMs?: number;
+  readonly deltaReports?: boolean;
+  /** From a server only: the collection point at which it asks for the client's reports. */
+  readonly connectionURI?: string;
 }
 
-/** Guidance from a report's `guidance` member; null when absent or not a map. */
-export function parseGuidance(value: unknown): Guidance | null {
+/** A report's `reportRequest` member; null when absent or not a map. */
+export function parseReportRequest(value: unknown): ReportRequest | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const g = value as Record<string, unknown>;
-  const sets = g['metricSets'];
-  const interval = g['reportInterval'];
+  const r = value as Record<string, unknown>;
+  const sets = r['metricSets'];
+  const interval = r['reportInterval'];
   return {
     ...(Array.isArray(sets) && sets.every((s) => typeof s === 'string') ? { metricSets: sets as string[] } : {}),
     ...(typeof interval === 'number' && Number.isFinite(interval)
       ? { intervalMs: Math.max(MIN_REPORT_INTERVAL_MS, Math.round(interval)) } : {}),
+    ...(typeof r['deltaReports'] === 'boolean' ? { deltaReports: r['deltaReports'] } : {}),
+    ...(typeof r['connectionURI'] === 'string' ? { connectionURI: r['connectionURI'] } : {}),
   };
 }
 
-function sameGuidance(a: Guidance | null, b: Guidance): boolean {
+/** The wire form of a client's own report request. */
+function reportRequestMember(request: ReportRequest): Record<string, unknown> {
+  return {
+    ...(request.metricSets ? { metricSets: [...request.metricSets] } : {}),
+    ...(request.intervalMs !== undefined ? { reportInterval: request.intervalMs } : {}),
+    ...(request.deltaReports !== undefined ? { deltaReports: request.deltaReports } : {}),
+  };
+}
+
+const isEmpty = (request: ReportRequest | null): boolean => request === null || Object.keys(request).length === 0;
+
+function sameRequest(a: ReportRequest | null, b: ReportRequest): boolean {
   return a !== null && JSON.stringify(a) === JSON.stringify(b);
 }
+
+/** How often a track that carries only the client's own request repeats it. */
+const OWN_REQUEST_REFRESH_MS = 30_000;
 
 /** The subset of MoqtConnection the session track uses. */
 export interface SessionTrackConnection extends AnalyticsPublishConnection {
@@ -59,9 +78,9 @@ export interface SessionTrackConnection extends AnalyticsPublishConnection {
 }
 
 export interface SessionAnalyticsOptions {
-  /** The metric sets for a report at `now`; `environment` when the guidance asks for that set. */
+  /** The metric sets for a report at `now`; `environment` when the server's request asks for that set. */
   readonly collect: (now: number, environment: boolean) => MetricSet[] | Promise<MetricSet[]>;
-  /** A fresh track alias for the served track. */
+  /** A fresh track alias for the client's track. */
   readonly nextAlias: () => bigint;
   readonly reporterId?: string;
   readonly reporter?: ReporterInfo | Promise<ReporterInfo>;
@@ -70,7 +89,7 @@ export interface SessionAnalyticsOptions {
   readonly now?: () => number;
   /** The server's track: its first report (true) or a refusal (false). */
   readonly onServerTrack?: (served: boolean) => void;
-  readonly onGuidance?: (guidance: Guidance) => void;
+  readonly onReportRequest?: (request: ReportRequest) => void;
   /** Reporting to the server started or changed (interval in ms), or ended (null). */
   readonly onReporting?: (intervalMs: number | null) => void;
 }
@@ -90,7 +109,13 @@ export class SessionAnalytics {
   readonly reporterId: string;
   private readonly now: () => number;
   private readonly info: Promise<ReporterInfo>;
-  private guidanceInEffect: Guidance | null = null;
+  private serverRequestInEffect: ReportRequest | null = null;
+  /** The client's own request for the server's reports; null when none. */
+  private ownRequest: ReportRequest | null = null;
+  /** A withdrawn own request still to be sent as an empty one. */
+  private withdrawPending = false;
+  /** The server refused or ended the track the client published: not published again on this session. */
+  private publishRefused = false;
   private serverRequest: bigint | null = null;
   private serverSub: { unsubscribe(): Promise<void> } | null = null;
   private reading = false;
@@ -100,7 +125,8 @@ export class SessionAnalytics {
   private serverReceivedAt = 0;
   /** The server's sets by ID, each the merge of what its reports said. */
   private readonly serverSets = new Map<string, MetricSet>();
-  private served: { readonly requestId: bigint; readonly publisher: AnalyticsTrackPublisher } | null = null;
+  /** The client's track: served on the server's SUBSCRIBE, or published on the session. */
+  private out: { readonly mode: 'served' | 'published'; readonly publisher: AnalyticsTrackPublisher } | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private sequence = 0;
   private stopped = false;
@@ -111,8 +137,22 @@ export class SessionAnalytics {
     this.info = Promise.resolve(opts.reporter).then(reporterInfo, () => ({}));
   }
 
-  /** The guidance in effect; null before any. */
-  get guidance(): Guidance | null { return this.guidanceInEffect; }
+  /** The server's report request in effect; null before any. */
+  get reportRequest(): ReportRequest | null { return this.serverRequestInEffect; }
+
+  /**
+   * The client's own request for the server's reports, sent in its reports on its track; null withdraws it. Without
+   * a track open, the client publishes one only to carry the request.
+   */
+  setOwnRequest(request: ReportRequest | null): void {
+    if (this.stopped) return;
+    const next = isEmpty(request) ? null : request;
+    if (JSON.stringify(next) === JSON.stringify(this.ownRequest)) return;
+    if (next === null && this.ownRequest !== null && this.out) this.withdrawPending = true;
+    this.ownRequest = next;
+    this.reconcile();
+    void this.tick();
+  }
 
   /** The server's latest report about this session; null before the first. */
   get serverReport(): ServerSessionReport | null {
@@ -157,61 +197,117 @@ export class SessionAnalytics {
 
   /** The server ended its subscription to our track. */
   onSubscribeClosed(requestId: bigint): void {
-    if (this.served?.requestId !== requestId) return;
-    this.endServing();
+    if (this.out?.mode !== 'served' || this.out.publisher.requestId !== requestId) return;
+    this.endOut();
   }
 
   /** Claim a control message for either direction; true when it was this track's. */
   onControlMessage(msg: ControlMessage): boolean {
     if (!('requestId' in msg)) return false;
     const id = BigInt((msg as { requestId: bigint | number }).requestId);
-    if (this.served && id === this.served.requestId) {
-      if (msg.type === 'UNSUBSCRIBE') this.endServing();
+    const out = this.out;
+    if (out?.mode === 'served' && id === out.publisher.requestId) {
+      if (msg.type === 'UNSUBSCRIBE') this.endOut();
       return true;
+    }
+    if (out?.mode === 'published') {
+      const wasActive = out.publisher.state === 'active';
+      if (out.publisher.onControlMessage(msg)) {
+        if (out.publisher.state === 'stopped') this.endOut(true);
+        else if (!wasActive && (out.publisher.state as string) === 'active') void this.tick();
+        return true;
+      }
     }
     return this.serverRequest !== null && id === this.serverRequest;
   }
 
-  /** End both directions: PUBLISH_DONE for the served track, and unsubscribe from the server's. */
+  /** End both directions: PUBLISH_DONE for the client's track, and unsubscribe from the server's. */
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
     this.clearTimer();
-    const served = this.served;
-    this.served = null;
+    const out = this.out;
+    this.out = null;
     const sub = this.serverSub;
     this.serverSub = null;
     await Promise.all([
-      served?.publisher.stop(),
+      out?.publisher.stop(),
       sub?.unsubscribe().catch(() => {}),
     ]);
   }
 
-  /** Collect and send one report now. */
+  /** Collect and send one report now: the metric sets the server asks for, and the client's own request. */
   async tick(): Promise<boolean> {
-    const served = this.served;
-    if (this.stopped || !served || served.publisher.state !== 'active') return false;
-    const wanted = this.guidanceInEffect?.metricSets;
+    const out = this.out;
+    if (this.stopped || !out || out.publisher.state !== 'active') return false;
+    const wanted = this.serverRequestInEffect?.metricSets;
     const now = this.now();
-    let sets: MetricSet[];
-    try {
-      sets = await this.opts.collect(now, wanted?.includes('environment') ?? false);
-    } catch (err) {
-      this.opts.log?.warn('Analytics: collecting metric sets failed: %s', (err as Error)?.message ?? String(err));
-      return false;
+    let sets: MetricSet[] = [];
+    if (this.carriesSets()) {
+      try {
+        sets = await this.opts.collect(now, wanted?.includes('environment') ?? false);
+      } catch (err) {
+        this.opts.log?.warn('Analytics: collecting metric sets failed: %s', (err as Error)?.message ?? String(err));
+        return false;
+      }
+      sets = wanted ? sets.filter((s) => wanted.includes(s.type)) : sets.filter((s) => s.type !== 'environment');
     }
+    const withdrawing = this.ownRequest === null && this.withdrawPending;
+    const request = this.ownRequest ? reportRequestMember(this.ownRequest) : withdrawing ? {} : undefined;
     const report: MetricReport = {
       version: ANALYTICS_REPORT_VERSION,
       reporter: { id: this.reporterId, ...await this.info },
       generatedAt: now,
       sequence: this.sequence,
-      sets: wanted ? sets.filter((s) => wanted.includes(s.type)) : sets.filter((s) => s.type !== 'environment'),
+      sets,
+      ...(request ? { reportRequest: request } : {}),
     };
-    const sent = await served.publisher.send(report);
-    if (sent) this.sequence++;
+    const sent = await out.publisher.send(report);
+    if (sent) {
+      this.sequence++;
+      if (withdrawing) {
+        this.withdrawPending = false;
+        this.reconcile();
+      }
+    }
     // The send can stop the publisher.
-    if ((served.publisher.state as string) === 'stopped' && this.served === served) this.endServing();
+    if ((out.publisher.state as string) === 'stopped' && this.out === out) this.endOut(out.mode === 'published');
     return sent;
+  }
+
+  /** The server asks for the client's reports on this session: by subscribing, or in a request without a collector. */
+  private carriesSets(): boolean {
+    return this.out?.mode === 'served' || this.serverAsks();
+  }
+
+  private serverAsks(): boolean {
+    const request = this.serverRequestInEffect;
+    return !isEmpty(request) && request!.connectionURI === undefined;
+  }
+
+  /** Publish the client's track when the server's request or the client's own needs it, and end it when neither does. */
+  private reconcile(): void {
+    if (this.stopped || !isRequestStreamDraft(this.conn.draftVersion)) return;
+    const needed = this.serverAsks() || this.ownRequest !== null || this.withdrawPending;
+    if (!this.out && needed && !this.publishRefused) this.publish();
+    else if (this.out?.mode === 'published' && !needed) {
+      const out = this.out;
+      this.endOut();
+      void out.publisher.stop();
+      return;
+    }
+    this.schedule();
+  }
+
+  private publish(): void {
+    const publisher = new AnalyticsTrackPublisher(
+      this.conn, [SESSION_TRACK_NAMESPACE], SESSION_ANALYTICS_TRACK, this.opts.nextAlias(), this.opts.log);
+    this.out = { mode: 'published', publisher };
+    void publisher.start().then(() => {
+      if (this.out?.publisher !== publisher) return;
+      if (publisher.state === 'stopped') this.endOut(true);
+      else if (publisher.state === 'active') void this.tick();
+    });
   }
 
   private async serve(requestId: bigint): Promise<void> {
@@ -223,25 +319,31 @@ export class SessionAnalytics {
       return;
     }
     if (this.stopped) return;
-    const previous = this.served;
+    // A served track replaces one the client published (only one of the two).
+    const previous = this.out;
     const publisher = new AnalyticsTrackPublisher(this.conn, [SESSION_TRACK_NAMESPACE], SESSION_ANALYTICS_TRACK, alias, this.opts.log);
     publisher.serveAccepted(requestId);
-    this.served = { requestId, publisher };
+    this.out = { mode: 'served', publisher };
     void previous?.publisher.stop();
     this.schedule();
   }
 
-  private endServing(): void {
-    if (!this.served) return;
-    this.served = null;
+  /** The client's track ended; `refused` when the server refused or ended one the client published. */
+  private endOut(refused = false): void {
+    if (!this.out) return;
+    if (refused) this.publishRefused = true;
+    this.out = null;
     this.clearTimer();
     this.opts.onReporting?.(null);
+    this.reconcile();
   }
 
   private schedule(): void {
     this.clearTimer();
-    if (!this.served || this.stopped) return;
-    const intervalMs = this.guidanceInEffect?.intervalMs ?? DEFAULT_SESSION_REPORT_INTERVAL_MS;
+    if (!this.out || this.stopped) return;
+    const intervalMs = this.carriesSets()
+      ? this.serverRequestInEffect?.intervalMs ?? DEFAULT_SESSION_REPORT_INTERVAL_MS
+      : OWN_REQUEST_REFRESH_MS;
     this.timer = setInterval(() => { void this.tick(); }, intervalMs);
     this.opts.onReporting?.(intervalMs);
   }
@@ -264,12 +366,14 @@ export class SessionAnalytics {
       this.opts.onServerTrack?.(true);
     }
     this.noteServerReport(report);
-    const guidance = parseGuidance((report as { guidance?: unknown } | null)?.guidance);
-    if (guidance === null || sameGuidance(this.guidanceInEffect, guidance)) return;
-    const intervalChanged = guidance.intervalMs !== this.guidanceInEffect?.intervalMs;
-    this.guidanceInEffect = guidance;
-    this.opts.onGuidance?.(guidance);
-    if (intervalChanged) this.schedule();
+    const request = parseReportRequest((report as { reportRequest?: unknown } | null)?.reportRequest);
+    if (request === null || sameRequest(this.serverRequestInEffect, request)) return;
+    this.serverRequestInEffect = request;
+    this.opts.onReportRequest?.(request);
+    if (request.connectionURI !== undefined) {
+      this.opts.log?.warn('Analytics: the server asks for reports at a collection point, which this client does not support');
+    }
+    this.reconcile();
   }
 
   /**

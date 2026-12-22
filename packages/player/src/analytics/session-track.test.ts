@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { SessionAnalytics, parseGuidance, isSessionAnalyticsTrack } from './session-track.js';
+import type { ControlMessage } from '@openmoq/transport';
+import { SessionAnalytics, parseReportRequest, isSessionAnalyticsTrack } from './session-track.js';
 import type { SessionTrackConnection } from './session-track.js';
 import type { MoqtObject } from '@openmoq/transport';
 
@@ -28,15 +29,16 @@ function fakeConn(draftVersion: 16 | 18 | 22 = 18) {
   return { conn: conn as typeof conn & SessionTrackConnection, deliver };
 }
 
-describe('parseGuidance', () => {
-  it('reads metricSets and reportInterval, and nothing else', () => {
-    expect(parseGuidance({ metricSets: ['playback'], reportInterval: 5000 }))
-      .toEqual({ metricSets: ['playback'], intervalMs: 5000 });
-    expect(parseGuidance({})).toEqual({});
-    expect(parseGuidance({ delivery: 'none', metricSets: [1], reportInterval: 'x' })).toEqual({});
-    expect(parseGuidance({ reportInterval: 10 })).toEqual({ intervalMs: 500 });
-    expect(parseGuidance(null)).toBeNull();
-    expect(parseGuidance([])).toBeNull();
+describe('parseReportRequest', () => {
+  it('reads metricSets, reportInterval, deltaReports and connectionURI, and nothing else', () => {
+    expect(parseReportRequest({ metricSets: ['playback'], reportInterval: 5000, deltaReports: true }))
+      .toEqual({ metricSets: ['playback'], intervalMs: 5000, deltaReports: true });
+    expect(parseReportRequest({ connectionURI: 'moqt://c.example' })).toEqual({ connectionURI: 'moqt://c.example' });
+    expect(parseReportRequest({})).toEqual({});
+    expect(parseReportRequest({ delivery: 'none', metricSets: [1], reportInterval: 'x', deltaReports: 'yes' })).toEqual({});
+    expect(parseReportRequest({ reportInterval: 10 })).toEqual({ intervalMs: 500 });
+    expect(parseReportRequest(null)).toBeNull();
+    expect(parseReportRequest([])).toBeNull();
   });
 });
 
@@ -105,7 +107,7 @@ describe('SessionAnalytics', () => {
     expect(conn.openSubgroup).toHaveBeenCalledWith(9n, expect.any(BigInt), 0n, expect.objectContaining({ publisherPriority: 255 }));
     expect(collect).toHaveBeenLastCalledWith(expect.any(Number), false);
 
-    deliver({ sets: [], guidance: { metricSets: ['session', 'environment'], reportInterval: 2000 } });
+    deliver({ sets: [], reportRequest: { metricSets: ['session', 'environment'], reportInterval: 2000 } });
     await vi.advanceTimersByTimeAsync(2000);
     expect(collect).toHaveBeenLastCalledWith(expect.any(Number), true);
     const sent = JSON.parse(new TextDecoder().decode(conn.sendObject.mock.calls.at(-1)![2] as Uint8Array));
@@ -116,6 +118,90 @@ describe('SessionAnalytics', () => {
     const calls = collect.mock.calls.length;
     await vi.advanceTimersByTimeAsync(5000);
     expect(collect.mock.calls.length).toBe(calls);
+  });
+
+  const sentReports = (conn: { sendObject: { mock: { calls: unknown[][] } } }) =>
+    conn.sendObject.mock.calls.map((c) => JSON.parse(new TextDecoder().decode(c[2] as Uint8Array)));
+  const publishOk = { type: 'PUBLISH_OK', requestId: 0n } as unknown as ControlMessage;
+
+  it('publishes its track when the server\'s report request asks for its reports, and ends it when withdrawn', async () => {
+    vi.useFakeTimers();
+    const { conn, deliver } = fakeConn();
+    const collect = vi.fn((now: number) => [{ type: 'session', id: 'session:1', timestamp: now }, { type: 'playback', id: 'playback:1', timestamp: now }]);
+    const track = new SessionAnalytics(conn, { collect, nextAlias: () => 4n });
+    await track.readServerTrack();
+    deliver({ sets: [], reportRequest: { metricSets: ['session'], reportInterval: 1000 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(conn.publish).toHaveBeenCalledOnce();
+    expect(track.onControlMessage(publishOk)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2100);
+    const reports = sentReports(conn);
+    expect(reports.length).toBeGreaterThanOrEqual(2);
+    expect(reports.every((r) => r.sets.length === 1 && r.sets[0].type === 'session' && r.reportRequest === undefined)).toBe(true);
+
+    deliver({ sets: [], reportRequest: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(conn.publishDone).toHaveBeenCalled();
+    const count = conn.sendObject.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(conn.sendObject.mock.calls.length).toBe(count);
+    await track.stop();
+  });
+
+  it('publishes its track only to carry its own request, and sends an empty one to withdraw it', async () => {
+    vi.useFakeTimers();
+    const { conn } = fakeConn();
+    const collect = vi.fn(() => []);
+    const track = new SessionAnalytics(conn, { collect, nextAlias: () => 4n });
+    track.setOwnRequest({ metricSets: ['session', 'transport'], intervalMs: 2000 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(conn.publish).toHaveBeenCalledOnce();
+    track.onControlMessage(publishOk);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentReports(conn)).toEqual([expect.objectContaining({ sets: [], reportRequest: { metricSets: ['session', 'transport'], reportInterval: 2000 } })]);
+    expect(collect).not.toHaveBeenCalled();
+    // Repeated about every 30 s while it stands.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sentReports(conn)).toHaveLength(2);
+
+    track.setOwnRequest(null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentReports(conn).at(-1)).toEqual(expect.objectContaining({ sets: [], reportRequest: {} }));
+    expect(conn.publishDone).toHaveBeenCalled();
+    await track.stop();
+  });
+
+  it('adds its own request to the reports of a track the server subscribed to, and keeps the track when withdrawn', async () => {
+    vi.useFakeTimers();
+    const { conn } = fakeConn();
+    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 9n });
+    track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
+    await vi.advanceTimersByTimeAsync(0);
+    track.setOwnRequest({ metricSets: ['transport'] });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(conn.publish).not.toHaveBeenCalled();
+    expect(sentReports(conn).at(-1)).toEqual(expect.objectContaining({ reportRequest: { metricSets: ['transport'] } }));
+    expect(sentReports(conn).at(-1).sets).toHaveLength(1);
+    track.setOwnRequest(null);
+    await vi.advanceTimersByTimeAsync(2000);
+    const reports = sentReports(conn);
+    expect(reports.filter((r) => r.reportRequest && Object.keys(r.reportRequest).length === 0)).toHaveLength(1);
+    expect(reports.at(-1).reportRequest).toBeUndefined();
+    expect(conn.publishDone).not.toHaveBeenCalled();
+    await track.stop();
+  });
+
+  it('does not publish again on a session whose server refused its PUBLISH', async () => {
+    vi.useFakeTimers();
+    const { conn } = fakeConn();
+    const track = new SessionAnalytics(conn, { collect: () => [], nextAlias: () => 4n });
+    track.setOwnRequest({ metricSets: ['transport'] });
+    await vi.advanceTimersByTimeAsync(0);
+    track.onControlMessage({ type: 'REQUEST_ERROR', requestId: 0n, errorCode: 4n, errorReason: 'no' } as unknown as ControlMessage);
+    track.setOwnRequest({ metricSets: ['session'] });
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(conn.publish).toHaveBeenCalledOnce();
+    await track.stop();
   });
 
   it('holds reports while the server keeps its subscription at Forward State 0', async () => {

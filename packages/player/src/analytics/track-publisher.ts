@@ -15,7 +15,7 @@ import type { MetricReport } from './report.js';
 /** The subset of MoqtConnection an analytics track uses. */
 export interface AnalyticsPublishConnection {
   readonly draftVersion: DraftVersion;
-  publish(namespace: Uint8Array[], name: Uint8Array, trackAlias: bigint): Promise<bigint>;
+  publish(namespace: Uint8Array[], name: Uint8Array, trackAlias: bigint, options?: { sessionLevel?: boolean }): Promise<bigint>;
   openSubgroup(
     trackAlias: bigint, groupId: bigint, subgroupId: bigint,
     opts?: { publisherPriority?: number; endOfGroup?: boolean; firstObject?: boolean },
@@ -71,7 +71,8 @@ export class AnalyticsTrackPublisher {
     this._state = 'pending';
     const te = new TextEncoder();
     try {
-      this.requestIdOf = await this.conn.publish(this.namespace.map((p) => te.encode(p)), te.encode(this.trackName), this.trackAlias);
+      this.requestIdOf = await this.conn.publish(this.namespace.map((p) => te.encode(p)), te.encode(this.trackName), this.trackAlias,
+        this.namespace[0] === '.session' ? { sessionLevel: true } : undefined);
     } catch (err) {
       this._state = 'stopped';
       this.log?.warn('Analytics: PUBLISH %s failed: %s', this.label(), (err as Error)?.message ?? String(err));
