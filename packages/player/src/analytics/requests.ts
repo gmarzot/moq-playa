@@ -13,7 +13,7 @@ export type RequestKind = 'subscribe' | 'fetch' | 'publish' | 'publish-namespace
 export type RequestDirection = 'incoming' | 'outgoing';
 
 /** Upper bounds (s) of the response-time histogram. */
-const RESPONSE_TIME_BOUNDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5] as const;
+export const RESPONSE_TIME_BOUNDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5] as const;
 
 interface RequestCounts {
   readonly kind: RequestKind;
@@ -32,6 +32,9 @@ interface RequestCounts {
 /** One session's requests, per kind and direction. */
 export class RequestTally {
   private readonly byKey = new Map<string, RequestCounts>();
+  /** Responses to IDs not yet known while some request was sent without its ID, at most EARLY_MAX. */
+  private readonly early = new Map<bigint, { atMs: number; errorCode: bigint | undefined }>();
+  private static readonly EARLY_MAX = 16;
 
   constructor(private readonly nowMs: () => number = () => performance.now()) {}
 
@@ -51,6 +54,36 @@ export class RequestTally {
 
   responded(kind: RequestKind, requestId: bigint, errorCode?: bigint): void {
     this.close(kind, 'outgoing', requestId, errorCode);
+  }
+
+  /** A response to an outgoing request of any kind, by its ID; false when no such request is pending. */
+  responseTo(requestId: bigint, errorCode?: bigint): boolean {
+    for (const c of this.byKey.values()) {
+      if (c.direction === 'outgoing' && c.pending.has(requestId)) {
+        this.close(c.kind, 'outgoing', requestId, errorCode);
+        return true;
+      }
+    }
+    if ([...this.byKey.values()].some((c) => c.unnamed.length > 0)) {
+      this.early.set(requestId, { atMs: this.nowMs(), errorCode });
+      if (this.early.size > RequestTally.EARLY_MAX) this.early.delete(this.early.keys().next().value as bigint);
+    }
+    return false;
+  }
+
+  /** The oldest request of `kind` sent without its ID has `requestId`; a response that came first closes it now. */
+  named(kind: RequestKind, requestId: bigint): void {
+    const c = this.counts(kind, 'outgoing');
+    const startMs = c.unnamed.shift();
+    if (startMs === undefined) return;
+    const early = this.early.get(requestId);
+    if (!early) {
+      c.pending.set(requestId, startMs);
+      return;
+    }
+    this.early.delete(requestId);
+    c.pending.set(requestId, startMs);
+    this.close(kind, 'outgoing', requestId, early.errorCode, early.atMs);
   }
 
   /** The sets of session number `session`, labelled `requests:<session>:<kind>:<direction>`. */
@@ -88,12 +121,14 @@ export class RequestTally {
     else c.pending.set(requestId, this.nowMs());
   }
 
-  private close(kind: RequestKind, direction: RequestDirection, requestId: bigint, errorCode: bigint | undefined): void {
+  private close(
+    kind: RequestKind, direction: RequestDirection, requestId: bigint, errorCode: bigint | undefined, atMs = this.nowMs(),
+  ): void {
     const c = this.counts(kind, direction);
     let startMs = c.pending.get(requestId);
     if (startMs !== undefined) c.pending.delete(requestId);
     else startMs = c.unnamed.shift();
-    if (startMs !== undefined) c.times.observe((this.nowMs() - startMs) / 1000);
+    if (startMs !== undefined) c.times.observe((atMs - startMs) / 1000);
     // Answered without being seen: counted, with no response time.
     else c.count++;
     if (errorCode === undefined) {

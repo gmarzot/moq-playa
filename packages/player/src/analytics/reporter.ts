@@ -58,6 +58,9 @@ export class AnalyticsSession {
 
   get state(): AnalyticsTrackPublisher['state'] { return this.publisher.state; }
 
+  /** The track's PUBLISH request ID; null before it is known. */
+  get requestId(): bigint | null { return this.publisher.requestId; }
+
   /** PUBLISH the track and report every interval until stopped. */
   async start(): Promise<void> {
     if (this.stopped || this.timer !== null) return;

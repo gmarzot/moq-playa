@@ -64,6 +64,12 @@ export interface SessionSetInput {
   readonly setupTimeMs?: number | null;
   /** The 64-bit ID the relay gave the reported session, 8 bytes big-endian; other lengths are not reported. */
   readonly sessionUid?: Uint8Array | undefined;
+  /** When setup completed, ms since the epoch. */
+  readonly startedAt?: number | undefined;
+  readonly goawayCount?: number | undefined;
+  /** How the session closed; for its final set. */
+  readonly errorCode?: number | undefined;
+  readonly reason?: string | undefined;
 }
 
 const hex = (bytes: Uint8Array): string => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -76,6 +82,10 @@ export function sessionSet(id: string, timestamp: number, input: SessionSetInput
     binding: input.binding,
     state: input.state,
     setupTime: input.setupTimeMs != null ? input.setupTimeMs / 1000 : undefined,
+    startedAt: input.startedAt,
+    goawayCount: input.goawayCount,
     sessionUid: input.sessionUid?.length === 8 ? hex(input.sessionUid) : undefined,
+    errorCode: input.errorCode,
+    reason: input.reason,
   });
 }

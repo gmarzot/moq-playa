@@ -41,7 +41,7 @@ export const ANALYTICS_PUBLISHER_PRIORITY = 255;
 
 export class AnalyticsTrackPublisher {
   private _state: AnalyticsTrackState = 'idle';
-  private requestId: bigint | null = null;
+  private requestIdOf: bigint | null = null;
   private lastGroupId = -1;
   private sending = false;
   /** Stopped during a send: the track ends once it is out. */
@@ -62,13 +62,16 @@ export class AnalyticsTrackPublisher {
 
   get state(): AnalyticsTrackState { return this._state; }
 
+  /** The PUBLISH's request ID, or the served SUBSCRIBE's; null before it is known. */
+  get requestId(): bigint | null { return this.requestIdOf; }
+
   /** Send PUBLISH. Reports go out once the peer accepts it. */
   async start(): Promise<void> {
     if (this._state !== 'idle') return;
     this._state = 'pending';
     const te = new TextEncoder();
     try {
-      this.requestId = await this.conn.publish(this.namespace.map((p) => te.encode(p)), te.encode(this.trackName), this.trackAlias);
+      this.requestIdOf = await this.conn.publish(this.namespace.map((p) => te.encode(p)), te.encode(this.trackName), this.trackAlias);
     } catch (err) {
       this._state = 'stopped';
       this.log?.warn('Analytics: PUBLISH %s failed: %s', this.label(), (err as Error)?.message ?? String(err));
@@ -81,7 +84,7 @@ export class AnalyticsTrackPublisher {
   /** Serve the peer's SUBSCRIBE `requestId`, already accepted with this track's alias, instead of sending PUBLISH. */
   serveAccepted(requestId: bigint): void {
     if (this._state !== 'idle') return;
-    this.requestId = requestId;
+    this.requestIdOf = requestId;
     this.accepted = true;
     this._state = 'active';
   }
@@ -89,11 +92,11 @@ export class AnalyticsTrackPublisher {
   /** Claim this track's responses. Returns true when the message was this track's. */
   onControlMessage(msg: ControlMessage): boolean {
     if (!('requestId' in msg)) return false;
-    if (this.requestId === null) {
+    if (this.requestIdOf === null) {
       if (this._state === 'pending') this.early.push(msg);
       return false;
     }
-    if (BigInt((msg as { requestId: bigint | number }).requestId) !== this.requestId) return false;
+    if (BigInt((msg as { requestId: bigint | number }).requestId) !== this.requestIdOf) return false;
     switch (msg.type) {
       case 'PUBLISH_OK':
       case 'REQUEST_OK':
@@ -148,7 +151,7 @@ export class AnalyticsTrackPublisher {
 
   /** The Largest Location of this track when `requestId` is its PUBLISH, else null. */
   largestLocation(requestId: bigint): { group: bigint; object: bigint } | null {
-    return requestId === this.requestId && this.lastGroupId >= 0 ? { group: BigInt(this.lastGroupId), object: 0n } : null;
+    return requestId === this.requestIdOf && this.lastGroupId >= 0 ? { group: BigInt(this.lastGroupId), object: 0n } : null;
   }
 
   /** End the track: PUBLISH_DONE (TRACK_ENDED) when it was accepted. */
@@ -161,10 +164,10 @@ export class AnalyticsTrackPublisher {
   }
 
   private async endTrack(): Promise<void> {
-    if (this.requestId === null) return;
+    if (this.requestIdOf === null) return;
     const code = isRequestStreamDraft(this.conn.draftVersion) ? PublishDoneCode18.TRACK_ENDED : PublishDoneCode.TRACK_ENDED;
     try {
-      await this.conn.publishDone(this.requestId, code, 'analytics stopped');
+      await this.conn.publishDone(this.requestIdOf, code, 'analytics stopped');
     } catch {
       // The session is closing; nothing to end.
     }
@@ -172,7 +175,7 @@ export class AnalyticsTrackPublisher {
 
   /** Whether the peer holds the track at Forward State 0; logs each change. */
   private forwardPaused(): boolean {
-    const id = this.requestId;
+    const id = this.requestIdOf;
     const paused = id !== null && (this.accepted
       ? this.conn.getSubscribeForwardState?.(id) : this.conn.getPublishForwardState?.(id)) === false;
     if (paused !== this.paused) {

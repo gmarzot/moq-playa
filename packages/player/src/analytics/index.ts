@@ -35,6 +35,8 @@ export type { EnvironmentScope } from './environment.js';
 export { Histogram, RenderIntervals } from './histogram.js';
 export { RequestTally } from './requests.js';
 export type { RequestKind, RequestDirection } from './requests.js';
+export { SubscriptionRecords } from './subscriptions.js';
+export type { SubscriptionEnd, SubscriptionState } from './subscriptions.js';
 export type { HistogramSnapshot } from './histogram.js';
 export { sameHostCollector, tokenBytes, collectorTokens } from './collector.js';
 export type { FlatTransportStats, SessionSetInput } from './transport-sets.js';

@@ -41,4 +41,19 @@ describe('RequestTally', () => {
     expect(r.sets(1, 0)[0]).toMatchObject({ failed: 3, errorCodes: [[1, 1], [4, 2]] });
   });
 
+
+  it('closes an outgoing request by its ID alone, and ignores IDs it never sent', () => {
+    let t = 0;
+    const r = new RequestTally(() => t);
+    r.sent('subscribe', 2n);
+    r.sent('fetch', 4n);
+    t = 20;
+    expect(r.responseTo(4n)).toBe(true);
+    expect(r.responseTo(2n, 0x10n)).toBe(true);
+    expect(r.responseTo(9n)).toBe(false);
+    expect(r.responseTo(4n)).toBe(false);
+    const sets = r.sets(1, 0);
+    expect(sets.find((s) => s.id === 'requests:1:fetch:outgoing')).toMatchObject({ count: 1, succeeded: 1, active: 0 });
+    expect(sets.find((s) => s.id === 'requests:1:subscribe:outgoing')).toMatchObject({ count: 1, failed: 1, errorCodes: [[16, 1]] });
+  });
 });
