@@ -2042,9 +2042,9 @@ async function main(): Promise<void> {
     const report = (player as any).engine?.serverSessionReport as ServerSessionReport | null | undefined;
     if (!report) {
       return serverOffersReport === false
-        ? advHead('reported by the server') + advCell('session report', 'not offered by the server') : '';
+        ? advHead('Server Metrics') + advCell('session report', 'not offered by the server') : '';
     }
-    const who = report.reporter['relay'] === true || report.reporter['role'] === 'relay' ? 'server (relay)' : 'server';
+    const who = report.reporter['relay'] === true || report.reporter['role'] === 'relay' ? 'Relay' : 'Server';
     const ageS = Math.max(0, (Date.now() - report.receivedAt) / 1000);
     const num = (set: MetricSet | undefined, k: string): number | undefined =>
       (typeof set?.[k] === 'number' ? set[k] as number : undefined);
@@ -2052,7 +2052,7 @@ async function main(): Promise<void> {
     const session = report.sets.find((s) => s.type === 'session');
     const transport = report.sets.find((s) => s.type === 'transport' && s.id === session?.['transportId'])
       ?? report.sets.find((s) => s.type === 'transport');
-    const cells = [advHead(`reported by the ${who} · ${ageS < 10 ? ageS.toFixed(1) : Math.round(ageS)} s ago`)];
+    const cells = [advHead(`${who} Metrics · ${ageS < 10 ? ageS.toFixed(1) : Math.round(ageS)} s ago`)];
     if (session?.['state'] !== undefined) cells.push(advCell('session state', esc(session['state'])));
     if (transport) {
       const rate = num(transport, 'availableBitrate');
@@ -2090,7 +2090,7 @@ async function main(): Promise<void> {
     const repairCell = r ? advCell('audio repair', `${r.fetches} sent · ${r.fetchesFilled} filled · `
       + `${r.fetchesFailed} failed · fill p50/max ${fmtFillMs(r)}`) : '';
     if (!st) {
-      advGrid.innerHTML = advHead('measured by this browser') + advCell('transport stats',
+      advGrid.innerHTML = advHead('Browser Metrics') + advCell('transport stats',
         conn ? 'not reported by this transport' : 'not connected') + repairCell + serverReportCells();
       return;
     }
@@ -2124,7 +2124,7 @@ async function main(): Promise<void> {
     for (const k of Object.keys(st)) {
       if (k.startsWith('datagrams.')) cells.push(advCell(k.slice(10), String(st[k])));
     }
-    advGrid.innerHTML = advHead('measured by this browser') + cells.join('') + repairCell + serverReportCells();
+    advGrid.innerHTML = advHead('Browser Metrics') + cells.join('') + repairCell + serverReportCells();
   };
   advPanel.addEventListener('toggle', () => { void renderTransport(); });
 
