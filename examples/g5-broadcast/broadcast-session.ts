@@ -69,8 +69,19 @@ const DYNAMIC_GROUPS_PROPERTY = 0x30n;
 const TRACK_ENDED = 0x2n;
 const END_SUBSCRIPTIONS_MS = 500;
 
+/** Requests the session receives and how it answers them, for the `requests` metric sets. */
+export interface RequestLog {
+  received(kind: IncomingRequestKind, requestId: bigint): void;
+  /** `errorCode` for a REQUEST_ERROR; absent for a success. */
+  answered(kind: IncomingRequestKind, requestId: bigint, errorCode?: bigint): void;
+}
+
+export type IncomingRequestKind = 'subscribe' | 'fetch' | 'track-status';
+
 export interface BroadcastSessionOptions {
   catalog: BroadcastCatalogParams;
+  /** Counts the requests this session receives and answers. */
+  requests?: RequestLog;
   /** The namespace this broadcast publishes, one element per field. A SUBSCRIBE
    *  for any other namespace is refused; without it, none is checked. */
   namespace?: readonly Uint8Array[];
@@ -295,6 +306,43 @@ export class BroadcastSession {
     this.catalogTimer = null;
   }
 
+  /** Active subscriptions to `track`. */
+  subscriptionCount(track: string): number {
+    return this.requestsFor(track).length;
+  }
+
+  private acceptSubscribe(
+    requestId: bigint, alias: bigint, options?: Parameters<BroadcastSessionConnection['acceptSubscribe']>[2],
+  ): Promise<void> {
+    this.opts.requests?.answered('subscribe', requestId);
+    return this.connection.acceptSubscribe(this.wrapInt(requestId), this.wrapInt(alias), options);
+  }
+
+  private rejectSubscribe(requestId: bigint, code: bigint, reason: string): Promise<void> {
+    this.opts.requests?.answered('subscribe', requestId, code);
+    return this.connection.rejectSubscribe(this.wrapInt(requestId), this.wrapInt(code), reason);
+  }
+
+  private acceptFetch(requestId: bigint, options: Parameters<BroadcastSessionConnection['acceptFetch']>[1]): Promise<void> {
+    this.opts.requests?.answered('fetch', requestId);
+    return this.connection.acceptFetch(requestId, options);
+  }
+
+  private rejectFetch(requestId: bigint, code: bigint, reason: string): Promise<void> {
+    this.opts.requests?.answered('fetch', requestId, code);
+    return this.connection.rejectFetch(requestId, code, reason);
+  }
+
+  private acceptTrackStatus(requestId: bigint, options: { parameters: Map<bigint, unknown[]> }): Promise<void> {
+    this.opts.requests?.answered('track-status', requestId);
+    return this.connection.acceptTrackStatus(requestId, options);
+  }
+
+  private rejectTrackStatus(requestId: bigint, code: bigint, reason: string): Promise<void> {
+    this.opts.requests?.answered('track-status', requestId, code);
+    return this.connection.rejectTrackStatus(requestId, code, reason);
+  }
+
   /**
    * Serve an incoming SUBSCRIBE on THIS generation's connection. Synchronous
    * and void (the connection does not await its onSubscribe callback); every
@@ -303,6 +351,7 @@ export class BroadcastSession {
   handleSubscribe(
     requestId: bigint, trackName: string, parameters?: ReadonlyMap<bigint, unknown>, namespace?: readonly Uint8Array[],
   ): void {
+    this.opts.requests?.received('subscribe', requestId);
     if (this.retired || this.ending) {
       this.safeLog(`Ignoring SUBSCRIBE for "${trackName}" on ${this.retired ? 'a retired' : 'an ending'} broadcast session`);
       return;
@@ -311,7 +360,7 @@ export class BroadcastSession {
     // of the track's (§7): a track under a longer namespace is not ours.
     if (namespace !== undefined && this.opts.namespace !== undefined && !sameNamespace(namespace, this.opts.namespace)) {
       this.safeLog(`${trackName}: SUBSCRIBE for ${describeNamespace(namespace)} refused (reqId=${requestId}): not published here`);
-      this.connection.rejectSubscribe(this.wrapInt(requestId), this.wrapInt(this.requestErrors.DOES_NOT_EXIST),
+      this.rejectSubscribe(requestId, this.requestErrors.DOES_NOT_EXIST,
         'Track does not exist').catch((err: unknown) =>
         this.safeLog(`SUBSCRIBE reqId=${requestId}: refusal not sent: ${(err as Error)?.message ?? err}`));
       return;
@@ -338,8 +387,8 @@ export class BroadcastSession {
         }
       });
     } else if (trackName === 'video') {
-      this.connection.acceptSubscribe(
-        this.wrapInt(requestId), this.wrapInt(alias),
+      this.acceptSubscribe(
+        requestId, alias,
         this.subscribeOkOptions(this.publisher.largestLocation('video'), this.dynamicGroups))
         .then(() => {
           if (this.retired) return; // never arm a retired generation's publisher
@@ -353,12 +402,12 @@ export class BroadcastSession {
       if (!this.opts.catalog.audio) {
         // The capture has no audio track — the catalog does not advertise
         // one, and a subscription for it cannot ever be served.
-        this.connection.rejectSubscribe(this.wrapInt(requestId), this.wrapInt(0n), 'No audio in this broadcast')
+        this.rejectSubscribe(requestId, 0n, 'No audio in this broadcast')
           .catch(report);
         return;
       }
-      this.connection.acceptSubscribe(
-        this.wrapInt(requestId), this.wrapInt(alias),
+      this.acceptSubscribe(
+        requestId, alias,
         this.subscribeOkOptions(this.publisher.largestLocation('audio')))
         .then(() => {
           if (this.retired) return;
@@ -369,7 +418,7 @@ export class BroadcastSession {
         })
         .catch(report);
     } else {
-      this.connection.rejectSubscribe(this.wrapInt(requestId), this.wrapInt(0n), `Unknown track: ${trackName}`)
+      this.rejectSubscribe(requestId, 0n, `Unknown track: ${trackName}`)
         .catch(report);
     }
   }
@@ -389,7 +438,7 @@ export class BroadcastSession {
       (err: unknown) => {
         report(err);
         if (this.retired) return;
-        this.connection.rejectSubscribe(this.wrapInt(requestId), this.wrapInt(0n),
+        this.rejectSubscribe(requestId, 0n,
           `catalog unavailable: ${(err as Error)?.message ?? err}`).catch(report);
       },
     );
@@ -404,6 +453,7 @@ export class BroadcastSession {
    */
   private acceptCatalogWithObject(requestId: bigint, alias: bigint, report: (err: unknown) => void): void {
     const groupId = this.nextCatalogGroup();
+    this.opts.requests?.answered('subscribe', requestId);
     const work = acceptCatalogSubscribe(
       this.connection as never, requestId, alias, this.opts.catalog,
       { draft: this.opts.publisher.draft, groupId, publisherPriority: CATALOG_PRIORITY })
@@ -438,13 +488,13 @@ export class BroadcastSession {
       bytes = this.currentCatalogPayload().byteLength;
     } catch (err) {
       report(err);
-      this.connection.rejectSubscribe(this.wrapInt(requestId), this.wrapInt(0n), 'catalog build failed')
+      this.rejectSubscribe(requestId, 0n, 'catalog build failed')
         .catch(report);
       return;
     }
     const largest = { group: this.catalogGroup!, object: 0n };
-    const work = this.connection.acceptSubscribe(
-      this.wrapInt(requestId), this.wrapInt(alias), this.subscribeOkOptions(largest))
+    const work = this.acceptSubscribe(
+      requestId, alias, this.subscribeOkOptions(largest))
       .then(() => {
         const fetchOnly = this.catalogDelivery === 'fetch';
         this.safeLog(`catalog: SUBSCRIBE_OK (Largest ${largest.group}/0, `
@@ -528,13 +578,14 @@ export class BroadcastSession {
    * superseded group is not retained (MSF-01 §5 has viewers ignore it).
    */
   handleFetch(requestId: bigint, fetch: Fetch): void {
+    this.opts.requests?.received('fetch', requestId);
     if (this.retired) {
       this.safeLog(`Ignoring FETCH reqId=${requestId} on a retired broadcast session`);
       return;
     }
     const reject = (code: bigint, reason: string): void => {
       this.safeLog(`FETCH reqId=${requestId}: REQUEST_ERROR (${reason})`);
-      this.connection.rejectFetch(requestId, code, reason).catch((err: unknown) => {
+      this.rejectFetch(requestId, code, reason).catch((err: unknown) => {
         this.safeLog(`FETCH reqId=${requestId}: REQUEST_ERROR not sent: ${(err as Error)?.message ?? err}`);
       });
     };
@@ -591,7 +642,7 @@ export class BroadcastSession {
     // Our catalog groups hold Object 0 alone, so a start inside group g-1 needs no marker.
     const earlier = start.group < g - 1n || (start.group === g - 1n && start.object === 0n);
     const work = (async () => {
-      await this.connection.acceptFetch(requestId, { endLocation: { group: g, object: 1n } });
+      await this.acceptFetch(requestId, { endLocation: { group: g, object: 1n } });
       const streamId = await this.connection.openFetchStream(requestId);
       if (earlier && !descending) await this.connection.sendFetchEndOfRange(streamId, false, g - 1n, 0n);
       await this.connection.sendFetchObject(streamId, {
@@ -619,6 +670,7 @@ export class BroadcastSession {
    * only FETCHes the catalog can find its current group (§9.18 / §10.14).
    */
   handleTrackStatus(requestId: bigint, msg: TrackStatusMessage): void {
+    this.opts.requests?.received('track-status', requestId);
     if (this.retired) return;
     const trackName = new TextDecoder().decode(msg.trackName);
     const report = (err: unknown) => this.safeLog(
@@ -627,14 +679,14 @@ export class BroadcastSession {
       : trackName === 'video' || (trackName === 'audio' && !!this.opts.catalog.audio)
         ? this.publisher.largestLocation(trackName) : undefined;
     if (largest === undefined) {
-      this.connection.rejectTrackStatus(requestId, this.requestErrors.DOES_NOT_EXIST, `Unknown track: ${trackName}`)
+      this.rejectTrackStatus(requestId, this.requestErrors.DOES_NOT_EXIST, `Unknown track: ${trackName}`)
         .catch(report);
       return;
     }
     const parameters = new Map<bigint, unknown[]>();
     if (largest !== null) parameters.set(LARGEST_OBJECT_PARAM, [this.largestParam(largest)]);
     this.safeLog(`${trackName}: TRACK_STATUS (reqId=${requestId}) · largest ${largest ? `${largest.group}/${largest.object}` : 'none'}`);
-    this.connection.acceptTrackStatus(requestId, { parameters }).catch(report);
+    this.acceptTrackStatus(requestId, { parameters }).catch(report);
   }
 
   /** LARGEST_OBJECT's value: a Location from draft 18, its raw encoding on draft-14/16. */

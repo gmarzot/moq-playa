@@ -82,6 +82,9 @@ export interface AudioChunkMeta {
 }
 
 /** CMAF track IDs; they match the init segments the catalog carries. */
+/** Publisher priorities: audio ahead of video (lower is higher). */
+export const VIDEO_PRIORITY = 128;
+export const AUDIO_PRIORITY = 64;
 export const CMAF_VIDEO_TRACK_ID = 1;
 export const CMAF_AUDIO_TRACK_ID = 2;
 /** Fallbacks when the encoder reports no duration: 30 fps, a 20 ms Opus frame. */
@@ -361,6 +364,11 @@ export class MediaPublisher {
   private readonly nextDecodeUs: { video: bigint | null; audio: bigint | null } = { video: null, audio: null };
 
   private videoFrames = 0;
+  private videoGroups = 0;
+  private audioGroups = 0;
+  /** Objects not sent by choice: queue overflow, or deltas without their key frame. */
+  private videoDropped = 0;
+  private audioDropped = 0;
   private audioChunks = 0;
   /** Payload bytes accepted for send, per track. Rates are a caller-side delta. */
   private videoBytes = 0;
@@ -709,6 +717,12 @@ export class MediaPublisher {
   get videoByteCount(): number { return this.videoBytes; }
   get audioByteCount(): number { return this.audioBytes; }
   get keyframeCount(): number { return this.videoKeyframes; }
+  /** Groups with at least one object sent. */
+  get videoGroupCount(): number { return this.videoGroups; }
+  get audioGroupCount(): number { return this.audioGroups; }
+  /** Objects not sent by choice. */
+  get videoDropCount(): number { return this.videoDropped; }
+  get audioDropCount(): number { return this.audioDropped; }
   /** Keyframes requested to answer a NEW_GROUP_REQUEST. */
   get newGroupRequestCount(): number { return this.newGroupsOnRequest; }
   /** Enqueued but not yet sent, against videoQueueMax / audioQueueMax. */
@@ -739,6 +753,7 @@ export class MediaPublisher {
       // Overflow: the queued dependents can never all be delivered in time —
       // continuity is lost. Invalidate the whole backlog and recover at the
       // next keyframe (fresh group, Object 0). Report once per episode.
+      this.videoDropped += this.videoQueue.length;
       this.videoQueue.length = 0;
       if (!this.videoContinuityLost) {
         this.videoContinuityLost = true;
@@ -748,7 +763,10 @@ export class MediaPublisher {
       }
     }
     if (this.videoContinuityLost) {
-      if (!meta.isKeyframe) return; // dependents are invalid without their base
+      if (!meta.isKeyframe) { // dependents are invalid without their base
+        this.videoDropped++;
+        return;
+      }
       this.videoContinuityLost = false;
     }
     this.videoQueue.push({ data, meta });
@@ -762,6 +780,7 @@ export class MediaPublisher {
       // Audio chunks are independently decodable — drop the OLDEST to keep
       // the live edge. Report once per overflow episode.
       this.audioQueue.shift();
+      this.audioDropped++;
       if (!this.audioOverflowing) {
         this.audioOverflowing = true;
         this.report('audio publish', new Error(
@@ -978,7 +997,7 @@ export class MediaPublisher {
       this.audioStreamVideoGroup = this.videoGroupId;
       this.audioGroupStartUs = captureUs;
       this.audioGroupOpen = true;
-      await this.openOutletStreams('audio', live, this.audioGroupId, 64);
+      await this.openOutletStreams('audio', live, this.audioGroupId, AUDIO_PRIORITY);
     }
     const ready = live.filter(([, outlet]) => outlet.streamId !== null);
     if (ready.length === 0) {
@@ -1151,12 +1170,16 @@ export class MediaPublisher {
       // endOfGroup: true — required for one-subgroup-per-GOP LOC video.
       // Without this, receivers cannot distinguish normal group completion
       // from an incomplete group and will wait for the intra-group timeout.
-      await this.openOutletStreams('video', this.deliverableOutlets('video'), this.videoGroupId, 128);
+      await this.openOutletStreams('video', this.deliverableOutlets('video'), this.videoGroupId, VIDEO_PRIORITY);
     }
     // A subscription without the open subgroup (it joined, resumed, or failed
     // mid-group) takes no dependent frames until the next keyframe.
-    const ready = this.deliverableOutlets('video').filter(([, outlet]) => outlet.streamId !== null);
-    if (ready.length === 0) return;
+    const outlets = this.deliverableOutlets('video');
+    const ready = outlets.filter(([, outlet]) => outlet.streamId !== null);
+    if (ready.length === 0) {
+      if (outlets.length > 0) this.videoDropped++;
+      return;
+    }
 
     const captureUs = this.toWallClockUs('video', meta.timestampUs);
     const chunk = !this.cmaf ? data
@@ -1171,6 +1194,7 @@ export class MediaPublisher {
       return;
     }
     this.videoLargest = { group: this.videoGroupId, object: this.videoObjectId };
+    if (this.videoObjectId === 0n) this.videoGroups++;
     this.videoObjectId++;
     this.videoFrames++;
     this.videoBytes += data.byteLength;
@@ -1226,10 +1250,10 @@ export class MediaPublisher {
     await Promise.all(this.deliverableOutlets('audio').map(async ([alias, outlet]) => {
       try {
         if (sendDatagram) {
-          await sendDatagram(alias, groupId, 0n, payload, { publisherPriority: 64, ...(extensions ? { extensions } : {}) });
+          await sendDatagram(alias, groupId, 0n, payload, { publisherPriority: AUDIO_PRIORITY, ...(extensions ? { extensions } : {}) });
         } else {
           const streamId = await this.connection.openSubgroup(
-            this.wrapInt(alias), this.wrapInt(groupId), this.wrapInt(0n), this.subgroupOptions(64));
+            this.wrapInt(alias), this.wrapInt(groupId), this.wrapInt(0n), this.subgroupOptions(AUDIO_PRIORITY));
           try {
             await this.connection.sendObject(streamId, this.wrapInt(0n), payload, extensions);
           } catch (err) {
@@ -1315,6 +1339,7 @@ export class MediaPublisher {
   /** Accounting shared by the stream and datagram audio paths. Concurrent
    *  publications finish out of order, so the largest group is a max. */
   private noteAudioSent(bytes: number, groupId: bigint, objectId = 0n): void {
+    if (objectId === 0n) this.audioGroups++;
     const largest = this.audioLargest;
     if (largest === null || groupId > largest.group || (groupId === largest.group && objectId > largest.object)) {
       this.audioLargest = { group: groupId, object: objectId };

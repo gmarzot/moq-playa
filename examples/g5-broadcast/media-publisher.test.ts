@@ -998,6 +998,39 @@ describe('MediaPublisher — bounded backpressure', () => {
     expect(conn.sends.length).toBeLessThanOrEqual(15);
   });
 
+  it('counts the video groups it sent and the frames it chose not to send', async () => {
+    const conn = recordingConnection({ holdSends: true });
+    const pub = makePublisher(conn, { videoQueueMax: 3 });
+    pub.addVideoAlias(2n);
+    pub.publishVideo(chunk(0), kf(0));
+    await settle();
+    for (let i = 1; i <= 3; i++) pub.publishVideo(chunk(i), delta(i * 40_000));
+    // Overflow: the 3 queued deltas and the delta that overflowed are dropped, then deltas until a key frame.
+    pub.publishVideo(chunk(4), delta(160_000));
+    pub.publishVideo(chunk(5), delta(200_000));
+    expect(pub.videoDropCount).toBe(5);
+    pub.publishVideo(chunk(6), kf(240_000));
+    await conn.releaseAll();
+    await settle();
+    await conn.releaseAll();
+    expect(pub.videoGroupCount).toBe(2);
+    expect(pub.videoDropCount).toBe(5);
+    expect(pub.frameCount).toBe(2);
+  });
+
+  it('counts audio chunks dropped by overflow and the audio groups it sent', async () => {
+    const conn = recordingConnection({ holdSends: true });
+    const pub = makePublisher(conn, { audioQueueMax: 2, audioMaxInFlight: 1, audioFramesPerGroup: 1 });
+    pub.addAudioAlias(3n);
+    pub.publishAudio(chunk(0), { timestampUs: 0 });
+    await settle();
+    for (let i = 1; i <= 4; i++) pub.publishAudio(chunk(i), { timestampUs: i * 20_000 });
+    expect(pub.audioDropCount).toBe(2);
+    for (let i = 0; i < 4; i++) { await conn.releaseAll(); await settle(); }
+    expect(pub.audioChunkCount).toBe(3);
+    expect(pub.audioGroupCount).toBe(3);
+  });
+
   it('video backlog runs from the chunk being sent to the newest one offered, and empties with the queue', async () => {
     const conn = recordingConnection({ holdSends: true });
     const pub = makePublisher(conn, { videoQueueMax: 3 });
