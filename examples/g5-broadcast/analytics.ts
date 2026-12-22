@@ -17,7 +17,8 @@ export const ANALYTICS_TRACK_ALIAS = 1n << 32n;
 
 /** The metric set types draft-marzot-moq-analytics defines. */
 export const KNOWN_METRIC_SETS: readonly string[] = [
-  'session', 'transport', 'inbound-track', 'inbound-media', 'playback', 'outbound-track', 'media-source', 'environment',
+  'session', 'requests', 'transport', 'outbound-track', 'inbound-track', 'subscription', 'media-source', 'inbound-media',
+  'playback', 'environment',
 ];
 /** `{ns}` stands for the broadcast namespace. */
 export const DEFAULT_ANALYTICS_NAMESPACE = `{ns}/analytics/${REPORTER_ID_PLACEHOLDER}`;

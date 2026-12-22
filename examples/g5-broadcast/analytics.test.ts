@@ -51,6 +51,12 @@ describe('broadcaster analytics options', () => {
     });
   });
 
+  it('lets viewers be asked for requests and subscription sets', () => {
+    const { options, problems } = parse('analyticsSets=session,requests,subscription');
+    expect(problems).toEqual([]);
+    expect(options.metricSets).toEqual(['session', 'requests', 'subscription']);
+  });
+
   it('keeps the default and reports why for each invalid value', () => {
     const { options, problems } = parse('analyticsNs=analytics/{ns}&analyticsInterval=200&analyticsSets=playback,bogus');
     expect(options).toEqual({});
