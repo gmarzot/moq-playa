@@ -125,6 +125,18 @@ describe('BroadcastMetrics', () => {
     expect(video).not.toHaveProperty('height');
   });
 
+  it('adds each track\'s unsent and in-flight bytes, from its open streams, as extension members', () => {
+    const base = sample(1_000, 1);
+    const sets = new BroadcastMetrics(1).sets({
+      ...base,
+      counters: { ...base.counters!, videoUpload: { streams: 1, bytesWritten: 9000, bytesSent: 6000, bytesAcknowledged: 2000 }, audioUpload: null },
+    });
+    expect(sets.find((s) => s.id === 'outbound-track:1:video')).toMatchObject({
+      'org.openmoq.playa.bytesUnsent': 3000, 'org.openmoq.playa.bytesInFlight': 4000,
+    });
+    expect(sets.find((s) => s.id === 'outbound-track:1:audio')).not.toHaveProperty('org.openmoq.playa.bytesUnsent');
+  });
+
   it('reports counters at once and rates from the second sample', () => {
     const m = new BroadcastMetrics(1);
     const first = m.sets(sample(1_000, 1));

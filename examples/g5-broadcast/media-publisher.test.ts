@@ -998,6 +998,24 @@ describe('MediaPublisher — bounded backpressure', () => {
     expect(conn.sends.length).toBeLessThanOrEqual(15);
   });
 
+  it('names each track\'s unclosed streams, one still finishing included', async () => {
+    const conn = recordingConnection({ holdCloses: true });
+    const pub = makePublisher(conn);
+    pub.addVideoAlias(2n);
+    pub.addVideoAlias(5n);
+    expect(pub.sendingStreamIds('video')).toEqual([]);
+    pub.publishVideo(chunk(0), kf());
+    await settle();
+    const first = conn.opened.map((o) => o.streamId);
+    expect(pub.sendingStreamIds('video')).toEqual(first);
+    pub.publishVideo(chunk(1), kf());
+    await settle();
+    expect(pub.sendingStreamIds('video')).toEqual(conn.opened.map((o) => o.streamId));
+    await conn.releaseCloses();
+    expect(pub.sendingStreamIds('video')).toEqual(conn.opened.slice(first.length).map((o) => o.streamId));
+    expect(pub.sendingStreamIds('audio')).toEqual([]);
+  });
+
   it('counts the video groups it sent and the frames it chose not to send', async () => {
     const conn = recordingConnection({ holdSends: true });
     const pub = makePublisher(conn, { videoQueueMax: 3 });

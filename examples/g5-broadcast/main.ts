@@ -28,6 +28,7 @@ import {
   broadcasterRequest,
 } from './analytics.js';
 import type { AnalyticsOptions, SessionEnd } from './analytics.js';
+import type { SendStreamTotals } from '@openmoq/webtransport';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
 import type { MediaPublisher, MediaPublisherOptions } from './media-publisher.js';
 import { UploadBitrate } from './upload-bitrate.js';
@@ -679,6 +680,9 @@ let currentPublisher: MediaPublisher | null = null;
 /** The bitrate the upload carries; kept across reconnects of one broadcast. */
 let uploadBitrate: UploadBitrate | null = null;
 let currentConnection: MoqtConnection | null = null;
+/** Each track's unclosed send streams, from their own stats; null when the browser does not offer them. */
+let uploadStreams: Record<'video' | 'audio', SendStreamTotals | null> = { video: null, audio: null };
+
 let currentTransport: { close(): void } | null = null;
 let currentSession: BroadcastSession | null = null;
 /** The PUBLISH_NAMESPACE awaiting or holding the relay's reply, and its badge. */
@@ -794,6 +798,8 @@ const CELL_TIPS: Record<string, string> = {
   'objects a/v': 'Objects sent, audio/video.',
   'keyframes': 'Keyframes sent, one per group. Small: made on a new-group request.',
   'queue a/v': 'Chunks waiting to send, audio/video. Small: queue limit.',
+  'unsent a/v': 'Bytes written to the streams that the browser has not sent yet, audio/video: the upload backlog.',
+  'in flight a/v': 'Bytes sent and not yet acknowledged by the relay, audio/video.',
   'uptime': 'Time since going live.',
 };
 
@@ -875,6 +881,10 @@ function renderMetrics(): void {
   const q = p?.queueLimits ?? { video: 0, audio: 0 };
   const qv = p?.videoQueueDepth ?? 0, qa = p?.audioQueueDepth ?? 0;
   const backlog = qv > q.video / 2 || qa > q.audio / 2;
+  const kb = (s: SendStreamTotals | null, of: (s: SendStreamTotals) => number) => (s ? (of(s) / 1024).toFixed(0) : '—');
+  const streamsKnown = uploadStreams.video !== null || uploadStreams.audio !== null;
+  const unsent = (s: SendStreamTotals) => s.bytesWritten - s.bytesSent;
+  const inFlight = (s: SendStreamTotals) => s.bytesSent - s.bytesAcknowledged;
 
   // Measurements only; relay, namespace and draft are on the title line.
   diagGrid.innerHTML = [
@@ -888,6 +898,10 @@ function renderMetrics(): void {
     // Frames waiting for the wire, against the depth where shedding starts.
     cell('queue a/v', p ? `${qa}/${qv}${u(`max ${q.audio}/${q.video}`)}` : '—',
       backlog ? 'fault' : p ? 'num' : 'idle'),
+    ...(streamsKnown ? [
+      cell('unsent a/v', `${kb(uploadStreams.audio, unsent)}/${kb(uploadStreams.video, unsent)}${u('KB')}`, 'num'),
+      cell('in flight a/v', `${kb(uploadStreams.audio, inFlight)}/${kb(uploadStreams.video, inFlight)}${u('KB')}`, 'num'),
+    ] : []),
     cell('uptime', up, liveSinceMs === null ? 'idle' : 'num'),
   ].join('');
   renderStatusBadges();
@@ -911,7 +925,23 @@ async function renderTransport(): Promise<void> {
   ].join('');
 }
 
+/** Read each track's send stream stats, for the metrics strip and the reports. */
+async function pollUploadStreams(): Promise<void> {
+  const p = currentPublisher;
+  const conn = currentConnection;
+  if (!p || !conn) {
+    uploadStreams = { video: null, audio: null };
+    return;
+  }
+  const [video, audio] = await Promise.all([
+    conn.getSendStreamStats(p.sendingStreamIds('video')),
+    conn.getSendStreamStats(p.sendingStreamIds('audio')),
+  ]);
+  uploadStreams = { video, audio };
+}
+
 setInterval(() => {
+  void pollUploadStreams();
   renderMetrics();
   renderStatusStats();
   void renderTransport();
@@ -1770,6 +1800,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
                   videoFrames: p.frameCount, keyframes: p.keyframeCount, videoBytes: p.videoByteCount,
                   audioChunks: p.audioChunkCount, audioBytes: p.audioByteCount,
                   videoGroups: p.videoGroupCount, audioGroups: p.audioGroupCount,
+                  videoUpload: uploadStreams.video, audioUpload: uploadStreams.audio,
                   videoDropped: p.videoDropCount, audioDropped: p.audioDropCount,
                 },
                 video: {

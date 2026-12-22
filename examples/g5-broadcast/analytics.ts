@@ -7,6 +7,7 @@ import {
   metricSet, newReporterId, bitrateSince, sessionSet, transportSet, LostPackets, RequestTally,
 } from '@openmoq/player';
 import type { AnalyticsLog, AnalyticsRequest, FlatTransportStats, MetricSet } from '@openmoq/player';
+import type { SendStreamTotals } from '@openmoq/webtransport';
 
 export const ANALYTICS_TRACK_NAME = 'analytics';
 export const ANALYTICS_INTERVAL_MS = 2000;
@@ -119,7 +120,19 @@ export interface BroadcastCounters {
   readonly audioGroups?: number | undefined;
   readonly videoDropped?: number | undefined;
   readonly audioDropped?: number | undefined;
+  /** The track's unclosed send streams, from their own stats. */
+  readonly videoUpload?: SendStreamTotals | null | undefined;
+  readonly audioUpload?: SendStreamTotals | null | undefined;
 }
+
+/** Extension members: bytes of a track written and not yet sent, and sent and not yet acknowledged. */
+export const EXT_BYTES_UNSENT = 'org.openmoq.playa.bytesUnsent';
+export const EXT_BYTES_IN_FLIGHT = 'org.openmoq.playa.bytesInFlight';
+
+const uploadMembers = (s: SendStreamTotals | null | undefined): Record<string, number> => (s ? {
+  [EXT_BYTES_UNSENT]: s.bytesWritten - s.bytesSent,
+  [EXT_BYTES_IN_FLIGHT]: s.bytesSent - s.bytesAcknowledged,
+} : {});
 
 /** A MoQT location as the broadcaster holds it. */
 export interface TrackLocation {
@@ -203,6 +216,7 @@ export class BroadcastMetrics {
         namespace, trackName: 'video', sessionId, deliveryMode: 'subgroup', priority: s.video.priority,
         objectsSent: c.videoFrames, bytesSent: c.videoBytes, groupsSent: c.videoGroups, objectsDropped: c.videoDropped,
         subscriptions: s.video.subscriptions, largestLocation: location(s.video.largest),
+        ...uploadMembers(c.videoUpload),
       }));
       sets.push(metricSet('media-source', `media-source:${n}:video`, s.now, {
         trackId: `outbound-track:${n}:video`, kind: 'video', codec: s.video.codec,
@@ -218,6 +232,7 @@ export class BroadcastMetrics {
           namespace, trackName: 'audio', sessionId, deliveryMode: s.audio.deliveryMode, priority: s.audio.priority,
           objectsSent: c.audioChunks, bytesSent: c.audioBytes, groupsSent: c.audioGroups, objectsDropped: c.audioDropped,
           subscriptions: s.audio.subscriptions, largestLocation: location(s.audio.largest),
+          ...uploadMembers(c.audioUpload),
         }));
         sets.push(metricSet('media-source', `media-source:${n}:audio`, s.now, {
           trackId: `outbound-track:${n}:audio`, kind: 'audio', codec: s.audio.codec,
