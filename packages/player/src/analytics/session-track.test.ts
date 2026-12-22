@@ -191,6 +191,29 @@ describe('SessionAnalytics', () => {
     await track.stop();
   });
 
+  it('tells onReporting only when reporting starts, changes interval or stops', async () => {
+    vi.useFakeTimers();
+    const { conn, deliver } = fakeConn();
+    const reporting: Array<number | null> = [];
+    const track = new SessionAnalytics(conn, {
+      collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 9n,
+      onReporting: (ms) => reporting.push(ms),
+    });
+    await track.readServerTrack();
+    track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
+    await vi.advanceTimersByTimeAsync(0);
+    track.setOwnRequest({ metricSets: ['transport'] });
+    track.setOwnRequest(null);
+    deliver({ version: 'draft-00', reporter: { id: 'r' }, generatedAt: 1, sets: [], reportRequest: { reportInterval: 2000 } });
+    deliver({ version: 'draft-00', reporter: { id: 'r' }, generatedAt: 2, sets: [], reportRequest: { reportInterval: 5000 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reporting).toEqual([2000, 5000]);
+    // The served track ends; the server's request still asks, so the client publishes its own.
+    track.onSubscribeClosed(3n);
+    expect(reporting).toEqual([2000, 5000, null, 5000]);
+    await track.stop();
+  });
+
   it('does not publish again on a session whose server refused its PUBLISH', async () => {
     vi.useFakeTimers();
     const { conn } = fakeConn();
