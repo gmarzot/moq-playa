@@ -415,6 +415,14 @@ export interface StreamStatsTotals {
   readonly bytesAcknowledged: number;
 }
 
+/** Totals over some of a connection's send streams, from their own stats. */
+export interface SendStreamTotals {
+  readonly streams: number;
+  readonly bytesWritten: number;
+  readonly bytesSent: number;
+  readonly bytesAcknowledged: number;
+}
+
 /** WebTransport attributes of a connection. */
 export interface TransportInfo {
   readonly protocol?: string;
@@ -485,6 +493,25 @@ export class MoqtConnection {
       totals.bytesAcknowledged += n(s['bytesAcknowledged']);
     }
     return totals.receiveStreams + totals.sendStreams > 0 ? totals : null;
+  }
+
+  /** Totals of the given send streams' own stats; null when none of them is registered or offers stats. */
+  async getSendStreamStats(streamIds: readonly bigint[]): Promise<SendStreamTotals | null> {
+    const stats = await Promise.all(streamIds.map(async (id) => {
+      const source = this.outgoingStreams.get(id)?.source as { getStats?: () => Promise<Record<string, unknown>> } | undefined;
+      if (typeof source?.getStats !== 'function') return null;
+      try { return await source.getStats(); } catch { return null; }
+    }));
+    const n = (v: unknown): number => (typeof v === 'number' ? v : typeof v === 'bigint' ? Number(v) : 0);
+    const totals = { streams: 0, bytesWritten: 0, bytesSent: 0, bytesAcknowledged: 0 };
+    for (const s of stats) {
+      if (!s) continue;
+      totals.streams++;
+      totals.bytesWritten += n(s['bytesWritten']);
+      totals.bytesSent += n(s['bytesSent']);
+      totals.bytesAcknowledged += n(s['bytesAcknowledged']);
+    }
+    return totals.streams > 0 ? totals : null;
   }
 
   /** Attributes of the connection that need no getStats(); each absent when the transport does not offer it. */

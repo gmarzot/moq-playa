@@ -37,4 +37,15 @@ describe('MoqtConnection stream stats', () => {
     (conn as unknown as { transport: unknown }).transport = { protocol: '', datagrams: {} };
     expect(conn.transportInfo).toEqual({});
   });
+
+  it('totals the given send streams only, and is null when none of them offers stats', async () => {
+    const conn = new MoqtConnection(18);
+    const outgoing = (conn as unknown as { outgoingStreams: Map<bigint, { source?: unknown }> }).outgoingStreams;
+    outgoing.set(1n, { source: withStats({ bytesWritten: 900, bytesSent: 500, bytesAcknowledged: 200 }) });
+    outgoing.set(2n, { source: withStats({ bytesWritten: 100, bytesSent: 100, bytesAcknowledged: 100 }) });
+    outgoing.set(3n, { source: withStats({ bytesWritten: 7, bytesSent: 7, bytesAcknowledged: 7 }) });
+    expect(await conn.getSendStreamStats([1n, 2n, 9n])).toEqual({ streams: 2, bytesWritten: 1000, bytesSent: 600, bytesAcknowledged: 300 });
+    expect(await conn.getSendStreamStats([9n])).toBeNull();
+    expect(await conn.getSendStreamStats([])).toBeNull();
+  });
 });

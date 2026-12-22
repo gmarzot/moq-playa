@@ -401,6 +401,7 @@ export class MediaPublisher {
 
   /** Every subgroup close ever initiated — drain() waits for all of them. */
   private readonly pendingCloses = new Set<Promise<void>>();
+  private readonly sendingStreams = { video: new Set<bigint>(), audio: new Set<bigint>() };
 
   constructor(connection: MediaPublishConnection, options: MediaPublisherOptions) {
     // Validate before any state exists: a NaN/Infinity bound would silently
@@ -491,6 +492,9 @@ export class MediaPublisher {
 
   /** The aliases a track is served on, for the UI and tests. */
   aliasesOf(track: 'video' | 'audio'): bigint[] { return [...this.outlets[track].keys()]; }
+
+  /** The streams of `track` not yet closed, those still finishing included. */
+  sendingStreamIds(track: 'video' | 'audio'): bigint[] { return [...this.sendingStreams[track]]; }
 
   /**
    * The relay changed one subscription's Forward State (§5.1). With none left
@@ -674,6 +678,7 @@ export class MediaPublisher {
       try {
         const streamId = await this.connection.openSubgroup(
           this.wrapInt(alias), this.wrapInt(groupId), this.wrapInt(0n), this.subgroupOptions(priority));
+        this.sendingStreams[track].add(streamId);
         if (outlets.get(alias) === outlet && outlet.streamId === null) outlet.streamId = streamId;
         else this.trackClose(streamId);
       } catch (err) {
@@ -828,6 +833,7 @@ export class MediaPublisher {
         const sid = outlet.streamId;
         outlet.streamId = null;
         try { await this.connection.closeSubgroup(sid); } catch { /* already closed */ }
+        this.sendingStreams[track].delete(sid);
       }
     }
     this.audioGroupOpen = false;
@@ -852,7 +858,11 @@ export class MediaPublisher {
   private trackClose(streamId: bigint): Promise<void> {
     const close = this.connection.closeSubgroup(streamId).then(() => {}, () => {});
     this.pendingCloses.add(close);
-    void close.then(() => this.pendingCloses.delete(close));
+    void close.then(() => {
+      this.pendingCloses.delete(close);
+      this.sendingStreams.video.delete(streamId);
+      this.sendingStreams.audio.delete(streamId);
+    });
     return close;
   }
 
@@ -1254,6 +1264,7 @@ export class MediaPublisher {
         } else {
           const streamId = await this.connection.openSubgroup(
             this.wrapInt(alias), this.wrapInt(groupId), this.wrapInt(0n), this.subgroupOptions(AUDIO_PRIORITY));
+          this.sendingStreams.audio.add(streamId);
           try {
             await this.connection.sendObject(streamId, this.wrapInt(0n), payload, extensions);
           } catch (err) {
