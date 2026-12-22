@@ -33,6 +33,8 @@ export { transportSet, sessionSet, LostPackets } from './transport-sets.js';
 export { EnvironmentMonitor } from './environment.js';
 export type { EnvironmentScope } from './environment.js';
 export { Histogram, RenderIntervals } from './histogram.js';
+export { RequestTally } from './requests.js';
+export type { RequestKind, RequestDirection } from './requests.js';
 export type { HistogramSnapshot } from './histogram.js';
 export { sameHostCollector, tokenBytes, collectorTokens } from './collector.js';
 export type { FlatTransportStats, SessionSetInput } from './transport-sets.js';

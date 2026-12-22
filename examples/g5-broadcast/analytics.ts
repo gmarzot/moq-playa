@@ -4,10 +4,9 @@
  */
 import {
   ANALYTICS_JSON_MIME_TYPE, ANALYTICS_PACKAGING, ANALYTICS_ROLE, REPORTER_ID_PLACEHOLDER,
-  metricSet, newReporterId, bitrateSince, sessionSet, transportSet, LostPackets,
+  metricSet, newReporterId, bitrateSince, sessionSet, transportSet, LostPackets, RequestTally,
 } from '@openmoq/player';
 import type { AnalyticsLog, AnalyticsRequest, FlatTransportStats, MetricSet } from '@openmoq/player';
-import type { IncomingRequestKind, RequestLog } from './broadcast-session.js';
 
 export const ANALYTICS_TRACK_NAME = 'analytics';
 export const ANALYTICS_INTERVAL_MS = 2000;
@@ -119,111 +118,6 @@ export interface BroadcastCounters {
   readonly audioGroups?: number | undefined;
   readonly videoDropped?: number | undefined;
   readonly audioDropped?: number | undefined;
-}
-
-type RequestKind = IncomingRequestKind | 'subscribe-namespace' | 'publish' | 'publish-namespace';
-type Direction = 'incoming' | 'outgoing';
-
-/** Upper bounds (s) of the response-time histogram. */
-const RESPONSE_TIME_BOUNDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5] as const;
-
-interface RequestCounts {
-  readonly kind: RequestKind;
-  readonly direction: Direction;
-  count: number;
-  succeeded: number;
-  failed: number;
-  /** Start times (ms) of requests not yet answered, by request ID. */
-  readonly pending: Map<bigint, number>;
-  /** Start times (ms) of requests sent before their ID was known. */
-  readonly unnamed: number[];
-  readonly times: { count: number; sum: number; min: number; max: number; counts: number[] };
-  readonly errorCodes: Map<number, number>;
-}
-
-/** One session's requests, per kind and direction: the `requests` metric sets. */
-export class RequestTally implements RequestLog {
-  private readonly byKey = new Map<string, RequestCounts>();
-
-  constructor(private readonly nowMs: () => number = () => performance.now()) {}
-
-  received(kind: RequestKind, requestId: bigint): void {
-    this.open(kind, 'incoming', requestId);
-  }
-
-  answered(kind: RequestKind, requestId: bigint, errorCode?: bigint): void {
-    this.close(kind, 'incoming', requestId, errorCode);
-  }
-
-  /** `requestId` may be unknown when the request goes out; its response then closes the oldest such request. */
-  sent(kind: RequestKind, requestId?: bigint): void {
-    this.open(kind, 'outgoing', requestId);
-  }
-
-  responded(kind: RequestKind, requestId: bigint, errorCode?: bigint): void {
-    this.close(kind, 'outgoing', requestId, errorCode);
-  }
-
-  sets(session: number, now: number): MetricSet[] {
-    return [...this.byKey.values()].map((c) => metricSet('requests', `requests:${session}:${c.kind}:${c.direction}`, now, {
-      kind: c.kind,
-      direction: c.direction,
-      sessionId: `session:${session}`,
-      count: c.count,
-      succeeded: c.succeeded,
-      failed: c.failed,
-      active: c.pending.size + c.unnamed.length,
-      responseTime: c.times.count > 0
-        ? { count: c.times.count, sum: c.times.sum, min: c.times.min, max: c.times.max, bounds: RESPONSE_TIME_BOUNDS, counts: [...c.times.counts] }
-        : undefined,
-      errorCodes: c.errorCodes.size > 0 ? [...c.errorCodes].sort(([a], [b]) => a - b) : undefined,
-    }));
-  }
-
-  private counts(kind: RequestKind, direction: Direction): RequestCounts {
-    const key = `${kind}:${direction}`;
-    let c = this.byKey.get(key);
-    if (!c) {
-      c = {
-        kind, direction, count: 0, succeeded: 0, failed: 0, pending: new Map(), unnamed: [],
-        times: { count: 0, sum: 0, min: Infinity, max: -Infinity, counts: new Array<number>(RESPONSE_TIME_BOUNDS.length + 1).fill(0) },
-        errorCodes: new Map(),
-      };
-      this.byKey.set(key, c);
-    }
-    return c;
-  }
-
-  private open(kind: RequestKind, direction: Direction, requestId: bigint | undefined): void {
-    const c = this.counts(kind, direction);
-    c.count++;
-    if (requestId === undefined) c.unnamed.push(this.nowMs());
-    else c.pending.set(requestId, this.nowMs());
-  }
-
-  private close(kind: RequestKind, direction: Direction, requestId: bigint, errorCode: bigint | undefined): void {
-    const c = this.counts(kind, direction);
-    const startMs = c.pending.get(requestId) ?? c.unnamed.shift();
-    if (c.pending.delete(requestId) || startMs !== undefined) {
-      const sec = (this.nowMs() - startMs!) / 1000;
-      const i = RESPONSE_TIME_BOUNDS.findIndex((b) => sec <= b);
-      c.times.counts[i === -1 ? RESPONSE_TIME_BOUNDS.length : i]!++;
-      c.times.count++;
-      c.times.sum += sec;
-      c.times.min = Math.min(c.times.min, sec);
-      c.times.max = Math.max(c.times.max, sec);
-    } else {
-      // Answered without being seen: count it, with no response time.
-      c.count++;
-    }
-    if (errorCode === undefined) {
-      c.succeeded++;
-    } else {
-      c.failed++;
-      const code = Number(errorCode);
-      c.errorCodes.set(code, (c.errorCodes.get(code) ?? 0) + 1);
-    }
-  }
 }
 
 /** A MoQT location as the broadcaster holds it. */
