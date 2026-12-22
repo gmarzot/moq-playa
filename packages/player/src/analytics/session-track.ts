@@ -128,6 +128,8 @@ export class SessionAnalytics {
   /** The client's track: served on the server's SUBSCRIBE, or published on the session. */
   private out: { readonly mode: 'served' | 'published'; readonly publisher: AnalyticsTrackPublisher } | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  /** The interval last passed to onReporting; null when not reporting. */
+  private reportingMs: number | null = null;
   private sequence = 0;
   private stopped = false;
 
@@ -334,7 +336,7 @@ export class SessionAnalytics {
     if (refused) this.publishRefused = true;
     this.out = null;
     this.clearTimer();
-    this.opts.onReporting?.(null);
+    this.noteReporting(null);
     this.reconcile();
   }
 
@@ -345,6 +347,13 @@ export class SessionAnalytics {
       ? this.serverRequestInEffect?.intervalMs ?? DEFAULT_SESSION_REPORT_INTERVAL_MS
       : OWN_REQUEST_REFRESH_MS;
     this.timer = setInterval(() => { void this.tick(); }, intervalMs);
+    this.noteReporting(intervalMs);
+  }
+
+  /** Tell onReporting only when reporting starts, stops or changes interval. */
+  private noteReporting(intervalMs: number | null): void {
+    if (intervalMs === this.reportingMs) return;
+    this.reportingMs = intervalMs;
     this.opts.onReporting?.(intervalMs);
   }
 
