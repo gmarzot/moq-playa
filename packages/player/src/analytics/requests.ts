@@ -56,6 +56,13 @@ export class RequestTally {
     this.close(kind, 'outgoing', requestId, errorCode);
   }
 
+  /** A request known only by its outcome: no ID and no response time. `failed` with no code adds none to `errorCodes`. */
+  outcome(kind: RequestKind, direction: RequestDirection, result: 'succeeded' | 'failed'): void {
+    const c = this.counts(kind, direction);
+    c.count++;
+    c[result]++;
+  }
+
   /** A response to an outgoing request of any kind, by its ID; false when no such request is pending. */
   responseTo(requestId: bigint, errorCode?: bigint): boolean {
     for (const c of this.byKey.values()) {

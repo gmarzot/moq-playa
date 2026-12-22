@@ -36,7 +36,7 @@ const catalog = (publishTracks?: unknown[]) => ({
 interface Received { publishes: IncomingPublish[]; objects: MoqtObject[]; aliases: Map<string, bigint> }
 
 /** The server publishes the catalog and accepts any PUBLISH, recording its objects. */
-function wireServer(server: MoqtConnection, doc: unknown, opts: { pausePublish?: boolean } = {}): Received {
+function wireServer(server: MoqtConnection, doc: unknown, opts: { pausePublish?: boolean; publishOkDelayMs?: number } = {}): Received {
     const received: Received = { publishes: [], objects: [], aliases: new Map() };
     let nextAlias = 41n;
     server.onSubscribe = (requestId, _ns, trackName) => {
@@ -64,8 +64,10 @@ function wireServer(server: MoqtConnection, doc: unknown, opts: { pausePublish?:
     server.onPublish = (publish) => {
         received.publishes.push(publish);
         publish.onObject = (obj) => { received.objects.push(obj); };
-        void server.acceptSubscribe(publish.requestId, publish.trackAlias,
+        const accept = () => void server.acceptSubscribe(publish.requestId, publish.trackAlias,
             opts.pausePublish ? { parameters: new Map([[0x10n, [0n]]]) as never } : undefined);
+        if (opts.publishOkDelayMs) setTimeout(accept, opts.publishOkDelayMs);
+        else accept();
     };
     return received;
 }
@@ -235,6 +237,24 @@ describe('player analytics over the d18 loopback', () => {
         expect((video['responseTime'] as { count: number }).count).toBe(1);
         expect(report.sets.find((s) => s.type === 'session')).toMatchObject({ goawayCount: 0 });
         expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
+    it('counts the analytics PUBLISH once when the relay answers after its request ID is known', async () => {
+        const { client, server } = await connectedPair(18);
+        const received = wireServer(server as unknown as MoqtConnection, catalog([{ ...ANALYTICS_ENTRY, metricSets: ['requests'] }]),
+            { publishOkDelayMs: 300 });
+        const player = new MoqtPlayer({
+            url: 'https://unused.example/moq', namespace: 'live/broadcast', connection: client as unknown as MoqtConnection,
+            createTransport: async () => ({}) as never, draftVersion: 18, analytics: true,
+        });
+        await player.load();
+        const publish = () => reportsOf(received.objects).flatMap((r) => r.sets).filter((s) => s.id === 'requests:1:publish:outgoing');
+        await waitFor(() => publish().length >= 3, 4000);
+        expect(publish().at(-1)).toMatchObject({ count: 1, succeeded: 1, failed: 0, active: 0 });
+        const time = publish().at(-1)!['responseTime'] as { count: number; min: number };
+        expect(time.count).toBe(1);
+        expect(time.min).toBeGreaterThanOrEqual(0.25);
         await player.destroy();
     });
 

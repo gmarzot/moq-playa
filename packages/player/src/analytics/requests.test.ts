@@ -56,4 +56,13 @@ describe('RequestTally', () => {
     expect(sets.find((s) => s.id === 'requests:1:fetch:outgoing')).toMatchObject({ count: 1, succeeded: 1, active: 0 });
     expect(sets.find((s) => s.id === 'requests:1:subscribe:outgoing')).toMatchObject({ count: 1, failed: 1, errorCodes: [[16, 1]] });
   });
+
+  it('counts a request known only by its outcome', () => {
+    const r = new RequestTally(() => 0);
+    r.outcome('subscribe', 'outgoing', 'failed');
+    r.outcome('subscribe', 'outgoing', 'succeeded');
+    expect(r.sets(1, 0)[0]).toMatchObject({ count: 2, succeeded: 1, failed: 1, active: 0 });
+    expect(r.sets(1, 0)[0]).not.toHaveProperty('errorCodes');
+    expect(r.sets(1, 0)[0]).not.toHaveProperty('responseTime');
+  });
 });

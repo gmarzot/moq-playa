@@ -6687,30 +6687,31 @@ export class MoqtPlayer {
     } as unknown as O;
   }
 
-  /** A response to one of the player's requests, or the end of one of its subscriptions. */
-  private noteResponse(msg: ControlMessage, conn: MoqtConnection): void {
-    if (!('requestId' in msg)) return;
+  /**
+   * A response to one of the player's requests, or the end of one of its subscriptions. True when it answered a
+   * request counted by its ID.
+   */
+  private noteResponse(msg: ControlMessage, conn: MoqtConnection): boolean {
+    if (!('requestId' in msg)) return false;
     const requestId = BigInt((msg as { requestId: bigint | number }).requestId);
     switch (msg.type) {
       case 'SUBSCRIBE_OK':
         this.subscriptionRecords.established(this.sessionNumber(conn), requestId,
           'trackAlias' in msg ? BigInt((msg as { trackAlias: bigint | number }).trackAlias) : undefined);
-        this.requestsFor(conn).responseTo(requestId);
-        break;
+        return this.requestsFor(conn).responseTo(requestId);
       case 'FETCH_OK':
       case 'REQUEST_OK':
       case 'PUBLISH_OK':
       case 'PUBLISH_NAMESPACE_OK':
-        this.requestsFor(conn).responseTo(requestId);
-        break;
+        return this.requestsFor(conn).responseTo(requestId);
       case 'REQUEST_ERROR':
       case 'PUBLISH_ERROR':
       case 'PUBLISH_NAMESPACE_ERROR': {
         const m = msg as { errorCode?: bigint | number; errorReason?: string };
         const code = BigInt(m.errorCode ?? 0);
-        this.requestsFor(conn).responseTo(requestId, code);
+        const counted = this.requestsFor(conn).responseTo(requestId, code);
         this.endSubscription(conn, requestId, { state: 'error', errorCode: code, reason: m.errorReason });
-        break;
+        return counted;
       }
       case 'PUBLISH_DONE': {
         const m = msg as { statusCode: bigint | number; errorReason?: string };
@@ -6719,8 +6720,10 @@ export class MoqtPlayer {
         this.endSubscription(conn, requestId, {
           state: reason === 'ended' || reason === 'going-away' ? 'done' : 'error', errorCode: code, reason: m.errorReason,
         });
-        break;
+        return false;
       }
+      default:
+        return false;
     }
   }
 
@@ -9578,7 +9581,9 @@ export class MoqtPlayer {
   /** Read the relay's `.session/analytics` on a session that just became current. */
   private startSessionAnalytics(conn: MoqtConnection): void {
     if (!this.sessionAnalyticsOn() || !isRequestStreamDraft(conn.draftVersion)) return;
-    void this.sessionTrackFor(conn).readServerTrack();
+    void this.sessionTrackFor(conn).readServerTrack().then((subscribed) => {
+      if (subscribed !== null) this.requestsFor(conn).outcome('subscribe', 'outgoing', subscribed ? 'succeeded' : 'failed');
+    });
   }
 
   /** The `.session/analytics` of `conn`, made on first use. */
@@ -9833,7 +9838,7 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-transport-16 §9.8 (REQUEST_ERROR)
    */
   private handleControlMessage(msg: ControlMessage, conn: MoqtConnection): void {
-    this.noteResponse(msg, conn);
+    const counted = this.noteResponse(msg, conn);
     // Ignore control messages from a SUPERSEDED session. After a migration
     // `this.connection`, `activeSubscriptions`, `pendingMediaSubs`, the track
     // registrations, and the catalog alias all belong to the NEW session; a
@@ -9846,15 +9851,12 @@ export class MoqtPlayer {
       return;
     }
     if (this.analytics?.onControlMessage(msg)) {
-      this.noteClaimedResponse('publish', msg, conn);
+      if (!counted) this.noteClaimedResponse('publish', msg, conn);
       return;
     }
-    if (this.sessionTracks.get(conn)?.track.onControlMessage(msg)) {
-      this.noteClaimedResponse('subscribe', msg, conn);
-      return;
-    }
+    if (this.sessionTracks.get(conn)?.track.onControlMessage(msg)) return;
     if (this.follower.onResponse(msg)) {
-      this.noteClaimedResponse('subscribe-namespace', msg, conn);
+      if (!counted) this.noteClaimedResponse('subscribe-namespace', msg, conn);
       return;
     }
     if ((msg.type === 'SUBSCRIBE_OK' || msg.type === 'REQUEST_ERROR') && 'requestId' in msg) {
