@@ -488,6 +488,20 @@
     .adv > summary:hover { color: var(--text-muted-hover); }
     .adv[open] > summary { color: var(--text-muted-hover); }
     .adv .diag-grid { padding: 6px 0 2px; }
+    /* Transport metrics: the playback metrics' columns; a section heading takes a row of its own. */
+    #adv-panel { container-type: inline-size; }
+    #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; }
+    @container (min-width: 350px) { #adv-grid { grid-template-columns: repeat(3, auto); } }
+    @container (min-width: 450px) { #adv-grid { grid-template-columns: repeat(4, auto); } }
+    @container (min-width: 680px) { #adv-grid { grid-template-columns: repeat(6, auto); } }
+    @container (min-width: 1180px) { #adv-grid { grid-template-columns: repeat(12, auto); } }
+    #adv-grid .sec {
+      grid-column: 1 / -1; color: var(--text-muted); font-size: .68rem;
+      text-transform: uppercase; letter-spacing: .06em;
+      border-bottom: 1px dotted var(--chart-rule); padding-bottom: 2px;
+    }
+    #adv-grid .sec:not(:first-child) { margin-top: 4px; }
+    #adv-grid .row-start { grid-column-start: 1; }
     /* Each chart carries its explanation in a title tooltip. */
     .chart { cursor: help; }
     .chart .chart-label { border-bottom: 1px dotted var(--chart-rule); padding-bottom: 2px; }
@@ -863,7 +877,7 @@
       <pre id="log"></pre>
     </details>
     <details class="adv" id="adv-panel">
-      <summary>transport (QUIC / WebTransport)</summary>
+      <summary>transport metrics</summary>
       <div class="diag-grid" id="adv-grid"></div>
     </details>
 

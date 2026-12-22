@@ -292,6 +292,34 @@ const CELL_TIPS: Record<string, string> = {
   'stalls': 'Time playback was interrupted.',
 };
 
+/** Tooltips for the Transport Metrics cells. */
+const TRANSPORT_TIPS: Record<string, string> = {
+  'conn stats': 'RTT, loss and rates of this connection from WebTransport getStats(). n/a: this browser does not offer them.',
+  'protocol': 'MoQT version agreed for this WebTransport session.',
+  'congestion': 'Congestion control the browser reports for this connection.',
+  'datagrams': 'Whether this connection can carry datagrams.',
+  'max datagram': 'Largest datagram this connection can send.',
+  'streams in/out': 'WebTransport streams open now: from the relay / to the relay.',
+  'unread': 'Bytes received on open streams and not yet read by the player.',
+  'unacked': 'Bytes sent on open streams and not yet acknowledged.',
+  'rtt smoothed': 'Smoothed round-trip time.',
+  'rtt min': 'Lowest round-trip time seen.',
+  'rtt latest': 'Latest round-trip sample.',
+  'rtt var': 'Round-trip time variation.',
+  'pkts lost': 'Packets declared lost on this connection.',
+  'pkts rx/tx': 'Packets received / sent.',
+  'bytes rx': 'Bytes received on this connection.',
+  'bytes tx': 'Bytes sent on this connection.',
+  'goodput': 'Received rate on the wire, all streams and MoQT overhead included.',
+  'cwnd': 'Congestion window for this connection.',
+  'in flight': 'Bytes sent and not yet acknowledged.',
+  'send rate': 'Estimated rate the sender can send at.',
+  'streams made': 'WebTransport streams created: from the relay / to the relay.',
+  'session': 'Session state.',
+  'audio repair': 'FETCH requests to recover lost audio: sent / filled / failed.',
+  'repair fill': 'Time to fill a repair FETCH: p50 / max.',
+};
+
 function log(msg: string): void {
   const ts = new Date().toLocaleTimeString('en-US', {
     hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3,
@@ -2025,95 +2053,114 @@ async function main(): Promise<void> {
     }
   }
 
-  // ── Transport panel (QUIC/WebTransport) ───────────────────────────
-  // Polled only while the panel is open. Chrome reports these on the
-  // WebTransport object; native QUIC adapters and other browsers may not,
-  // in which case the panel says so rather than showing zeros.
+  // ── Transport Metrics panel ───────────────────────────────────────
+  // Polled only while the panel is open. Cells match the playback metrics:
+  // green measures, amber marks a counter that should stay at zero, grey is n/a.
   let prevWtBytes = 0;
   let prevWtAtMs = 0;
-  const advCell = (label: string, v: string) =>
-    `<div class="cell">${label}:<b>${v}</b></div>`;
-  /** A heading on a row of its own: who measured the cells after it. */
-  const advHead = (label: string) => `<div class="cell" style="flex-basis:100%;opacity:.75">${label}</div>`;
   /** Text from a peer, safe inside the panel's markup. */
   const esc = (text: unknown): string => String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-  const kbText = (v: number | undefined) => (v !== undefined ? `${(v / 1024).toFixed(0)} KB` : '—');
+  const unit = (text: string, tone = '') => `<span class="u${tone ? ` ${tone}` : ''}">${text}</span>`;
+  const tcell = (label: string, v: string, units = '', tone = '', tip = TRANSPORT_TIPS[label]) =>
+    `<div class="cell"${tip ? ` title="${esc(tip)}"` : ''}>${label}:<b${tone ? ` class="${tone}"` : ''}>${v}${units}</b></div>`;
+  /** A measured figure with its unit; n/a when absent. */
+  const fig = (label: string, v: number | undefined, digits: number, u: string, scale = 1) =>
+    (v !== undefined ? tcell(label, (v / scale).toFixed(digits), unit(u), 'num') : tcell(label, 'n/a', '', 'na'));
+  /** A counter that should stay at zero: amber once it is not. */
+  const count = (label: string, v: number | undefined) =>
+    (v !== undefined ? tcell(label, String(v), '', v > 0 ? 'fault' : '') : tcell(label, 'n/a', '', 'na'));
+  /** A heading on a row of its own: who measured the cells after it. */
+  const section = (title: string) => `<div class="sec">${title}</div>`;
   /** The server's `.session/analytics` report about this session, from the other end of it. */
   const serverReportCells = (): string => {
     const report = (player as any).engine?.serverSessionReport as ServerSessionReport | null | undefined;
     if (!report) {
       return serverOffersReport === false
-        ? advHead('Server Metrics') + advCell('session report', 'not offered by the server') : '';
+        ? section('Server Metrics') + tcell('session report', 'n/a', '', 'na', 'The server does not offer a report on this session.') : '';
     }
     const who = report.reporter['relay'] === true || report.reporter['role'] === 'relay' ? 'Relay' : 'Server';
     const ageS = Math.max(0, (Date.now() - report.receivedAt) / 1000);
     const num = (set: MetricSet | undefined, k: string): number | undefined =>
       (typeof set?.[k] === 'number' ? set[k] as number : undefined);
-    const msText = (sec: number | undefined) => (sec !== undefined ? `${(sec * 1000).toFixed(1)} ms` : '—');
     const session = report.sets.find((s) => s.type === 'session');
     const transport = report.sets.find((s) => s.type === 'transport' && s.id === session?.['transportId'])
       ?? report.sets.find((s) => s.type === 'transport');
-    const cells = [advHead(`${who} Metrics · ${ageS < 10 ? ageS.toFixed(1) : Math.round(ageS)} s ago`)];
-    if (session?.['state'] !== undefined) cells.push(advCell('session state', esc(session['state'])));
+    const cells = [section(`${who} Metrics · ${ageS < 10 ? ageS.toFixed(1) : Math.round(ageS)} s ago`)];
+    if (session?.['state'] !== undefined) cells.push(tcell('session', esc(session['state'])));
     if (transport) {
-      const rate = num(transport, 'availableBitrate');
-      const sent = num(transport, 'bytesSent');
       cells.push(
-        advCell('rtt smoothed', msText(num(transport, 'smoothedRtt'))),
-        advCell('rtt min', msText(num(transport, 'minRtt'))),
-        advCell('rtt latest', msText(num(transport, 'latestRtt'))),
-        advCell('rtt variation', msText(num(transport, 'rttVar'))),
-        advCell('packets lost', String(num(transport, 'packetsLost') ?? '—')),
-        advCell('bytes tx', sent !== undefined ? `${(sent / 1e6).toFixed(1)} MB` : '—'),
-        advCell('congestion window', kbText(num(transport, 'congestionWindow') ?? num(transport, 'cwnd'))),
-        advCell('bytes in flight', kbText(num(transport, 'bytesInFlight'))),
-        advCell('est send rate', rate !== undefined ? `${(rate / 1e6).toFixed(2)} Mbps` : '—'),
+        fig('rtt smoothed', num(transport, 'smoothedRtt'), 1, 'ms', 1e-3),
+        fig('rtt min', num(transport, 'minRtt'), 1, 'ms', 1e-3),
+        fig('rtt latest', num(transport, 'latestRtt'), 1, 'ms', 1e-3),
+        fig('rtt var', num(transport, 'rttVar'), 1, 'ms', 1e-3),
+        count('pkts lost', num(transport, 'packetsLost')),
+        fig('bytes tx', num(transport, 'bytesSent'), 1, 'MB', 1e6),
+        fig('cwnd', num(transport, 'congestionWindow') ?? num(transport, 'cwnd'), 0, 'KB', 1024),
+        fig('in flight', num(transport, 'bytesInFlight'), 0, 'KB', 1024),
+        fig('send rate', num(transport, 'availableBitrate'), 2, 'Mbps', 1e6),
       );
     }
+    let first = true;
     for (const sub of report.sets.filter((s) => s.type === 'subscription')) {
-      const queued = num(sub, 'queuedObjects');
-      const parts = [
-        String(sub['state'] ?? '—'),
-        ...(sub['paused'] === true || sub['forward'] === false ? ['paused'] : []),
-        ...(num(sub, 'priority') !== undefined ? [`priority ${num(sub, 'priority')}`] : []),
-        ...(queued !== undefined ? [`queue ${queued} / ${kbText(num(sub, 'queuedBytes'))}`] : []),
-        ...(num(sub, 'objectsDropped') !== undefined ? [`dropped ${num(sub, 'objectsDropped')}`] : []),
+      const queuedKb = num(sub, 'queuedBytes');
+      const dropped = num(sub, 'objectsDropped') ?? 0;
+      const paused = sub['paused'] === true || sub['forward'] === false;
+      const state = sub['state'] !== undefined ? String(sub['state']) : undefined;
+      const flags = [
+        ...(state !== undefined && state !== 'active' ? [esc(state)] : []),
+        ...(paused ? ['paused'] : []),
+        ...(dropped > 0 ? [`${dropped} dropped`] : []),
       ];
-      cells.push(advCell(esc(sub['trackName'] ?? sub.id), esc(parts.join(' · '))));
+      const tip = [
+        state ?? 'state not reported',
+        ...(paused ? ['paused'] : []),
+        ...(num(sub, 'priority') !== undefined ? [`priority ${num(sub, 'priority')}`] : []),
+        `queue ${num(sub, 'queuedObjects') ?? '—'} objects / ${queuedKb !== undefined ? (queuedKb / 1024).toFixed(0) : '—'} KB`,
+        `dropped ${dropped}`,
+      ].join(' · ');
+      const cell = tcell(esc(sub['trackName'] ?? sub.id), queuedKb !== undefined ? (queuedKb / 1024).toFixed(0) : '—',
+        unit('KB queued') + (flags.length ? unit(`· ${flags.join(' · ')}`, 'fault') : ''), queuedKb !== undefined ? 'num' : 'na', tip);
+      cells.push(first ? cell.replace('class="cell"', 'class="cell row-start"') : cell);
+      first = false;
     }
     return cells.join('');
   };
   /** What the browser gives without connection stats: the connection's attributes and its open streams' own stats. */
   const browserCells = (info: TransportInfo | undefined, streams: StreamStatsTotals | null | undefined): string => {
     const cells: string[] = [];
-    if (info?.protocol) cells.push(advCell('protocol', esc(info.protocol)));
-    if (info?.congestionControl) cells.push(advCell('congestion control', esc(info.congestionControl)));
-    if (info?.reliability) cells.push(advCell('datagrams', info.reliability === 'supports-unreliable' ? 'supported' : 'not supported'));
-    if (info?.maxDatagramSize !== undefined) cells.push(advCell('max datagram', `${info.maxDatagramSize} B`));
+    if (info?.protocol) cells.push(tcell('protocol', esc(info.protocol)));
+    if (info?.congestionControl) cells.push(tcell('congestion', esc(info.congestionControl)));
+    if (info?.reliability) cells.push(tcell('datagrams', info.reliability === 'supports-unreliable' ? 'yes' : 'no'));
+    if (info?.maxDatagramSize !== undefined) cells.push(fig('max datagram', info.maxDatagramSize, 0, 'B'));
     if (streams) {
       cells.push(
-        advCell('streams open in / out', `${streams.receiveStreams} / ${streams.sendStreams}`),
-        advCell('received, unread', kbText(streams.bytesReceived - streams.bytesRead)),
-        advCell('sent, unacked', kbText(streams.bytesSent - streams.bytesAcknowledged)),
+        tcell('streams in/out', `${streams.receiveStreams}/${streams.sendStreams}`),
+        fig('unread', streams.bytesReceived - streams.bytesRead, 0, 'KB', 1024),
+        fig('unacked', streams.bytesSent - streams.bytesAcknowledged, 0, 'KB', 1024),
       );
     }
     return cells.join('');
+  };
+  /** Audio recovered with FETCH, when this session uses it. */
+  const repairCells = (): string => {
+    const r = repairStats();
+    if (!r) return '';
+    return tcell('audio repair', `${r.fetches}/${r.fetchesFilled}/${r.fetchesFailed}`, '', r.fetchesFailed > 0 ? 'fault' : '')
+      + (r.fillP50Ms === null ? tcell('repair fill', 'n/a', '', 'na')
+        : tcell('repair fill', `${Math.round(r.fillP50Ms)}/${Math.round(r.fillMaxMs!)}`, unit('ms'), 'num'));
   };
   const renderTransport = async (): Promise<void> => {
     if (!advPanel.open) return;
     const conn = (player as any).engine?.connection;
     const [st, streams] = await Promise.all([conn?.getTransportStats?.(), conn?.getStreamStats?.()]);
     const own = browserCells(conn?.transportInfo, streams);
-    const r = repairStats();
-    const repairCell = r ? advCell('audio repair', `${r.fetches} sent · ${r.fetchesFilled} filled · `
-      + `${r.fetchesFailed} failed · fill p50/max ${fmtFillMs(r)}`) : '';
     if (!st) {
-      advGrid.innerHTML = advHead('Browser Metrics') + advCell('connection stats',
-        conn ? 'not offered by this browser' : 'not connected') + own + repairCell + serverReportCells();
+      advGrid.innerHTML = section('Browser Metrics')
+        + tcell('conn stats', 'n/a', '', 'na', conn ? TRANSPORT_TIPS['conn stats'] : 'Not connected.')
+        + own + repairCells() + serverReportCells();
       return;
     }
     const num = (k: string): number | undefined => st[k];
-    const ms = (k: string) => (num(k) != null ? `${num(k)!.toFixed(1)} ms` : '—');
     const lost = num('packetsLost') ?? 0;
     const rcvd = num('packetsReceived') ?? 0;
     const lossPct = rcvd + lost > 0 ? (lost / (rcvd + lost)) * 100 : 0;
@@ -2126,23 +2173,21 @@ async function main(): Promise<void> {
       : 0;
     prevWtBytes = bytes; prevWtAtMs = nowMs;
     const cells = [
-      advCell('rtt smoothed', ms('smoothedRtt')),
-      advCell('rtt min', ms('minRtt')),
-      advCell('rtt variation', ms('rttVariation')),
-      advCell('packets lost', `${lost} (${lossPct.toFixed(2)}%)`),
-      advCell('packets rx / tx', `${rcvd} / ${num('packetsSent') ?? 0}`),
-      advCell('bytes rx', `${(bytes / 1e6).toFixed(1)} MB`),
-      advCell('goodput', `${goodputMbps.toFixed(2)} Mbps`),
-      advCell('est send rate', num('estimatedSendRate') != null
-        ? `${(num('estimatedSendRate')! / 1e6).toFixed(2)} Mbps` : '—'),
-      advCell('streams in / out',
-        `${num('numIncomingStreamsCreated') ?? 0} / ${num('numOutgoingStreamsCreated') ?? 0}`),
+      fig('rtt smoothed', num('smoothedRtt'), 1, 'ms'),
+      fig('rtt min', num('minRtt'), 1, 'ms'),
+      fig('rtt var', num('rttVariation'), 1, 'ms'),
+      tcell('pkts lost', String(lost), unit(`${lossPct.toFixed(2)}%`), lost > 0 ? 'fault' : ''),
+      tcell('pkts rx/tx', `${rcvd}/${num('packetsSent') ?? 0}`),
+      fig('bytes rx', bytes, 1, 'MB', 1e6),
+      fig('goodput', goodputMbps, 2, 'Mbps'),
+      fig('send rate', num('estimatedSendRate'), 2, 'Mbps', 1e6),
+      tcell('streams made', `${num('numIncomingStreamsCreated') ?? 0}/${num('numOutgoingStreamsCreated') ?? 0}`),
     ];
     // Datagram counters only exist once a datagram has moved.
     for (const k of Object.keys(st)) {
-      if (k.startsWith('datagrams.')) cells.push(advCell(k.slice(10), String(st[k])));
+      if (k.startsWith('datagrams.')) cells.push(tcell(esc(k.slice(10)), String(st[k]), '', '', 'WebTransport datagram counter.'));
     }
-    advGrid.innerHTML = advHead('Browser Metrics') + cells.join('') + own + repairCell + serverReportCells();
+    advGrid.innerHTML = section('Browser Metrics') + cells.join('') + own + repairCells() + serverReportCells();
   };
   // An open panel asks the server for its session, transport and subscription figures; a closed one withdraws it.
   advPanel.addEventListener('toggle', () => {
