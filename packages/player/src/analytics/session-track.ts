@@ -99,9 +99,12 @@ export class SessionAnalytics {
   /** The guidance in effect; null before any. */
   get guidance(): Guidance | null { return this.guidanceInEffect; }
 
-  /** SUBSCRIBE to the server's track, once. A refusal ends it; the session goes on. */
-  async readServerTrack(): Promise<void> {
-    if (this.stopped || this.reading || !isRequestStreamDraft(this.conn.draftVersion)) return;
+  /**
+   * SUBSCRIBE to the server's track, once. A refusal ends it; the session goes on. Resolves true when subscribed,
+   * false when refused, null when no SUBSCRIBE was sent.
+   */
+  async readServerTrack(): Promise<boolean | null> {
+    if (this.stopped || this.reading || !isRequestStreamDraft(this.conn.draftVersion)) return null;
     this.reading = true;
     const te = new TextEncoder();
     try {
@@ -111,11 +114,13 @@ export class SessionAnalytics {
       this.serverRequest = sub.requestId;
       if (this.stopped) {
         void sub.unsubscribe().catch(() => {});
-        return;
+        return true;
       }
       this.serverSub = sub;
+      return true;
     } catch {
       if (!this.stopped) this.opts.onServerTrack?.(false);
+      return false;
     }
   }
 

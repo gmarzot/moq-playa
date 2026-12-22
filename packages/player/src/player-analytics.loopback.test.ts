@@ -36,7 +36,7 @@ const catalog = (publishTracks?: unknown[]) => ({
 interface Received { publishes: IncomingPublish[]; objects: MoqtObject[]; aliases: Map<string, bigint> }
 
 /** The server publishes the catalog and accepts any PUBLISH, recording its objects. */
-function wireServer(server: MoqtConnection, doc: unknown, opts: { pausePublish?: boolean } = {}): Received {
+function wireServer(server: MoqtConnection, doc: unknown, opts: { pausePublish?: boolean; publishOkDelayMs?: number } = {}): Received {
     const received: Received = { publishes: [], objects: [], aliases: new Map() };
     let nextAlias = 41n;
     server.onSubscribe = (requestId, _ns, trackName) => {
@@ -64,8 +64,10 @@ function wireServer(server: MoqtConnection, doc: unknown, opts: { pausePublish?:
     server.onPublish = (publish) => {
         received.publishes.push(publish);
         publish.onObject = (obj) => { received.objects.push(obj); };
-        void server.acceptSubscribe(publish.requestId, publish.trackAlias,
+        const accept = () => void server.acceptSubscribe(publish.requestId, publish.trackAlias,
             opts.pausePublish ? { parameters: new Map([[0x10n, [0n]]]) as never } : undefined);
+        if (opts.publishOkDelayMs) setTimeout(accept, opts.publishOkDelayMs);
+        else accept();
     };
     return received;
 }
@@ -204,6 +206,88 @@ describe('player analytics over the d18 loopback', () => {
         await player.destroy();
     });
 
+    it('reports the session\'s requests and subscriptions, with the first object\'s time', async () => {
+        const sets = [...ANALYTICS_ENTRY.metricSets, 'requests', 'subscription'];
+        const { player, received, errors, server } = await startPlayer(catalog([{ ...ANALYTICS_ENTRY, metricSets: sets }]), true, false, locPath());
+        await waitFor(() => received.aliases.has('video'), 3000);
+        const alias = varint(received.aliases.get('video')!);
+        const sid = await server.openSubgroup(alias, varint(1n), varint(0n), { endOfGroup: true, publisherPriority: 1, firstObject: true, hasExtensions: true });
+        for (let o = 0n; o < 3n; o++) {
+            await server.sendObject(sid, varint(o), new Uint8Array(100), encodeLocHeaders({ captureTimestamp: o * 33_333n }, { wireProfile: locWireProfileForDraft(18) }));
+        }
+        await server.closeSubgroup(sid);
+        const ready = (r: MetricReport) => r.sets.some((s) => s.type === 'subscription' && s['trackName'] === 'video' && s['firstObjectTime'] !== undefined)
+            && r.sets.some((s) => s.type === 'requests' && s['kind'] === 'publish' && s['succeeded'] === 1);
+        await waitFor(() => reportsOf(received.objects).some(ready), 3000);
+        const report = reportsOf(received.objects).find(ready)!;
+        const requests = (kind: string) => report.sets.find((s) => s.id === `requests:1:${kind}:outgoing`)!;
+        expect(requests('subscribe')).toMatchObject({ kind: 'subscribe', direction: 'outgoing', sessionId: 'session:1', count: 2, succeeded: 2, failed: 0, active: 0 });
+        expect((requests('subscribe')['responseTime'] as { count: number }).count).toBe(2);
+        expect(requests('fetch')).toMatchObject({ count: 1, succeeded: 1, failed: 0 });
+        expect(requests('publish')).toMatchObject({ count: 1, succeeded: 1, active: 0 });
+        const subs = report.sets.filter((s) => s.type === 'subscription');
+        expect(subs.map((s) => s['trackName']).sort()).toEqual(['catalog', 'video']);
+        const video = subs.find((s) => s['trackName'] === 'video')!;
+        expect(video.id).toBe(`subscription:1:${video['requestId']}`);
+        expect(video).toMatchObject({
+            namespace: ['live', 'broadcast'], sessionId: 'session:1', trackId: 'inbound-track:1:video',
+            state: 'active', paused: false, totalPauseTime: 0, repairRequestCount: 0,
+        });
+        expect(video['firstObjectTime']).toBeGreaterThanOrEqual(0);
+        expect((video['responseTime'] as { count: number }).count).toBe(1);
+        expect(report.sets.find((s) => s.type === 'session')).toMatchObject({ goawayCount: 0 });
+        expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
+    it('counts the analytics PUBLISH once when the relay answers after its request ID is known', async () => {
+        const { client, server } = await connectedPair(18);
+        const received = wireServer(server as unknown as MoqtConnection, catalog([{ ...ANALYTICS_ENTRY, metricSets: ['requests'] }]),
+            { publishOkDelayMs: 300 });
+        const player = new MoqtPlayer({
+            url: 'https://unused.example/moq', namespace: 'live/broadcast', connection: client as unknown as MoqtConnection,
+            createTransport: async () => ({}) as never, draftVersion: 18, analytics: true,
+        });
+        await player.load();
+        const publish = () => reportsOf(received.objects).flatMap((r) => r.sets).filter((s) => s.id === 'requests:1:publish:outgoing');
+        await waitFor(() => publish().length >= 3, 4000);
+        expect(publish().at(-1)).toMatchObject({ count: 1, succeeded: 1, failed: 0, active: 0 });
+        const time = publish().at(-1)!['responseTime'] as { count: number; min: number };
+        expect(time.count).toBe(1);
+        expect(time.min).toBeGreaterThanOrEqual(0.25);
+        await player.destroy();
+    });
+
+    it('sends a moved-from session\'s sets once more with ended, and times each session\'s own setup', async () => {
+        const entry = { ...ANALYTICS_ENTRY, metricSets: ['session', 'requests', 'subscription'] };
+        const relays = [relayEndpoint(0xa1, catalog([entry])), relayEndpoint(0xb2, catalog([entry]))];
+        const dial = relays.map((r) => r.a);
+        const player = new MoqtPlayer({
+            url: 'https://relay.example/moq', namespace: 'live/broadcast', createTransport: async () => dial.shift() as never,
+            createConnection: () => new Connection(18) as unknown as MoqtConnection, draftVersion: 18, analytics: true,
+        });
+        await player.load();
+        await waitFor(() => reportsOf(relays[0]!.received.objects).length >= 1, 3000);
+        await player.migrate(new Connection(18) as unknown as MoqtConnection);
+        const endedSession = (r: MetricReport) => r.sets.some((s) => s.id === 'session:1' && s['ended'] === true);
+        await waitFor(() => reportsOf(relays[1]!.received.objects).some(endedSession), 4000);
+        const after = reportsOf(relays[1]!.received.objects);
+        const final = after.find(endedSession)!;
+        expect(final.sets.find((s) => s.id === 'session:1')).toMatchObject({ state: 'closed', ended: true });
+        const endedSubs = final.sets.filter((s) => s.type === 'subscription' && s['ended'] === true);
+        expect(endedSubs.map((s) => s['trackName']).sort()).toEqual(['catalog', 'video']);
+        expect(endedSubs.every((s) => s['sessionId'] === 'session:1' && s['state'] === 'done')).toBe(true);
+        expect(final.sets.some((s) => s.id.startsWith('requests:1:') && s['ended'] === true)).toBe(true);
+        // Each final set goes out once.
+        expect(after.filter(endedSession)).toHaveLength(1);
+        const session2 = after.flatMap((r) => r.sets).find((s) => s.id === 'session:2')!;
+        expect(session2['startedAt']).toEqual(expect.any(Number));
+        expect(session2['setupTime']).toEqual(expect.any(Number));
+        const session1 = reportsOf(relays[0]!.received.objects)[0]!.sets.find((s) => s.id === 'session:1')!;
+        expect(session1['startedAt']).toBeLessThanOrEqual(session2['startedAt'] as number);
+        await player.destroy();
+    });
+
     it('reports each session\'s ID and set labels, one reporter ID and one sequence across a migration, never the ID in the log', async () => {
         const relays = [relayEndpoint(0xa1, catalog([ANALYTICS_ENTRY])), relayEndpoint(0xb2, catalog([ANALYTICS_ENTRY]))];
         const dial = relays.map((r) => r.a);
@@ -226,7 +310,7 @@ describe('player analytics over the d18 loopback', () => {
         expect(new Set(sessionUids(relays[0]!.received.objects))).toEqual(new Set(['a1'.repeat(8)]));
         expect(new Set(sessionUids(relays[1]!.received.objects))).toEqual(new Set(['b2'.repeat(8)]));
         const [before, after] = relays.map((r) => reportsOf(r.received.objects));
-        const sessionIds = (rs: MetricReport[]) => new Set(rs.flatMap((r) => r.sets.filter((s) => s.type === 'session').map((s) => s.id)));
+        const sessionIds = (rs: MetricReport[]) => new Set(rs.flatMap((r) => r.sets.filter((s) => s.type === 'session' && !s['ended']).map((s) => s.id)));
         expect(sessionIds(before!)).toEqual(new Set(['session:1']));
         expect(sessionIds(after!)).toEqual(new Set(['session:2']));
         expect(new Set([...before!, ...after!].map((r) => r.reporter.id)).size).toBe(1);

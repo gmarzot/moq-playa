@@ -110,9 +110,9 @@ import {
   AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, setLabel, newReporterId, bitrateSince, CountsSince,
   framesPerSecondSince, sessionSet, transportSet, collectorTokens, sameHostCollector, detectClient, inboundMediaSet,
   ArrivalJitter, LostPackets, RenderIntervals, EnvironmentMonitor, SessionAnalytics, isSessionAnalyticsTrack,
-  SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS,
+  SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS, RequestTally, SubscriptionRecords,
 } from './analytics/index.js';
-import type { AnalyticsRequest, MetricSet, ReporterInfo } from './analytics/index.js';
+import type { AnalyticsRequest, MetricSet, ReporterInfo, RequestKind, SubscriptionEnd } from './analytics/index.js';
 
 /** One analytics track's marks for the rates between its reports. */
 interface ReportMarks {
@@ -818,6 +818,17 @@ export class MoqtPlayer {
   private sessionCount = 0;
   /** Per-track receive counters for the analytics `inbound-track` sets. */
   private readonly inboundTracks = new InboundTrackCounters();
+  /** Each session's requests, for its `requests` sets. */
+  private readonly sessionRequests = new WeakMap<MoqtConnection, RequestTally>();
+  /** The subscriptions the player requested, for the `subscription` sets. */
+  private readonly subscriptionRecords = new SubscriptionRecords();
+  /** Per session: setup time, when setup completed, and GOAWAYs received. */
+  private readonly sessionFacts = new WeakMap<MoqtConnection, { setupTimeMs?: number; startedAt?: number; goaways: number }>();
+  /** Sessions whose final sets were taken. */
+  private readonly endedSessions = new WeakSet<MoqtConnection>();
+  /** Final sets of ended sessions and subscriptions, each sent once on the catalog's analytics track and once on `.session/analytics`. */
+  private endedForCatalog: MetricSet[] = [];
+  private endedForSessionTrack: MetricSet[] = [];
   /** Decode counts since the current session began, for its inbound-media sets. */
   private readonly decodeCounts = new CountsSince<'framesDecoded' | 'framesDropped' | 'keyFramesDecoded' | 'mseFrames' | 'mseDropped'>();
   /** Each session's `.session/analytics`, with its own report marks. */
@@ -991,6 +1002,8 @@ export class MoqtPlayer {
   private bridge: { readonly conn: MoqtConnection; readonly media: SessionBridge } | null = null;
   /** How long the old session's last group may trail the new session's first. */
   private static readonly BRIDGE_TAIL_MS = 1_000;
+  /** Final sets held for a report at most; older ones are dropped. */
+  private static readonly ENDED_SETS_MAX = 256;
   /** Routing aliases of bridged tracks, clear of any a relay hands out in practice. */
   private nextBridgeAlias = 1n << 61n;
   /** Where a GOAWAY last moved the session; a reconnect alternates between it and the configured URL. */
@@ -1400,6 +1413,7 @@ export class MoqtPlayer {
       pendingMediaSubs: this.pendingMediaSubs,
       subscriptionManager: this.subscriptionManager,
     });
+    this.endSubscription(conn, requestId, { state: 'done' });
     if (sub?.trackAlias != null) this.abandonedMediaGroup.delete(BigInt(sub.trackAlias));
     if (sub?.trackAlias != null && this.subscriptionManager?.getMediaType(sub.trackAlias) === undefined) {
       this.pendingObjectsByAlias.delete(sub.trackAlias);
@@ -2313,7 +2327,7 @@ export class MoqtPlayer {
     };
     try {
       const reqId = await conn.subscribe(nsBytes, nameBytes,
-        { ...subscribeOptions, onRequestId: (id: bigint) => register(BigInt(id)) } as never);
+        this.counted(conn, 'subscribe', nameBytes, { ...subscribeOptions, onRequestId: (id: bigint) => register(BigInt(id)) } as never));
       register(BigInt(reqId));
       return BigInt(reqId);
     } catch (err) {
@@ -4381,6 +4395,7 @@ export class MoqtPlayer {
       // §9.3.1.3: MAX_REQUEST_ID defaults to 0 (no requests allowed).
       // Must pass a nonzero value for subscriptions to work.
       const setupOptions = buildSetupOptions(this.config);
+      const connectStartMs = performance.now();
       const transport = await this.config.createTransport!(buildConnectUrl(this.config));
       this.offerNegotiated.set(conn, Boolean(transport.protocol));
       if (this._destroyed || this.connection !== conn || this.isTerminalState()) {
@@ -4411,6 +4426,7 @@ export class MoqtPlayer {
       } else {
         await connectPromise;
       }
+      this.noteSessionSetup(conn, connectStartMs);
 
       const peerMaxReqId = conn.session?.peerMaxRequestId ?? 'unknown';
       this.log.info('Session established (peer MAX_REQUEST_ID=%s)', peerMaxReqId);
@@ -4560,7 +4576,7 @@ export class MoqtPlayer {
           try {
             const reqId = await conn.subscribe(
               nsBytes, this.enc.encode(track.name),
-              { ...knownTrackOptions, onRequestId: (id: bigint) => { knownRegisteredId = id; registerKnownSub(id); } } as never,
+              this.counted(conn, 'subscribe', this.enc.encode(track.name), { ...knownTrackOptions, onRequestId: (id: bigint) => { knownRegisteredId = id; registerKnownSub(id); } } as never),
             );
             if (this._destroyed || this.isTerminalState() || this.connection !== conn) {
               if (knownRegisteredId === null) void conn.unsubscribe(varint(BigInt(reqId))).catch(() => { /* best effort */ });
@@ -4617,14 +4633,14 @@ export class MoqtPlayer {
     let allocatedId: bigint | null = null;
     let reqId: Awaited<ReturnType<MoqtConnection['subscribe']>>;
     try {
-      reqId = await conn.subscribe(nsBytes, nameBytes, {
+      reqId = await conn.subscribe(nsBytes, nameBytes, this.counted(conn, 'subscribe', nameBytes, {
         ...options,
         onRequestId: (id: bigint) => {
           if (!live()) throw new Error('Catalog subscription retired before emission');
           allocatedId = id;
           register(id);
         },
-      } as never);
+      } as never));
     } catch (err) {
       if (live()) {
         // The pre-send callback may have registered the bind — settle it.
@@ -5084,8 +5100,10 @@ export class MoqtPlayer {
   private sendForwardUpdate(forward: 0 | 1): void {
     if (!this.connection) return;
     this.resumeAsks.clear();
+    const session = this.sessionNumber(this.connection);
     for (const [requestId, sub] of this.activeSubscriptions) {
       if (!this.isSubscriptionEstablished(requestId)) continue;
+      this.subscriptionRecords.setPaused(session, requestId, forward === 0);
       // Resume asks dynamic-group video for a new group, so the next keyframe
       // need not wait out the current group (draft-22 §9.20.19, §10.6).
       const newGroupRequest = forward === 1 && sub.mediaType === 'video' && sub.dynamicGroups
@@ -5270,10 +5288,12 @@ export class MoqtPlayer {
     let catalogReqId: bigint;
     let transport: WebTransportLike | undefined;
     try {
+      const connectStartMs = performance.now();
       transport = await makeTransport();
       this.offerNegotiated.set(newConnection, Boolean(transport.protocol));
       this.assertMigrationLive(txn); // destroyed/aborted during transport creation?
       await newConnection.connect(transport, setupOptions);
+      this.noteSessionSetup(newConnection, connectStartMs);
       this.assertMigrationLive(txn);
       this.noteUncappedRequestCredit(newConnection);
       const nsBytes = encodeNamespace(this.config.namespace, this.enc);
@@ -5311,7 +5331,7 @@ export class MoqtPlayer {
             terminalDelivery: 'drain' as const,
             onDrained: candidateDrained,
           };
-      const reqId = await newConnection.subscribe(nsBytes, nameBytes, candidateOptions as never);
+      const reqId = await newConnection.subscribe(nsBytes, nameBytes, this.counted(newConnection, 'subscribe', nameBytes, candidateOptions as never));
       this.assertMigrationLive(txn); // validate immediately before the atomic commit
       catalogReqId = candidateReqId ?? BigInt(reqId);
     } catch (err) {
@@ -5640,6 +5660,7 @@ export class MoqtPlayer {
    */
   private async retireMigratedSession(oldConnection: MoqtConnection | null): Promise<void> {
     if (!oldConnection) return;
+    this.endAnalyticsSession(oldConnection, {});
     this.endSessionTrack(oldConnection);
     try {
       await oldConnection.close();
@@ -5820,7 +5841,7 @@ export class MoqtPlayer {
     let reqId: Awaited<ReturnType<MoqtConnection['fetch']>>;
     try {
       reqId = await connAtCall.fetch(nsBytes, nameBytes,
-        { ...fetchOptions, onRequestId: (id: bigint) => registerPublicFetch(BigInt(id)) } as never);
+        this.counted(connAtCall, 'fetch', undefined, { ...fetchOptions, onRequestId: (id: bigint) => registerPublicFetch(BigInt(id)) } as never));
     } catch (err) {
       if (fetchRegisteredId !== null && this.connection === connAtCall) {
         this.quarantineFetchRequest(fetchRegisteredId);
@@ -5852,6 +5873,9 @@ export class MoqtPlayer {
     fetchReqId: bigint,
     info: { trackName: string; mediaType: 'video' | 'audio'; subscriptionRequestId: bigint | null; trackAlias: bigint | null; warmStart?: boolean },
   ): void {
+    if (info.subscriptionRequestId !== null && !info.warmStart && this.connection) {
+      this.subscriptionRecords.repair(this.sessionNumber(this.connection), info.subscriptionRequestId);
+    }
     // A REQUEST_ERROR that raced the fetch()/joiningFetch() continuation
     // already refused this request — honor it instead of resurrecting a
     // dead fetch (its buffered streams are dropped with it).
@@ -6027,10 +6051,10 @@ export class MoqtPlayer {
       };
       void (async () => {
         try {
-          const reqId = await this.connection!.fetch(nsBytes, nameBytes, {
+          const reqId = await this.connection!.fetch(nsBytes, nameBytes, this.counted(this.connection!, 'fetch', undefined, {
             ...fetchOptions,
             onRequestId: register,
-          } as never);
+          } as never));
           register(BigInt(reqId)); // fallback: adapter didn't invoke the callback
         } catch (err) {
           // Send failure: undo any pre-send registration so the timer can't
@@ -6254,7 +6278,7 @@ export class MoqtPlayer {
           let myFetchReqId: bigint | null = null;
           try {
             if (!live() || this.catalogRequestId === null) throw new Error('no catalog subscription');
-            await conn.joiningFetch({
+            await conn.joiningFetch(this.counted(conn, 'fetch', undefined, {
               joiningFetchType: 'relative',
               joiningRequestId: this.catalogRequestId,
               joiningStart: 0n,
@@ -6264,7 +6288,7 @@ export class MoqtPlayer {
                 myFetchReqId = id;
                 this.registerBootstrapFetch(conn, id, attempt, gen);
               },
-            } as never);
+            } as never));
           } catch (err) {
             if (!live()) return;
             this.log.debug('[catalog-bootstrap] joining fetch failed locally: %s',
@@ -6287,7 +6311,7 @@ export class MoqtPlayer {
           let myFetchReqId: bigint | null = null;
           try {
             if (!live()) return;
-            await conn.fetch(nsBytes, nameBytes, {
+            await conn.fetch(nsBytes, nameBytes, this.counted(conn, 'fetch', undefined, {
               // RAW bigints: draft-18 locations are vi64 (legal above the QUIC
               // varint ceiling); each draft's codec enforces its own width.
               startGroup: range.startGroup,
@@ -6302,7 +6326,7 @@ export class MoqtPlayer {
                 myFetchReqId = id;
                 this.registerBootstrapFetch(conn, id, attempt, gen);
               },
-            } as never);
+            } as never));
           } catch (err) {
             if (!live()) return;
             this.log.debug('[catalog-bootstrap] standalone fetch failed locally: %s',
@@ -6354,7 +6378,7 @@ export class MoqtPlayer {
             // Pre-send ownership + terminal drain, exactly as the primary
             // catalog subscribe: a fast response must not beat registration,
             // and late objects after a PUBLISH_DONE must still drain.
-            const reqId = await conn.subscribe(nsBytes, nameBytes, {
+            const reqId = await conn.subscribe(nsBytes, nameBytes, this.counted(conn, 'subscribe', nameBytes, {
               subscriptionFilter: {
                 type: 'AbsoluteStart', startGroup: varint(0n), startObject: varint(0n),
               },
@@ -6376,7 +6400,7 @@ export class MoqtPlayer {
                 drainCoord?.onSubscriptionDrained();
                 if (drainCoord?.feedEnded) this.retireCatalogAliasRoute();
               },
-            } as never);
+            } as never));
             if (!live()) return;
             if (!callbackFired) {
               this.catalogRequestId = BigInt(reqId); // callback-less adapter fallback
@@ -6531,15 +6555,19 @@ export class MoqtPlayer {
       sequence: this.reportSequence,
       reporter: this.analyticsReporterInfo(),
       log: this.log,
-      collect: (now) => this.collectMetricSets(now, mediaConn, marks, environmentMs),
+      collect: (now) => this.collectMetricSets(now, mediaConn, marks, environmentMs, 'catalog'),
     });
     this.analytics = session;
+    if (publishConn === mediaConn) this.requestsFor(publishConn).sent('publish');
     // A relay that holds the track at Forward State 0 resumes it with a REQUEST_UPDATE, whose answer carries this.
     publishConn.setLargestLocationProvider?.((requestId) => this.analytics?.largestLocation(requestId) ?? null);
     this.log.info('Analytics: reporting %s every %d ms as %s%s',
       (request.metricSets ?? ['all sets']).join(', '), request.intervalMs, session.reporterId,
       request.connectionURI !== undefined ? ` to ${request.connectionURI}` : '');
-    void session.start();
+    void session.start().then(() => {
+      const id = session.requestId;
+      if (id !== null && publishConn === mediaConn) this.requestsFor(publishConn).named('publish', id);
+    });
   }
 
   /**
@@ -6613,6 +6641,160 @@ export class MoqtPlayer {
     return n;
   }
 
+  private requestsFor(conn: MoqtConnection): RequestTally {
+    let tally = this.sessionRequests.get(conn);
+    if (!tally) this.sessionRequests.set(conn, tally = new RequestTally());
+    return tally;
+  }
+
+  private factsFor(conn: MoqtConnection): { setupTimeMs?: number; startedAt?: number; goaways: number } {
+    let facts = this.sessionFacts.get(conn);
+    if (!facts) this.sessionFacts.set(conn, facts = { goaways: 0 });
+    return facts;
+  }
+
+  /** MoQT setup completed on `conn`, whose connection started at `connectStartMs` (performance clock). */
+  private noteSessionSetup(conn: MoqtConnection, connectStartMs: number): void {
+    const facts = this.factsFor(conn);
+    facts.setupTimeMs = performance.now() - connectStartMs;
+    facts.startedAt = Date.now();
+  }
+
+  /** The configured namespace, one string per field. */
+  private get namespaceFields(): string[] {
+    return typeof this.config.namespace === 'string' ? this.config.namespace.split('/') : [...this.config.namespace];
+  }
+
+  /**
+   * `options` whose `onRequestId` also counts the request in `conn`'s `requests` sets, and for a SUBSCRIBE of
+   * track `name` records its subscription. A callback that throws aborts the request, which is then not counted.
+   */
+  private counted<O>(conn: MoqtConnection, kind: RequestKind, name: Uint8Array | undefined, options: O): O {
+    const opts = options as unknown as { onRequestId?: (id: bigint) => void; subscriberPriority?: unknown; groupOrder?: unknown };
+    const own = opts.onRequestId;
+    return {
+      ...opts,
+      onRequestId: (id: bigint) => {
+        own?.(id);
+        const requestId = BigInt(id);
+        this.requestsFor(conn).sent(kind, requestId);
+        if (kind !== 'subscribe' || !name) return;
+        this.subscriptionRecords.sent(this.sessionNumber(conn), requestId, new TextDecoder().decode(name), this.namespaceFields, {
+          priority: opts.subscriberPriority !== undefined ? this.config.subscriberPriority : undefined,
+          groupOrder: opts.groupOrder !== undefined ? this.config.groupOrder : undefined,
+        });
+      },
+    } as unknown as O;
+  }
+
+  /**
+   * A response to one of the player's requests, or the end of one of its subscriptions. True when it answered a
+   * request counted by its ID.
+   */
+  private noteResponse(msg: ControlMessage, conn: MoqtConnection): boolean {
+    if (!('requestId' in msg)) return false;
+    const requestId = BigInt((msg as { requestId: bigint | number }).requestId);
+    switch (msg.type) {
+      case 'SUBSCRIBE_OK':
+        this.subscriptionRecords.established(this.sessionNumber(conn), requestId,
+          'trackAlias' in msg ? BigInt((msg as { trackAlias: bigint | number }).trackAlias) : undefined);
+        return this.requestsFor(conn).responseTo(requestId);
+      case 'FETCH_OK':
+      case 'REQUEST_OK':
+      case 'PUBLISH_OK':
+      case 'PUBLISH_NAMESPACE_OK':
+        return this.requestsFor(conn).responseTo(requestId);
+      case 'REQUEST_ERROR':
+      case 'PUBLISH_ERROR':
+      case 'PUBLISH_NAMESPACE_ERROR': {
+        const m = msg as { errorCode?: bigint | number; errorReason?: string };
+        const code = BigInt(m.errorCode ?? 0);
+        const counted = this.requestsFor(conn).responseTo(requestId, code);
+        this.endSubscription(conn, requestId, { state: 'error', errorCode: code, reason: m.errorReason });
+        return counted;
+      }
+      case 'PUBLISH_DONE': {
+        const m = msg as { statusCode: bigint | number; errorReason?: string };
+        const code = BigInt(m.statusCode);
+        const reason = conn === this.connection ? this.normalizePublishDoneStatus(code) : 'retriable';
+        this.endSubscription(conn, requestId, {
+          state: reason === 'ended' || reason === 'going-away' ? 'done' : 'error', errorCode: code, reason: m.errorReason,
+        });
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+
+  /** A response that a claimant took before the generic path: closes the oldest request of `kind` sent without its ID. */
+  private noteClaimedResponse(kind: RequestKind, msg: ControlMessage, conn: MoqtConnection): void {
+    if (!('requestId' in msg)) return;
+    const requestId = BigInt((msg as { requestId: bigint | number }).requestId);
+    const tally = this.requestsFor(conn);
+    if (msg.type === 'REQUEST_ERROR') tally.responseTo(requestId, BigInt(msg.errorCode)) || tally.responded(kind, requestId, BigInt(msg.errorCode));
+    else if (msg.type === 'SUBSCRIBE_OK' || msg.type === 'REQUEST_OK' || msg.type === 'PUBLISH_OK') {
+      tally.responseTo(requestId) || tally.responded(kind, requestId);
+    }
+  }
+
+  /** The `inbound-track` set ID of `name` in the current session `n`, when that set exists. */
+  private inboundTrackId(n: number, name: string): string | undefined {
+    return this.inboundTracks.sessionSnapshot(name) ? setLabel('inbound-track', n, name) : undefined;
+  }
+
+  /** A subscription ended: its final set goes out once with the next reports. */
+  private endSubscription(conn: MoqtConnection, requestId: bigint, end: SubscriptionEnd): void {
+    const n = this.sessionNumbers.get(conn);
+    if (n === undefined) return;
+    const set = this.subscriptionRecords.end(n, requestId, end, Date.now(),
+      conn === this.connection ? (name) => this.inboundTrackId(n, name) : undefined);
+    if (set) this.queueEnded([set]);
+  }
+
+  /** Final sets for the reports to come: the catalog's analytics track and the current `.session/analytics`. */
+  private queueEnded(sets: readonly MetricSet[]): void {
+    const cap = (queue: MetricSet[]) => { queue.push(...sets); if (queue.length > MoqtPlayer.ENDED_SETS_MAX) queue.splice(0, queue.length - MoqtPlayer.ENDED_SETS_MAX); };
+    if (this.config.analytics === true) cap(this.endedForCatalog);
+    if (this.sessionAnalyticsOn()) cap(this.endedForSessionTrack);
+  }
+
+  /** `conn` ended: its session set, requests and subscriptions once more with `ended`. */
+  private endAnalyticsSession(conn: MoqtConnection, end: { errorCode?: number | undefined; reason?: string | undefined }): void {
+    const n = this.sessionNumbers.get(conn);
+    if (n === undefined || this.endedSessions.has(conn)) return;
+    this.endedSessions.add(conn);
+    const now = Date.now();
+    const state = end.errorCode ? 'error' : 'done';
+    this.queueEnded([
+      this.sessionSetFor(conn, n, now, undefined, end),
+      ...this.requestsFor(conn).sets(n, now).map((set) => ({ ...set, ended: true })),
+      ...this.subscriptionRecords.endSession(n, { state, errorCode: end.errorCode, reason: end.reason }, now),
+    ]);
+  }
+
+  /** The `session` set of `conn`, number `n`; with `end`, its final set. */
+  private sessionSetFor(
+    conn: MoqtConnection, n: number, now: number, transportId: string | undefined,
+    end?: { errorCode?: number | undefined; reason?: string | undefined },
+  ): MetricSet {
+    const facts = this.sessionFacts.get(conn);
+    const set = sessionSet(setLabel('session', n), now, {
+      role: 'client',
+      ...(transportId ? { transportId } : {}),
+      draftVersion: conn.draftVersion,
+      ...(this.transportBinding !== undefined ? { binding: this.transportBinding } : {}),
+      state: end ? 'closed' : conn === this.drainingConn ? 'draining' : 'established',
+      // A session the player did not connect itself has only the load's measure.
+      setupTimeMs: facts?.setupTimeMs ?? (n === 1 ? this.stats.ttffBreakdown?.setupCompleteMs ?? null : null),
+      startedAt: facts?.startedAt,
+      goawayCount: facts?.goaways ?? 0,
+      ...(end ? { errorCode: end.errorCode, reason: end.reason || undefined } : {}),
+      sessionUid: conn.sessionUid,
+    });
+    return end ? { ...set, ended: true } : set;
+  }
+
   /** `conn` became the current session: it takes its number, and its track counts, render intervals and jitter start anew. */
   private beginAnalyticsSession(conn: MoqtConnection): void {
     this.sessionNumber(conn);
@@ -6672,6 +6854,7 @@ export class MoqtPlayer {
    */
   private async collectMetricSets(
     now: number, conn: MoqtConnection, marks: ReportMarks, environmentIntervalMs: number | null,
+    consumer: 'catalog' | 'session',
   ): Promise<MetricSet[]> {
     const measures = this.reportMeasuresFor(environmentIntervalMs);
     const n = this.sessionNumber(conn);
@@ -6679,23 +6862,16 @@ export class MoqtPlayer {
     const transportId = setLabel('transport', n);
     const transport = await conn.getTransportStats();
     const stats = this.stats;
-    const sets: MetricSet[] = [
-      sessionSet(sessionId, now, {
-        role: 'client',
-        ...(transport ? { transportId } : {}),
-        draftVersion: conn.draftVersion,
-        ...(this.transportBinding !== undefined ? { binding: this.transportBinding } : {}),
-        state: 'established',
-        setupTimeMs: stats.ttffBreakdown?.setupCompleteMs ?? null,
-        sessionUid: conn.sessionUid,
-      }),
-    ];
+    const sets: MetricSet[] = [this.sessionSetFor(conn, n, now, transport ? transportId : undefined)];
     if (transport) {
       let lost = measures.lost.get(conn);
       if (!lost) measures.lost.set(conn, lost = new LostPackets());
       sets.push(transportSet(transportId, sessionId, now, transport, lost));
     }
     if (conn !== this.connection) return sets;
+    sets.push(...this.requestsFor(conn).sets(n, now));
+    sets.push(...this.subscriptionRecords.sets(n, now, (name) => this.inboundTrackId(n, name)));
+    sets.push(...(consumer === 'catalog' ? this.endedForCatalog : this.endedForSessionTrack).splice(0));
 
     const playing: Array<{ name: string; kind: 'video' | 'audio' }> = [];
     if (this.currentVideoTrack !== undefined) playing.push({ name: this.currentVideoTrack, kind: 'video' });
@@ -6982,7 +7158,7 @@ export class MoqtPlayer {
           try {
             const subReqId = ownedAsCandidate() ? this.catalogRecovery!.reqId : this.catalogRequestId;
             if (!live() || subReqId == null) throw new Error('no candidate subscription');
-            await conn.joiningFetch({
+            await conn.joiningFetch(this.counted(conn, 'fetch', undefined, {
               joiningFetchType: 'relative',
               joiningRequestId: subReqId,
               joiningStart: 0n,
@@ -6996,7 +7172,7 @@ export class MoqtPlayer {
                   this.registerBootstrapFetch(conn, id, attempt, this.bootstrapGeneration);
                 }
               },
-            } as never);
+            } as never));
           } catch {
             if (!live()) return;
             // RETIRE only THIS call's allocation (request id + this attempt's
@@ -7028,7 +7204,7 @@ export class MoqtPlayer {
           let myFetchReqId: bigint | null = null;
           try {
             if (!live()) return;
-            await conn.fetch(nsBytes, nameBytes, {
+            await conn.fetch(nsBytes, nameBytes, this.counted(conn, 'fetch', undefined, {
               // RAW bigints — see the main coordinator's issueStandaloneFetch.
               startGroup: range.startGroup, startObject: range.startObject,
               endGroup: range.endGroupWholeOf, endObject: 0n,
@@ -7042,7 +7218,7 @@ export class MoqtPlayer {
                   this.registerBootstrapFetch(conn, id, attempt, this.bootstrapGeneration);
                 }
               },
-            } as never);
+            } as never));
           } catch {
             if (!live()) return;
             // RETIRE only THIS call's allocation (request id + this attempt's
@@ -7177,7 +7353,7 @@ export class MoqtPlayer {
         const candidateFilter = this.resolvedCatalogMode(conn) === 'subscribe'
           ? { type: 'AbsoluteStart' as const, startGroup: varint(0n), startObject: varint(0n) }
           : { type: 'LargestObject' as const };
-        const reqId = await conn.subscribe(nsBytes, nameBytes, {
+        const reqId = await conn.subscribe(nsBytes, nameBytes, this.counted(conn, 'subscribe', nameBytes, {
           subscriptionFilter: candidateFilter,
           ...(candidateFilter.type === 'LargestObject' && this.usesCatalogFill(conn) ? { fill: CATALOG_FILL } : {}),
           onRequestId: (id: bigint) => {
@@ -7198,7 +7374,7 @@ export class MoqtPlayer {
             coord.onSubscriptionDrained();
             if (ownedAsMain() && coord.feedEnded) this.retireCatalogAliasRoute();
           },
-        } as never);
+        } as never));
         const r = this.catalogRecovery;
         if (!ownedAsCandidate() || !r) {
           if (allocatedId === null && !ownedAsMain()) {
@@ -7709,7 +7885,7 @@ export class MoqtPlayer {
         // Register ownership BEFORE the request reaches the peer: a response or
         // a GOAWAY on this very request stream can be handled before the send's
         // own continuation runs.
-        await conn.trackStatus(nsBytes, nameBytes, {
+        await conn.trackStatus(nsBytes, nameBytes, this.counted(conn, 'track-status', undefined, {
           onRequestId: (requestId) => {
             // Teardown or a replacement between this call and the allocation
             // means this query has no owner; throwing here rolls the request
@@ -7718,7 +7894,7 @@ export class MoqtPlayer {
             registered = requestId;
             this.pendingTrackStatuses.set(requestId, waiter);
           },
-        });
+        }));
       } catch (err) {
         // The send failed, so no response can arrive — drop the waiter and
         // settle the caller's promise rather than leaving it pending.
@@ -8715,6 +8891,7 @@ export class MoqtPlayer {
       onClose: (error, reason) => {
         this.log.info('[SESSION] closed: error=0x%s reason=%s',
           error?.toString(16) ?? 'none', reason ?? 'clean');
+        this.endAnalyticsSession(conn, { errorCode: error, reason });
         this.endSessionTrack(conn);
         // A candidate that closes BEFORE promotion must ABORT its migration — it
         // must never be committed as authoritative.
@@ -8888,6 +9065,7 @@ export class MoqtPlayer {
         }
 
         const alias = BigInt(obj.trackAlias);
+        if (this.subscriptionRecords.awaitingFirstObject && conn === this.connection) this.subscriptionRecords.objectArrived(alias);
 
         // A quarantined session's CATALOG alias is classified FIRST: even if
         // the replacement session reuses that alias for a MEDIA track, the old
@@ -9311,6 +9489,9 @@ export class MoqtPlayer {
             break;
           case 'PUBLISH_NAMESPACE': {
             const ns = msg.trackNamespace;
+            // The connection answers it with REQUEST_OK.
+            this.requestsFor(conn).received('publish-namespace', BigInt(requestId));
+            this.requestsFor(conn).answered('publish-namespace', BigInt(requestId));
             this.announcedNamespaces.set(requestId, ns);
             this.emitter.emit('namespace_announced', {
               type: 'namespace_announced',
@@ -9334,6 +9515,7 @@ export class MoqtPlayer {
       // §10.3: Datagram objects — convert to MoqtObject for routing
       onDatagram: stageable((datagram) => {
         const alias = BigInt(datagram.trackAlias);
+        if (this.subscriptionRecords.awaitingFirstObject && conn === this.connection) this.subscriptionRecords.objectArrived(alias);
         const bridged = this.bridge?.conn === conn;
         const datagramMedia = this.subscriptionManager?.getMediaType(alias);
         if ((datagramMedia === undefined && !bridged) || !this.subscriptionManager) return;
@@ -9385,15 +9567,23 @@ export class MoqtPlayer {
 
   /** Serve `.session/analytics` to the relay; refuse any other SUBSCRIBE, as the player publishes nothing else. */
   private onPeerSubscribe(conn: MoqtConnection, requestId: bigint, namespace: Uint8Array[], trackName: Uint8Array): void {
+    const requests = this.requestsFor(conn);
+    requests.received('subscribe', requestId);
     if (this.sessionAnalyticsOn() && isRequestStreamDraft(conn.draftVersion) && isSessionAnalyticsTrack(namespace, trackName)
-        && this.sessionTrackFor(conn).onSubscribe(requestId, namespace, trackName)) return;
+        && this.sessionTrackFor(conn).onSubscribe(requestId, namespace, trackName)) {
+      requests.answered('subscribe', requestId);
+      return;
+    }
+    requests.answered('subscribe', requestId, BigInt(RequestError.DOES_NOT_EXIST));
     conn.rejectSubscribe(requestId, BigInt(RequestError.DOES_NOT_EXIST), 'no such track').catch(() => {});
   }
 
   /** Read the relay's `.session/analytics` on a session that just became current. */
   private startSessionAnalytics(conn: MoqtConnection): void {
     if (!this.sessionAnalyticsOn() || !isRequestStreamDraft(conn.draftVersion)) return;
-    void this.sessionTrackFor(conn).readServerTrack();
+    void this.sessionTrackFor(conn).readServerTrack().then((subscribed) => {
+      if (subscribed !== null) this.requestsFor(conn).outcome('subscribe', 'outgoing', subscribed ? 'succeeded' : 'failed');
+    });
   }
 
   /** The `.session/analytics` of `conn`, made on first use. */
@@ -9410,7 +9600,7 @@ export class MoqtPlayer {
       reporter: this.analyticsReporterInfo(),
       log: this.log,
       collect: (now, environment) => this.collectMetricSets(now, conn, marks,
-        environment ? track.guidance?.intervalMs ?? DEFAULT_SESSION_REPORT_INTERVAL_MS : null),
+        environment ? track.guidance?.intervalMs ?? DEFAULT_SESSION_REPORT_INTERVAL_MS : null, 'session'),
       onServerTrack: (served) => emit({ serverTrack: served }),
       onGuidance: (guidance) => emit({
         guidance: true,
@@ -9447,6 +9637,7 @@ export class MoqtPlayer {
    * Request scope re-issues nothing; that remains application policy.
    */
   private handleGoawayNotice(notice: GoawayNotice, conn: MoqtConnection): void {
+    this.factsFor(conn).goaways++;
     // A delayed GOAWAY from a superseded session must not touch the replacement's
     // subscriptions, requests, or catalog state.
     if (conn !== this.connection) {
@@ -9647,6 +9838,7 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-transport-16 §9.8 (REQUEST_ERROR)
    */
   private handleControlMessage(msg: ControlMessage, conn: MoqtConnection): void {
+    const counted = this.noteResponse(msg, conn);
     // Ignore control messages from a SUPERSEDED session. After a migration
     // `this.connection`, `activeSubscriptions`, `pendingMediaSubs`, the track
     // registrations, and the catalog alias all belong to the NEW session; a
@@ -9658,9 +9850,15 @@ export class MoqtPlayer {
       this.log.info('Ignoring control message from a superseded session: %s', msg.type);
       return;
     }
-    if (this.analytics?.onControlMessage(msg)) return;
+    if (this.analytics?.onControlMessage(msg)) {
+      if (!counted) this.noteClaimedResponse('publish', msg, conn);
+      return;
+    }
     if (this.sessionTracks.get(conn)?.track.onControlMessage(msg)) return;
-    if (this.follower.onResponse(msg)) return;
+    if (this.follower.onResponse(msg)) {
+      if (!counted) this.noteClaimedResponse('subscribe-namespace', msg, conn);
+      return;
+    }
     if ((msg.type === 'SUBSCRIBE_OK' || msg.type === 'REQUEST_ERROR') && 'requestId' in msg) {
       const answeredReqId = BigInt((msg as { requestId: bigint | number }).requestId);
       const boundAlias = msg.type === 'SUBSCRIBE_OK' && 'trackAlias' in msg
@@ -9745,7 +9943,10 @@ export class MoqtPlayer {
         this.mediaSubWire.delete(requestId);
         if (this.deliveryTimeoutDue.has(BigInt(requestId))) this.applyDeliveryTimeout(BigInt(requestId));
         // A subscription made while paused (a retry, a reconnect) starts paused too.
-        if (this.stateMachine.state === PlayerState.PAUSED) this.requestForward(requestId, 0);
+        if (this.stateMachine.state === PlayerState.PAUSED) {
+          this.requestForward(requestId, 0);
+          if (this.connection) this.subscriptionRecords.setPaused(this.sessionNumber(this.connection), BigInt(requestId), true);
+        }
       },
       onMediaSubscribeError: (requestId, trackName, mediaType, reason, errorCode, retryInterval) => {
         // Told to come back later, with nothing else playing this media type.
@@ -10080,6 +10281,7 @@ export class MoqtPlayer {
   private replayPendingObjects(alias: bigint, resolvingConnection: MoqtConnection): void {
     const pending = this.pendingObjectsByAlias.get(alias);
     if (!pending || pending.length === 0) return;
+    if (resolvingConnection === this.connection) this.subscriptionRecords.objectArrived(alias);
 
     // An alias resolution belongs to the session whose SUBSCRIBE_OK carried it.
     // Only entries delivered by THAT SAME session may be replayed now — entries
@@ -11268,7 +11470,7 @@ export class MoqtPlayer {
       let reqIdBigInt: bigint;
       try {
         const reqId = await conn.subscribe(nsBytes, nameBytes,
-          { ...mediaOptions, onRequestId: (id: bigint) => { registeredId = id; registerMediaSub(id); } } as never);
+          this.counted(conn, 'subscribe', nameBytes, { ...mediaOptions, onRequestId: (id: bigint) => { registeredId = id; registerMediaSub(id); } } as never));
         reqIdBigInt = BigInt(reqId);
         if (!live()) {
           if (registeredId === null) void conn.unsubscribe(varint(reqIdBigInt)).catch(() => { /* best effort */ });
@@ -11328,12 +11530,12 @@ export class MoqtPlayer {
             });
           };
           try {
-            const fetchReqId = await conn.joiningFetch({
+            const fetchReqId = await conn.joiningFetch(this.counted(conn, 'fetch', undefined, {
               joiningFetchType: 'relative',
               joiningRequestId: reqIdBigInt,
               joiningStart: 0n,
               onRequestId: registerWarmFetch,
-            } as never);
+            } as never));
             registerWarmFetch(BigInt(fetchReqId));
             this.log.info('[warm-start] joining FETCH requestId=%s for %s "%s" (subscribe %s)',
               fetchReqId, mediaType, name, reqIdBigInt);
@@ -11509,7 +11711,7 @@ export class MoqtPlayer {
     };
     try {
       const reqId = await conn.subscribe(nsBytes, nameBytes,
-        { ...((options as object | undefined) ?? {}), onRequestId: (id: bigint) => register(BigInt(id)) } as never);
+        this.counted(conn, 'subscribe', nameBytes, { ...((options as object | undefined) ?? {}), onRequestId: (id: bigint) => register(BigInt(id)) } as never));
       if (!live()) {
         if (registered === null) void conn.unsubscribe(varint(BigInt(reqId))).catch(() => { /* best effort */ });
         throw new Error('Auxiliary subscription retired during emission');
@@ -12562,11 +12764,11 @@ export class MoqtPlayer {
     // player, and `this.connection` is mutable. Announcing afterwards also
     // makes the event's contract true — the replacement has really started.
     const pending = resubConn.subscribe(nsBytes, nameBytes,
-      {
+      this.counted(resubConn, 'subscribe', nameBytes, {
         ...this.mediaSubscribeOptions(isLive, warm?.fill), ...start, ...warm?.options,
         ...(newGroup ? { newGroupRequest: 0n } : {}),
         onRequestId: (id: bigint) => registerResub(BigInt(id)),
-      } as never,
+      } as never),
     ).then((reqId) => {
       const reqIdBigInt = BigInt(reqId);
       if (!this.subscriptionManager) return;

@@ -197,7 +197,7 @@ export type { TraceLimits, TraceLane, TraceRecorderOptions } from './trace-recor
 export {
   ANALYTICS_PACKAGING, ANALYTICS_ROLE, ANALYTICS_JSON_MIME_TYPE, ANALYTICS_REPORT_VERSION,
   REPORTER_ID_PLACEHOLDER, DEFAULT_REPORT_INTERVAL_MS, MIN_REPORT_INTERVAL_MS, ANALYTICS_PUBLISHER_PRIORITY,
-  AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters,
+  AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, RequestTally,
   findAnalyticsRequest, analyticsNamespace, metricSet, encodeReportJson, newReporterId, bitrateSince,
   sessionSet, transportSet, LostPackets, sameHostCollector, tokenBytes, collectorTokens,
   reporterInfo, reporterLocationProblem, detectClient, DEVICE_TYPES,
@@ -208,5 +208,5 @@ export type {
   MetricSet, MetricReport, ReportedLocation, AnalyticsRequest, AnalyticsPublishConnection,
   AnalyticsLog, AnalyticsTrackState, AnalyticsSessionOptions, InboundTrackSnapshot, FlatTransportStats, SessionSetInput,
   ReporterInfo, ReporterClient, ReporterLocation, DeviceType, NavigatorLike,
-  Guidance, SessionAnalyticsOptions, SessionTrackConnection,
+  Guidance, SessionAnalyticsOptions, SessionTrackConnection, RequestKind, RequestDirection,
 } from './analytics/index.js';

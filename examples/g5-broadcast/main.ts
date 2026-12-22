@@ -22,9 +22,9 @@ import type { BroadcastSessionConnection, CarriedCatalog, TrackStatus } from './
 import { BroadcastAttempt } from './broadcast-attempt.js';
 import type { AttemptResources } from './broadcast-attempt.js';
 import { buildCatalogPayload } from './catalog-publisher.js';
-import { AnalyticsSession, detectClient, invalidGoawayUriReason, webTransportUri } from '@openmoq/player';
+import { AnalyticsSession, RequestTally, detectClient, invalidGoawayUriReason, webTransportUri } from '@openmoq/player';
 import {
-  ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, BroadcastReporting, RequestTally, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
+  ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, BroadcastReporting, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
   broadcasterRequest,
 } from './analytics.js';
 import type { AnalyticsOptions, SessionEnd } from './analytics.js';
