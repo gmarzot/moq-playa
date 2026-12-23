@@ -25,7 +25,7 @@ interface Sub {
   readonly namespace: readonly string[];
   readonly trackName: string;
   readonly priority: number | undefined;
-  readonly groupOrder: 'ascending' | 'descending' | undefined;
+  groupOrder: 'ascending' | 'descending' | undefined;
   readonly sentMs: number;
   state: SubscriptionState;
   readonly responseTime: Histogram;
@@ -63,12 +63,18 @@ export class SubscriptionRecords {
     });
   }
 
-  /** The response that established the subscription; `alias` starts the wait for its first object. */
-  established(session: number, requestId: bigint, alias?: bigint): void {
+  /**
+   * The response that established the subscription; `alias` starts the wait for its first object.
+   * `publisherGroupOrder` is the publisher's order, in effect when the subscriber sent none.
+   */
+  established(
+    session: number, requestId: bigint, alias?: bigint, publisherGroupOrder?: 'ascending' | 'descending',
+  ): void {
     const s = this.subs.get(key(session, requestId));
     if (!s || s.state !== 'pending') return;
     const now = this.nowMs();
     s.state = 'active';
+    s.groupOrder ??= publisherGroupOrder ?? 'ascending';
     s.okMs = now;
     s.responseTime.observe((now - s.sentMs) / 1000);
     if (alias !== undefined) {

@@ -6,7 +6,7 @@ import {
   ANALYTICS_JSON_MIME_TYPE, ANALYTICS_PACKAGING, ANALYTICS_ROLE, REPORTER_ID_PLACEHOLDER,
   metricSet, newReporterId, bitrateSince, sessionSet, transportSet, LostPackets, RequestTally,
 } from '@openmoq/player';
-import type { AnalyticsLog, AnalyticsRequest, FlatTransportStats, MetricSet } from '@openmoq/player';
+import type { AnalyticsLog, AnalyticsRequest, FlatTransportStats, MetricSet, TransportCountsLike } from '@openmoq/player';
 import type { SendStreamTotals } from '@openmoq/webtransport';
 
 export const ANALYTICS_TRACK_NAME = 'analytics';
@@ -146,6 +146,8 @@ export interface BroadcastSample {
   readonly sessionUid?: Uint8Array | undefined;
   readonly namespace: string;
   readonly transport: FlatTransportStats | null;
+  /** Streams and datagrams the connection counted itself; the transport set without getStats(). */
+  readonly transportCounts?: TransportCountsLike | undefined;
   /** Null before the media publisher exists. */
   readonly counters: BroadcastCounters | null;
   readonly video: {
@@ -198,14 +200,16 @@ export class BroadcastMetrics {
     const transportId = `transport:${n}`;
     const { type, id, timestamp, ...session } = sessionSet(sessionId, s.now, {
       role: 'client',
-      ...(s.transport ? { transportId } : {}),
+      ...(s.transport || s.transportCounts ? { transportId } : {}),
       draftVersion: s.draftVersion, binding: 'webtransport', state: 'established',
       setupTimeMs: s.setupTimeMs ?? null, sessionUid: s.sessionUid,
     });
     const sets: MetricSet[] = [
       metricSet(type, id, timestamp, { ...session, startedAt: s.startedAt, goawayCount: s.goawayCount }),
     ];
-    if (s.transport) sets.push(transportSet(transportId, sessionId, s.now, s.transport, this.lost));
+    if (s.transport || s.transportCounts) {
+      sets.push(transportSet(transportId, sessionId, s.now, s.transport, this.lost, s.transportCounts));
+    }
     if (s.requests) sets.push(...s.requests.sets(n, s.now));
     const c = s.counters;
     if (c) {

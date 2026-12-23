@@ -166,9 +166,12 @@ describe('player analytics over the d18 loopback', () => {
         });
         expect(reports[0]!.sets.find((s) => s.type === 'playback')).toMatchObject({ id: 'playback:1' });
         expect(sessionUids(received.objects)[0]).toBeUndefined();
-        // The loopback has no transport stats, so nothing to refer to.
-        expect(types).not.toContain('transport');
-        expect(reports[0]!.sets.find((s) => s.type === 'session')).not.toHaveProperty('transportId');
+        // The loopback has no getStats(): the transport set carries only the connection's own counts.
+        const transport = reports[0]!.sets.find((s) => s.type === 'transport')!;
+        expect(transport).toMatchObject({ id: 'transport:1', sessionId: 'session:1', datagramsSent: 0, datagramsReceived: 0 });
+        expect(transport['streamsOpened']).toBeGreaterThan(0);
+        for (const member of ['smoothedRtt', 'packetsLost', 'bytesSent', 'activeStreams']) expect(transport).not.toHaveProperty(member);
+        expect(reports[0]!.sets.find((s) => s.type === 'session')).toMatchObject({ transportId: 'transport:1' });
         expect(errors).toEqual([]);
         await player.destroy();
     });
@@ -193,7 +196,7 @@ describe('player analytics over the d18 loopback', () => {
         await waitFor(() => reportsOf(received.objects).some(full), 3000);
         const report = reportsOf(received.objects).find(full)!;
         const byType = new Map(report.sets.map((s) => [s.type, s]));
-        expect([...byType.keys()].sort()).toEqual(['environment', 'inbound-media', 'inbound-track', 'playback', 'session']);
+        expect([...byType.keys()].sort()).toEqual(['environment', 'inbound-media', 'inbound-track', 'playback', 'session', 'transport']);
         expect(byType.get('inbound-track')).toMatchObject({
             id: 'inbound-track:1:video', namespace: ['live', 'broadcast'], trackName: 'video', sessionId: 'session:1',
             objectsReceived: 9, groupsReceived: 3,
@@ -232,6 +235,8 @@ describe('player analytics over the d18 loopback', () => {
         expect(video).toMatchObject({
             namespace: ['live', 'broadcast'], sessionId: 'session:1', trackId: 'inbound-track:1:video',
             state: 'active', paused: false, totalPauseTime: 0, repairRequestCount: 0,
+            // Neither parameter is sent: MoQT's default priority, and the publisher's order (none given: ascending).
+            priority: 128, groupOrder: 'ascending',
         });
         expect(video['firstObjectTime']).toBeGreaterThanOrEqual(0);
         expect((video['responseTime'] as { count: number }).count).toBe(1);

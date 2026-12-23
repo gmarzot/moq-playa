@@ -91,6 +91,7 @@ import type { SetupOptions, AuthorizationOptions, SubscribeOptions, RequestUpdat
 import { AuthorizationSession, AuthorizationError, type ConnectionAuthorization, type AuthorizationContext } from './authorization.js';
 import { ControlStreamFramer } from './framer.js';
 import { createBidiControlTopology } from './topology/bidi-control.js';
+import { countStreams, TransportCounter, type TransportCounts } from './transport-counts.js';
 import { createUniPairTopology, PeerSetupRejectedError, RequestCancelledError, RequestGoawayError, type UniPairTopology, type RequestStream } from './topology/uni-pair.js';
 import { IncomingUniRouter, type RoutedIncomingUniStream } from './topology/incoming-uni.js';
 import { InboundRequestStreamContext } from './topology/inbound-request.js';
@@ -514,6 +515,11 @@ export class MoqtConnection {
     return totals.streams > 0 ? totals : null;
   }
 
+  /** Streams and datagrams of this connection as this endpoint counts them; for browsers without getStats(). */
+  get transportCounts(): TransportCounts {
+    return this.counter.snapshot();
+  }
+
   /** Attributes of the connection that need no getStats(); each absent when the transport does not offer it. */
   get transportInfo(): TransportInfo {
     const t = this.transport as (WebTransportLike & { reliability?: unknown; datagrams?: { maxDatagramSize?: unknown } }) | null;
@@ -564,6 +570,8 @@ export class MoqtConnection {
   private framer!: ControlStreamFramer;
   private controlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private transport: WebTransportLike | null = null;
+  /** Streams and datagrams of this connection, counted here. */
+  private readonly counter = new TransportCounter();
   private authorization: AuthorizationSession | null = null;
   private readonly authorizationUpdateTails = new Map<bigint, Promise<void>>();
   private pendingAuthorizationUpdates = 0;
@@ -1712,6 +1720,7 @@ export class MoqtConnection {
   ): Promise<void> {
     // connect() owns the supplied transport from entry, including preflight
     // failures. A caller can always tear it down through close().
+    transport = countStreams(transport, this.counter);
     this.transport = transport;
     const transportKind = transport.kind ?? 'webtransport';
     let selectedVersion = this.session.draftVersion;
@@ -5905,6 +5914,7 @@ export class MoqtConnection {
         this.datagramWriter = writable.getWriter();
       }
       await this.datagramWriter.write(bytes);
+      this.counter.datagramsSent++;
     } finally {
       this.endPublishOp(assoc?.requestId);
     }
@@ -6659,6 +6669,7 @@ export class MoqtConnection {
       while (!this._terminated) {
         const { value: bytes, done } = await reader.read();
         if (done || this._terminated) break;
+        this.counter.datagramsReceived++;
         try {
           // Classify by the (vi64 in draft-18) datagram type first. Padding
           // datagrams (draft-18 §11.5.2, type 0x132B3E29) are discarded rather

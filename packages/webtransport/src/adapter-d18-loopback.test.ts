@@ -2597,6 +2597,8 @@ describe('MoqtConnection(18) loopback — terminal-lifecycle interleavings', () 
     await server.sendDatagram(7n, 0n, 0n, new Uint8Array([0]));
     await flush();
     expect(dgs.length).toBe(1); // sanity: pre-DONE datagram delivers
+    expect(server.transportCounts.datagramsSent).toBe(1);
+    expect(client.transportCounts.datagramsReceived).toBe(1);
 
     a.bidiOut[0]!.in.injectRead(rawDone(1n)); // tombstone armed (1 stream never arrives)
     await flush();
