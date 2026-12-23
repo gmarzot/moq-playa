@@ -192,6 +192,19 @@
     .adv > summary:hover { color: #b8c2d0; }
     .adv[open] > summary { color: #b8c2d0; }
     .adv .diag-grid { padding: 6px 0 2px; }
+    /* Transport metrics: columns by panel width; a section heading takes a row of its own. */
+    #adv-panel { container-type: inline-size; }
+    #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; }
+    @container (min-width: 350px) { #adv-grid { grid-template-columns: repeat(3, auto); } }
+    @container (min-width: 450px) { #adv-grid { grid-template-columns: repeat(4, auto); } }
+    @container (min-width: 680px) { #adv-grid { grid-template-columns: repeat(6, auto); } }
+    @container (min-width: 1180px) { #adv-grid { grid-template-columns: repeat(12, auto); } }
+    #adv-grid .sec {
+      grid-column: 1 / -1; color: #8a94a6; font-size: .68rem;
+      text-transform: uppercase; letter-spacing: .06em;
+      border-bottom: 1px dotted #3a3a52; padding-bottom: 2px;
+    }
+    #adv-grid .sec:not(:first-child) { margin-top: 4px; }
 
     /* Catalog panel — exactly the bytes published on the catalog track. */
     .catalog-panel {
