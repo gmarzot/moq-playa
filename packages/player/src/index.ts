@@ -208,5 +208,6 @@ export type {
   MetricSet, MetricReport, ReportedLocation, AnalyticsRequest, AnalyticsPublishConnection,
   AnalyticsLog, AnalyticsTrackState, AnalyticsSessionOptions, InboundTrackSnapshot, FlatTransportStats, SessionSetInput, TransportCountsLike,
   ReporterInfo, ReporterClient, ReporterLocation, DeviceType, NavigatorLike,
-  ReportRequest, ServerSessionReport, SessionAnalyticsOptions, SessionTrackConnection, RequestKind, RequestDirection,
+  ReportRequest, ServerSessionReport, SessionAnalyticsOptions, SessionTrackConnection, SessionTrackGroup, SessionTrackGroups,
+  RequestKind, RequestDirection,
 } from './analytics/index.js';

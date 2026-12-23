@@ -112,7 +112,7 @@ import {
   ArrivalJitter, LostPackets, RenderIntervals, EnvironmentMonitor, SessionAnalytics, isSessionAnalyticsTrack,
   SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS, RequestTally, SubscriptionRecords,
 } from './analytics/index.js';
-import type { AnalyticsRequest, MetricSet, ReportRequest, ReporterInfo, RequestKind, ServerSessionReport, SubscriptionEnd } from './analytics/index.js';
+import type { AnalyticsRequest, MetricSet, ReportRequest, ReporterInfo, RequestKind, ServerSessionReport, SessionTrackGroups, SubscriptionEnd } from './analytics/index.js';
 
 /** One analytics track's marks for the rates between its reports. */
 interface ReportMarks {
@@ -9618,6 +9618,11 @@ export class MoqtPlayer {
   /** The server's latest `.session/analytics` report about the current session; null when none has arrived. */
   get serverSessionReport(): ServerSessionReport | null {
     return this.connection ? this.sessionTracks.get(this.connection)?.track.serverReport ?? null : null;
+  }
+
+  /** The current session's latest `.session/analytics` group each way; null without a session track. */
+  get sessionTrackGroups(): SessionTrackGroups | null {
+    return this.connection ? this.sessionTracks.get(this.connection)?.track.latestGroups ?? null : null;
   }
 
   /** The `.session/analytics` of `conn`, made on first use. */

@@ -32,7 +32,8 @@ export function copyOnClick(el: HTMLElement): void {
   });
 }
 
-async function copyText(text: string): Promise<boolean> {
+/** Write `text` to the clipboard; false where that is refused. */
+export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;
