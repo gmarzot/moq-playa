@@ -23,11 +23,12 @@ import { BroadcastAttempt } from './broadcast-attempt.js';
 import type { AttemptResources } from './broadcast-attempt.js';
 import { buildCatalogPayload } from './catalog-publisher.js';
 import { AnalyticsSession, RequestTally, detectClient, invalidGoawayUriReason, webTransportUri } from '@openmoq/player';
+import type { MetricSet, ReportRequest, SessionAnalytics } from '@openmoq/player';
 import {
   ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, BroadcastReporting, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
   broadcasterRequest,
 } from './analytics.js';
-import type { AnalyticsOptions, SessionEnd } from './analytics.js';
+import type { AnalyticsOptions, BroadcastSample, SessionEnd } from './analytics.js';
 import type { SendStreamTotals } from '@openmoq/webtransport';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
 import type { MediaPublisher, MediaPublisherOptions } from './media-publisher.js';
@@ -49,6 +50,8 @@ import { attachRelayPicker, DEFAULT_RELAY } from '../shared/relay-list.js';
 import { attachSettingsPopup, rememberOpen, rememberedOpen, storeOpen } from '../shared/settings-popup.js';
 import '../shared/settings-popup.css';
 import { copyOnClick } from '../shared/copyable.js';
+import { mountSessionTrackPanes } from '../shared/session-track-panes.js';
+import { admitSessionTrack, answerSessionTrackSubscribe, newSessionTrack, readRelaySessionTrack } from './session-track.js';
 import { setBadge } from '../shared/status-badge.js';
 import type { BadgeTone } from '../shared/status-badge.js';
 import { VOICE_AUDIO } from '../shared/browser/programme-audio.js';
@@ -680,6 +683,10 @@ let currentPublisher: MediaPublisher | null = null;
 /** The bitrate the upload carries; kept across reconnects of one broadcast. */
 let uploadBitrate: UploadBitrate | null = null;
 let currentConnection: MoqtConnection | null = null;
+/** The current session's `.session/analytics`, on draft 18 and later. */
+let currentSessionTrack: SessionAnalytics | null = null;
+/** What an open Transport Metrics panel asks of the relay. */
+const PANEL_SERVER_REQUEST: Pick<ReportRequest, 'metricSets' | 'intervalMs'> = { metricSets: ['session', 'transport'], intervalMs: 2000 };
 /** Each track's unclosed send streams, from their own stats; null when the browser does not offer them. */
 let uploadStreams: Record<'video' | 'audio', SendStreamTotals | null> = { video: null, audio: null };
 
@@ -801,6 +808,18 @@ const CELL_TIPS: Record<string, string> = {
   'unsent a/v': 'Bytes written to the streams that the browser has not sent yet, audio/video: the upload backlog.',
   'in flight a/v': 'Bytes sent and not yet acknowledged by the relay, audio/video.',
   'uptime': 'Time since going live.',
+  'conn stats': 'This browser gives no connection statistics (WebTransport getStats()); the relay\'s figures follow.',
+  'protocol': 'The MoQT version agreed for this session.',
+  'congestion': 'Congestion control: as requested, and as the browser applied it.',
+  'streams opened': 'Streams this session opened or accepted.',
+  'datagrams out': 'Datagrams this session sent.',
+  'session': 'The session\'s state, as the relay reports it.',
+  'rtt smoothed': 'Round-trip time, smoothed, as the relay measures it.',
+  'rtt min': 'Lowest round-trip time the relay has measured.',
+  'rtt latest': 'The relay\'s latest round-trip sample.',
+  'rtt var': 'Round-trip variation, as the relay measures it.',
+  'bytes rx': 'Bytes the relay received from this broadcaster on this session.',
+  'rx rate': 'The rate the relay received this broadcaster\'s upload at, between its last two reports.',
 };
 
 function cell(label: string, value: string, cls = ''): string {
@@ -907,23 +926,93 @@ function renderMetrics(): void {
   renderStatusBadges();
 }
 
-/** Transport counters, when the implementation reports them. */
+/** A heading on a row of its own: who measured the cells after it. */
+const section = (title: string): string => `<div class="sec">${title}</div>`;
+/** Text from a peer, safe inside the panel's markup. */
+const esc = (text: unknown): string => String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+/** A figure with its unit, n/a when absent. */
+const fig = (label: string, v: number | undefined, digits: number, unit: string, scale = 1): string =>
+  (v !== undefined ? cell(label, `${(v / scale).toFixed(digits)}${u(unit)}`, 'num') : cell(label, 'n/a', 'idle'));
+/** The relay's last bytesReceived for this session and its timestamp, for the upload rate it saw. */
+let relayRx: { id: string; timestamp: number; bytes: number; rateBps?: number } | null = null;
+
+/** The relay's report on this session: what it measures of the upload. */
+function relayCells(): string {
+  const report = currentSessionTrack?.serverReport;
+  if (!report) return '';
+  const num = (set: MetricSet | undefined, k: string): number | undefined =>
+    (typeof set?.[k] === 'number' ? set[k] as number : undefined);
+  const session = report.sets.find((x) => x.type === 'session');
+  const transport = report.sets.find((x) => x.type === 'transport' && x.id === session?.['transportId'])
+    ?? report.sets.find((x) => x.type === 'transport');
+  const ageS = Math.max(0, (Date.now() - report.receivedAt) / 1000);
+  const who = report.reporter['relay'] === true || report.reporter['role'] === 'relay' ? 'Relay' : 'Server';
+  const cells = [section(`${who} Metrics · ${ageS < 10 ? ageS.toFixed(1) : Math.round(ageS)} s ago`)];
+  if (session?.['state'] !== undefined) cells.push(cell('session', esc(session['state']), 'str'));
+  if (transport) {
+    const bytes = num(transport, 'bytesReceived');
+    if (bytes !== undefined && (relayRx?.id !== transport.id || relayRx.timestamp !== transport.timestamp)) {
+      // Only between reports close together: the panel may have been closed in between.
+      const prev = relayRx?.id === transport.id && transport.timestamp - relayRx.timestamp <= 10_000 ? relayRx : null;
+      const rateBps = prev && transport.timestamp > prev.timestamp && bytes >= prev.bytes
+        ? ((bytes - prev.bytes) * 8 * 1000) / (transport.timestamp - prev.timestamp) : undefined;
+      relayRx = { id: transport.id, timestamp: transport.timestamp, bytes, ...(rateBps !== undefined ? { rateBps } : {}) };
+    }
+    cells.push(
+      fig('rtt smoothed', num(transport, 'smoothedRtt'), 1, 'ms', 1e-3),
+      fig('rtt min', num(transport, 'minRtt'), 1, 'ms', 1e-3),
+      fig('rtt latest', num(transport, 'latestRtt'), 1, 'ms', 1e-3),
+      fig('rtt var', num(transport, 'rttVar'), 1, 'ms', 1e-3),
+      fig('bytes rx', bytes, 1, 'MB', 1e6),
+      fig('rx rate', relayRx?.id === transport.id ? relayRx.rateBps : undefined, 2, 'Mbps', 1e6),
+    );
+  }
+  return cells.join('');
+}
+
+const rawPanes = mountSessionTrackPanes(advPanel, 'this broadcaster', () => renderRaw());
+function renderRaw(): void {
+  if (!advPanel.open || !rawPanes.open) return;
+  const report = currentSessionTrack?.serverReport;
+  rawPanes.render(currentSessionTrack?.latestGroups,
+    report?.reporter['relay'] === true || report?.reporter['role'] === 'relay' ? 'relay' : 'server');
+}
+
+/** Transport Metrics: the browser's own figures, then the relay's on this session. */
 async function renderTransport(): Promise<void> {
   if (!advPanel.open) return;
-  const stats = currentConnection ? await currentConnection.getTransportStats() : null;
-  if (!stats || Object.keys(stats).length === 0) {
-    advGrid.innerHTML = cell('transport', 'not reported by this transport', 'idle');
-    return;
+  const conn = currentConnection;
+  const stats = conn ? await conn.getTransportStats() : null;
+  const browser: string[] = [];
+  if (stats && Object.keys(stats).length > 0) {
+    const pick = (k: string): number | undefined => stats[k];
+    browser.push(
+      fig('rtt smoothed', pick('smoothedRtt'), 1, 'ms'),
+      fig('rtt min', pick('minRtt'), 1, 'ms'),
+      fig('bytes sent', pick('bytesSent'), 1, 'MB', 1e6),
+      fig('est send rate', pick('estimatedSendRate'), 2, 'Mbps', 1e6),
+      cell('packets lost', String(pick('packetsLost') ?? 0), Number(pick('packetsLost') ?? 0) > 0 ? 'fault' : ''),
+    );
+  } else {
+    browser.push(cell('conn stats', 'n/a', 'idle'));
   }
-  const pick = (k: string): string => (stats[k] !== undefined ? String(Math.round(stats[k]!)) : '—');
-  advGrid.innerHTML = [
-    cell('rtt', `${pick('smoothedRtt')}${u('ms')}`, 'num'),
-    cell('min rtt', `${pick('minRtt')}${u('ms')}`),
-    cell('bytes sent', pick('bytesSent')),
-    cell('est send rate', `${pick('estimatedSendRate')}${u('bps')}`),
-    cell('packets lost', pick('packetsLost'), Number(stats['packetsLost'] ?? 0) > 0 ? 'fault' : ''),
-  ].join('');
+  if (conn) {
+    browser.push(cell('protocol', `moqt-${conn.draftVersion}`, 'str'));
+    const asked = congestionControl ?? 'default';
+    const applied = conn.transportInfo?.congestionControl;
+    browser.push(cell('congestion', `${asked}${applied && applied !== asked ? ` → ${applied}` : ''}`, 'str'));
+    const counts = conn.transportCounts;
+    browser.push(cell('streams opened', String(counts.streamsOpened), 'num'), cell('datagrams out', String(counts.datagramsSent), 'num'));
+  }
+  advGrid.innerHTML = section('Browser Metrics') + browser.join('') + relayCells();
+  renderRaw();
 }
+
+// An open panel asks the relay for its session and transport figures; a closed one withdraws it.
+advPanel.addEventListener('toggle', () => {
+  currentSessionTrack?.setOwnRequest(advPanel.open ? PANEL_SERVER_REQUEST : null);
+  void renderTransport();
+});
 
 /** Read each track's send stream stats, for the metrics strip and the reports. */
 async function pollUploadStreams(): Promise<void> {
@@ -1553,6 +1642,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       ctx.throwIfCancelled();
       const conn = ctx.adopt(new MoqtConnection(broadcastDraft), (c) => c.close());
       connection = conn;
+      admitSessionTrack(conn);
       // Set before SETUP: a relay that sends new sessions on sends GOAWAY right after it.
       conn.onGoawayNotice = (notice) => {
         goawayCount++;
@@ -1724,9 +1814,59 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // can be missed. Handlers reference only this attempt's session.
       /** Queues this session's final sets for the broadcast's next report; set when it reports. */
       let endReport: ((end: SessionEnd) => void) | null = null;
+      const sessionNumber = reporting.nextSession();
+      const keyFrameIntervalSec = videoDynamicGroups ? undefined : keyframeIntervalFor(catalog.fps) / catalog.fps;
+      const reporterInfo = detectClient().catch(() => ({})).then((client) => ({
+        ...pageReporter.reporter, client: { ...client, ...pageReporter.reporter.client },
+      }));
+      /** This session's figures at `now`, for the broadcaster's reports. */
+      const sample = async (now: number): Promise<BroadcastSample> => {
+        const p = session.publisher;
+        return {
+          now,
+          draftVersion: conn.draftVersion,
+          sessionUid: conn.sessionUid,
+          namespace,
+          transport: await conn.getTransportStats(),
+          transportCounts: conn.transportCounts,
+          counters: {
+            videoFrames: p.frameCount, keyframes: p.keyframeCount, videoBytes: p.videoByteCount,
+            audioChunks: p.audioChunkCount, audioBytes: p.audioByteCount,
+            videoGroups: p.videoGroupCount, audioGroups: p.audioGroupCount,
+            videoUpload: uploadStreams.video, audioUpload: uploadStreams.audio,
+            videoDropped: p.videoDropCount, audioDropped: p.audioDropCount,
+          },
+          video: {
+            codec: catalog.videoCodec, width: catalog.width, height: catalog.height,
+            keyFrameIntervalSec, largest: p.largestLocation('video'),
+            priority: VIDEO_PRIORITY, subscriptions: session.subscriptionCount('video'),
+          },
+          ...(catalog.audio ? { audio: {
+            codec: catalog.audio.codec ?? 'opus', deliveryMode: audioOnDatagrams ? 'datagram' as const : 'subgroup' as const,
+            largest: p.largestLocation('audio'),
+            priority: AUDIO_PRIORITY, subscriptions: session.subscriptionCount('audio'),
+          } } : {}),
+          requests,
+          // Encode time is measured only for the status overlay or ?analytics=1.
+          encodeMsTotal: showStatus || analyticsOn ? encodeMsCumulative : null,
+          setupTimeMs,
+          startedAt,
+          goawayCount,
+        };
+      };
+      // The relay's `.session/analytics`: its reports on this session, and this broadcaster's when it asks.
+      // Its own metrics instance, so the catalog-track reporter's rates are not sampled twice.
+      const sessionTrackMetrics = new BroadcastMetrics(sessionNumber);
+      const newTrack = newSessionTrack(conn, {
+        reporterId: reporting.reporterId, reporter: reporterInfo, log,
+        collect: async (now) => sessionTrackMetrics.sets(await sample(now)),
+      });
+      const sessionTrack = newTrack ? ctx.adopt(newTrack, (t) => t.stop()) : null;
       conn.onClose = (error, reason) => {
         endReport?.({ errorCode: error, reason });
         endReport = null;
+        void sessionTrack?.stop();
+        if (currentSessionTrack === sessionTrack) currentSessionTrack = null;
         if (connection !== conn) {
           log(`Previous session closed: ${reason ?? 'clean'}`);
           session.handleClose(error, reason);
@@ -1740,9 +1880,13 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         session.handleClose(error, reason);
       };
       conn.onSubscribe = (requestId, ns, trackName, parameters) => {
+        if (answerSessionTrackSubscribe(sessionTrack, requests, requestId, ns, trackName)) return;
         session.handleSubscribe(requestId, new TextDecoder().decode(trackName), parameters, ns);
       };
-      conn.onSubscribeClosed = (requestId) => session.handleSubscribeClosed(requestId);
+      conn.onSubscribeClosed = (requestId) => {
+        sessionTrack?.onSubscribeClosed(requestId);
+        session.handleSubscribeClosed(requestId);
+      };
       conn.onFetch = (requestId, fetch) => session.handleFetch(requestId, fetch);
       conn.onTrackStatus = (requestId, msg) => session.handleTrackStatus(requestId, msg);
       conn.onSubscribeForwardStateChange = (requestId, forward) =>
@@ -1750,6 +1894,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       const logControl = conn.onMessage;
       conn.onMessage = (msg) => {
         logControl?.(msg);
+        if (sessionTrack?.onControlMessage(msg)) return;
         // A NEW_GROUP_REQUEST rides a REQUEST_UPDATE on the video subscription.
         if (msg.type !== 'REQUEST_UPDATE') return;
         const value = msg.parameters.get(NEW_GROUP_REQUEST_PARAM)?.[0];
@@ -1774,12 +1919,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       };
       if (analyticsOn) {
         for (const problem of [...analyticsProblems, ...pageReporter.problems]) log(`Analytics: ${problem}`);
-        const metrics = new BroadcastMetrics(reporting.nextSession());
+        const metrics = new BroadcastMetrics(sessionNumber);
         endReport = (end) => reporting.sessionEnded(metrics.finalSets(Date.now(), end));
-        const keyFrameIntervalSec = videoDynamicGroups ? undefined : keyframeIntervalFor(catalog.fps) / catalog.fps;
-        const reporterInfo = detectClient().catch(() => ({})).then((client) => ({
-          ...pageReporter.reporter, client: { ...client, ...pageReporter.reporter.client },
-        }));
         const report = (publishConn: MoqtConnection): AnalyticsSession => {
           const reporter = ctx.adopt(new AnalyticsSession(publishConn, broadcasterRequest(namespace, analyticsOptions), {
             trackAlias: ANALYTICS_TRACK_ALIAS,
@@ -1787,40 +1928,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
             sequence: reporting.sequence,
             reporter: reporterInfo,
             log: analyticsLog(log),
-            collect: async (now) => {
-              const p = session.publisher;
-              const ended = reporting.takeEnded();
-              return [...ended, ...metrics.sets({
-                now,
-                draftVersion: conn.draftVersion,
-                sessionUid: conn.sessionUid,
-                namespace,
-                transport: await conn.getTransportStats(),
-                transportCounts: conn.transportCounts,
-                counters: {
-                  videoFrames: p.frameCount, keyframes: p.keyframeCount, videoBytes: p.videoByteCount,
-                  audioChunks: p.audioChunkCount, audioBytes: p.audioByteCount,
-                  videoGroups: p.videoGroupCount, audioGroups: p.audioGroupCount,
-                  videoUpload: uploadStreams.video, audioUpload: uploadStreams.audio,
-                  videoDropped: p.videoDropCount, audioDropped: p.audioDropCount,
-                },
-                video: {
-                  codec: catalog.videoCodec, width: catalog.width, height: catalog.height,
-                  keyFrameIntervalSec, largest: p.largestLocation('video'),
-                  priority: VIDEO_PRIORITY, subscriptions: session.subscriptionCount('video'),
-                },
-                ...(catalog.audio ? { audio: {
-                  codec: catalog.audio.codec ?? 'opus', deliveryMode: audioOnDatagrams ? 'datagram' as const : 'subgroup' as const,
-                  largest: p.largestLocation('audio'),
-                  priority: AUDIO_PRIORITY, subscriptions: session.subscriptionCount('audio'),
-                } } : {}),
-                requests,
-                encodeMsTotal: encodeMsCumulative,
-                setupTimeMs,
-                startedAt,
-                goawayCount,
-              })];
-            },
+            collect: async (now) => [...reporting.takeEnded(), ...metrics.sets(await sample(now))],
           }), (a) => a.stop());
           analytics = reporter;
           return reporter;
@@ -1864,6 +1972,11 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           log(`Analytics: viewers report to ${target}; this broadcaster reports as ${reporter.reporterId}`);
           void reporter.start();
         }
+      }
+      if (sessionTrack) {
+        currentSessionTrack = sessionTrack;
+        if (advPanel.open) sessionTrack.setOwnRequest(PANEL_SERVER_REQUEST);
+        readRelaySessionTrack(sessionTrack, requests);
       }
       return session;
     },
@@ -2043,6 +2156,7 @@ function resetBroadcastUi(): void {
   nsBadgeState = { tone: 'idle', detail: 'PUBLISH_NAMESPACE not sent' };
   setupBadgeState = { tone: 'idle', detail: 'No session' };
   currentConnection = null;
+  currentSessionTrack = null;
   currentTransport = null;
   setText('conn-draft', String(broadcastDraft));
   liveSinceMs = null;
