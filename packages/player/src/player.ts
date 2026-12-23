@@ -6955,7 +6955,7 @@ export class MoqtPlayer {
       targetLatency: stats.targetLatencyMs > 0 ? stats.targetLatencyMs / 1000 : undefined,
       liveLatency: this.reportedLiveLatency(),
       stallCount: stats.stallCount,
-      totalStallTime: stats.totalStallDurationMs / 1000,
+      totalStallTime: stats.stallTimeMs / 1000,
       pauseCount: stats.timeToFirstFrameMs !== null ? stats.pauseCount : undefined,
       totalPauseTime: stats.timeToFirstFrameMs !== null ? stats.totalPauseDurationMs / 1000 : undefined,
       switchCount: stats.qualitySwitchCount,

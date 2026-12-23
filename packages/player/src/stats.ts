@@ -146,6 +146,11 @@ export interface PlayerStats {
    * Not included in `totalStallDurationMs` until the episode completes.
    */
   readonly ongoingStallMs: number;
+  /**
+   * Time stalled after startup (ms), as Metric Reports carry it: completed episodes, those ended by pause, seek,
+   * rebuild or teardown up to their end, and the one in progress. Never decreases.
+   */
+  readonly stallTimeMs: number;
   /** Number of decode errors. */
   readonly decodeErrorCount: number;
   /** Number of recovery actions taken. */
@@ -276,6 +281,10 @@ export class StatsAccumulator {
   private _totalStallDurationMs = 0;
   /** Onset (Date.now()) of the detected, not yet ended stall episode. */
   private _stallOnsetMs: number | null = null;
+  /** Stall time of episodes ended without recovery, up to their end (ms). */
+  private _endedStallMs = 0;
+  /** The largest stall time reported, so that figure never falls. */
+  private _stallTimeMs = 0;
   private _decodeErrorCount = 0;
   private _recoveryActionCount = 0;
 
@@ -455,6 +464,7 @@ export class StatsAccumulator {
 
   /** End a detected episode without completing it (pause, seek, rebuild, teardown). */
   cancelStall(): void {
+    if (this._stallOnsetMs !== null) this._endedStallMs += Math.max(0, Date.now() - this._stallOnsetMs);
     this._stallOnsetMs = null;
   }
 
@@ -542,7 +552,7 @@ export class StatsAccumulator {
 
   /** Mark end of active playback segment. */
   recordPlayStop(): void {
-    this._stallOnsetMs = null;
+    this.cancelStall();
     if (this._playing && this._playSegmentStartMs !== null) {
       this._accumulatedPlayMs += Date.now() - this._playSegmentStartMs;
       this._playSegmentStartMs = null;
@@ -648,6 +658,8 @@ export class StatsAccumulator {
       pauseCount: this._pauseCount,
       totalPauseDurationMs: this._accumulatedPauseMs + (this._pausedAtMs === null ? 0 : Math.max(0, now - this._pausedAtMs)),
       ongoingStallMs: this._stallOnsetMs === null ? 0 : Math.max(0, now - this._stallOnsetMs),
+      stallTimeMs: this._stallTimeMs = Math.max(this._stallTimeMs, this._totalStallDurationMs + this._endedStallMs
+        + (this._stallOnsetMs === null ? 0 : Math.max(0, now - this._stallOnsetMs))),
       decodeErrorCount: this._decodeErrorCount,
       recoveryActionCount: this._recoveryActionCount,
 

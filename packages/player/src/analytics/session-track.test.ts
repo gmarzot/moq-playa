@@ -180,7 +180,10 @@ describe('SessionAnalytics', () => {
     const collect = vi.fn(() => []);
     const track = new SessionAnalytics(conn, { collect, nextAlias: () => 4n });
     track.setOwnRequest({ metricSets: ['session', 'transport'], intervalMs: 2000 });
-    await vi.advanceTimersByTimeAsync(0);
+    // A new session first waits for the server's SUBSCRIBE.
+    await vi.advanceTimersByTimeAsync(1_900);
+    expect(conn.publish).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(100);
     expect(conn.publish).toHaveBeenCalledOnce();
     track.onControlMessage(publishOk);
     await vi.advanceTimersByTimeAsync(0);
@@ -258,7 +261,7 @@ describe('SessionAnalytics', () => {
     const { conn } = fakeConn();
     const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 4n });
     track.setOwnRequest({ metricSets: ['transport'], intervalMs: 2000 });
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(2000);
     track.onControlMessage({ type: 'REQUEST_ERROR', requestId: 0n, errorCode: 0x10n, errorReason: 'does not exist' } as unknown as ControlMessage);
     expect(track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'))).toBe(true);
     await vi.advanceTimersByTimeAsync(2000);
@@ -266,6 +269,19 @@ describe('SessionAnalytics', () => {
     expect(conn.publish).toHaveBeenCalledOnce();
     expect(sentReports(conn).at(-1)).toEqual(expect.objectContaining({ reportRequest: { metricSets: ['transport'], reportInterval: 2000 } }));
     expect(sentReports(conn).at(-1).sets).toHaveLength(1);
+    await track.stop();
+  });
+
+  it('on a new session, carries its own request on the server\'s SUBSCRIBE when it comes in time, without a PUBLISH', async () => {
+    vi.useFakeTimers();
+    const { conn } = fakeConn();
+    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 4n });
+    track.setOwnRequest({ metricSets: ['transport'], intervalMs: 2000 });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(track.onSubscribe(1n, [te.encode('.session')], te.encode('analytics'))).toBe(true);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(conn.publish).not.toHaveBeenCalled();
+    expect(sentReports(conn).at(-1)).toEqual(expect.objectContaining({ reportRequest: { metricSets: ['transport'], reportInterval: 2000 } }));
     await track.stop();
   });
 
