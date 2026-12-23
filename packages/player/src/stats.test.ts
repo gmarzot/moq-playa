@@ -340,6 +340,41 @@ describe('StatsAccumulator', () => {
       expect(stats.snapshot().stallCount).toBe(2);
     });
 
+    it('reports stall time with the stall in progress and ended ones, and never less than before', () => {
+      const stats = new StatsAccumulator();
+      stats.recordFirstFrameRendered();
+      vi.advanceTimersByTime(1_000);
+      expect(stats.snapshot().stallTimeMs).toBe(0);
+      stats.recordStall(250);
+      vi.advanceTimersByTime(4_750);
+      expect(stats.snapshot().stallTimeMs).toBe(5_000);
+      // Recovery measured a little shorter than the time already reported: the figure holds.
+      stats.recordStallRecovered(4_900);
+      expect(stats.snapshot().stallTimeMs).toBe(5_000);
+      // A stall ended by a pause counts up to the pause.
+      stats.recordStall(0);
+      vi.advanceTimersByTime(2_000);
+      stats.cancelStall();
+      vi.advanceTimersByTime(10_000);
+      expect(stats.snapshot().stallTimeMs).toBe(6_900);
+      expect(stats.snapshot().totalStallDurationMs).toBe(4_900);
+    });
+
+    it('leaves stall time before the first frame out of the reported stall time', () => {
+      const stats = new StatsAccumulator();
+      stats.recordStall(0);
+      vi.advanceTimersByTime(3_000);
+      expect(stats.snapshot().stallTimeMs).toBe(0);
+      stats.recordFirstFrameRendered();
+      vi.advanceTimersByTime(1_000);
+      expect(stats.snapshot().stallTimeMs).toBe(1_000);
+      stats.cancelStall();
+      stats.recordStall(0);
+      vi.advanceTimersByTime(500);
+      stats.recordStallRecovered(500);
+      expect(stats.snapshot().stallTimeMs).toBe(1_500);
+    });
+
     it('a resolved stall ending a detected episode counts it once', () => {
       const stats = new StatsAccumulator();
       stats.recordStall(254);

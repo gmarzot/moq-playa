@@ -67,6 +67,11 @@ function sameRequest(a: ReportRequest | null, b: ReportRequest): boolean {
 
 /** How often a track that carries only the client's own request repeats it. */
 const OWN_REQUEST_REFRESH_MS = 30_000;
+/**
+ * How long a new session waits for the server's SUBSCRIBE before publishing only to carry the client's own request:
+ * a PUBLISH in flight makes the server's SUBSCRIBE to the same track a duplicate.
+ */
+export const OWN_REQUEST_PUBLISH_DELAY_MS = 2_000;
 
 /** The subset of MoqtConnection the session track uses. */
 export interface SessionTrackConnection extends AnalyticsPublishConnection {
@@ -148,11 +153,19 @@ export class SessionAnalytics {
   private reportingMs: number | null = null;
   private sequence = 0;
   private stopped = false;
+  /** Set until OWN_REQUEST_PUBLISH_DELAY_MS after the session track was made. */
+  private holdTimer: ReturnType<typeof setTimeout> | null;
+  /** The server's SUBSCRIBEs being accepted. */
+  private accepting = 0;
 
   constructor(private readonly conn: SessionTrackConnection, private readonly opts: SessionAnalyticsOptions) {
     this.reporterId = opts.reporterId ?? newReporterId();
     this.now = opts.now ?? Date.now;
     this.info = Promise.resolve(opts.reporter).then(reporterInfo, () => ({}));
+    this.holdTimer = setTimeout(() => {
+      this.holdTimer = null;
+      if (!this.out) this.reconcile();
+    }, OWN_REQUEST_PUBLISH_DELAY_MS);
   }
 
   /** The server's report request in effect; null before any. */
@@ -249,6 +262,8 @@ export class SessionAnalytics {
     if (this.stopped) return;
     this.stopped = true;
     this.clearTimer();
+    if (this.holdTimer !== null) clearTimeout(this.holdTimer);
+    this.holdTimer = null;
     const out = this.out;
     this.out = null;
     const sub = this.serverSub;
@@ -314,8 +329,10 @@ export class SessionAnalytics {
   private reconcile(): void {
     if (this.stopped || !isRequestStreamDraft(this.conn.draftVersion)) return;
     const needed = this.serverAsks() || this.ownRequest !== null || this.withdrawPending;
-    if (!this.out && needed && !this.publishRefused) this.publish();
-    else if (this.out?.mode === 'published' && !needed) {
+    if (!this.out && needed && !this.publishRefused) {
+      if ((this.holdTimer !== null || this.accepting > 0) && !this.serverAsks()) return;
+      this.publish();
+    } else if (this.out?.mode === 'published' && !needed) {
       const out = this.out;
       this.endOut();
       void out.publisher.stop();
@@ -337,10 +354,17 @@ export class SessionAnalytics {
 
   private async serve(requestId: bigint): Promise<void> {
     const alias = this.opts.nextAlias();
+    this.accepting++;
+    let accepted = true;
     try {
       await this.conn.acceptSubscribe(requestId, alias);
     } catch (err) {
+      accepted = false;
       this.opts.log?.warn('Analytics: accepting the SUBSCRIBE to .session/analytics failed: %s', (err as Error)?.message ?? String(err));
+    }
+    this.accepting--;
+    if (!accepted) {
+      this.reconcile();
       return;
     }
     if (this.stopped) return;
