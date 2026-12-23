@@ -51,6 +51,7 @@ import { attachSettingsPopup, rememberOpen, rememberedOpen, storeOpen } from '..
 import '../shared/settings-popup.css';
 import { copyOnClick } from '../shared/copyable.js';
 import { mountSessionTrackPanes } from '../shared/session-track-panes.js';
+import { SparkSeries, drawSparkline } from '../shared/sparkline.js';
 import { admitSessionTrack, answerSessionTrackSubscribe, newSessionTrack, readRelaySessionTrack } from './session-track.js';
 import { setBadge } from '../shared/status-badge.js';
 import type { BadgeTone } from '../shared/status-badge.js';
@@ -685,8 +686,8 @@ let uploadBitrate: UploadBitrate | null = null;
 let currentConnection: MoqtConnection | null = null;
 /** The current session's `.session/analytics`, on draft 18 and later. */
 let currentSessionTrack: SessionAnalytics | null = null;
-/** What an open Transport Metrics panel asks of the relay. */
-const PANEL_SERVER_REQUEST: Pick<ReportRequest, 'metricSets' | 'intervalMs'> = { metricSets: ['session', 'transport'], intervalMs: 2000 };
+/** What the broadcaster asks the relay for on every session: its session and transport figures, for the charts and the panel. */
+const SERVER_REQUEST: Pick<ReportRequest, 'metricSets' | 'intervalMs'> = { metricSets: ['session', 'transport'], intervalMs: 2000 };
 /** Each track's unclosed send streams, from their own stats; null when the browser does not offer them. */
 let uploadStreams: Record<'video' | 'audio', SendStreamTotals | null> = { video: null, audio: null };
 
@@ -836,6 +837,12 @@ const encodeStartMs = new Map<number, number>();
 let encodeMsTotal = 0, encodeMsCount = 0, statusStatsAtMs = 0;
 /** Encode time (ms), frames and keyframes out of the encoder since the page loaded; each session reports its own share. */
 let encodeMsCumulative = 0, encodedFrames = 0, encodedKeyframes = 0;
+/** Encode times since the last chart sample, ms. */
+const encodeSince = { sum: 0, count: 0, max: 0 };
+/** One video frame's time at the capture rate, ms: the encode chart's budget line. */
+let frameBudgetMs = 0;
+/** The audio bitrate while audio is encoded, for the upload chart's target. */
+let audioTargetBps = 0;
 
 function noteEncodeStart(stampUs: number): void {
   // Frames the encoder drops never come back: the oldest start goes first.
@@ -851,6 +858,9 @@ function noteEncodeEnd(stampUs: number): void {
   encodeMsTotal += spentMs;
   encodeMsCumulative += spentMs;
   encodeMsCount++;
+  encodeSince.sum += spentMs;
+  encodeSince.count++;
+  if (spentMs > encodeSince.max) encodeSince.max = spentMs;
 }
 
 /** Overlay figures the metrics strip does not show. */
@@ -936,28 +946,46 @@ const fig = (label: string, v: number | undefined, digits: number, unit: string,
 /** The relay's last bytesReceived for this session and its timestamp, for the upload rate it saw. */
 let relayRx: { id: string; timestamp: number; bytes: number; rateBps?: number } | null = null;
 
+const num = (set: MetricSet | undefined, k: string): number | undefined =>
+  (typeof set?.[k] === 'number' ? set[k] as number : undefined);
+/** The session and transport sets of the relay's latest report on this session. */
+function relaySets(): { session?: MetricSet; transport?: MetricSet } {
+  const report = currentSessionTrack?.serverReport;
+  if (!report) return {};
+  const session = report.sets.find((x) => x.type === 'session');
+  const transport = report.sets.find((x) => x.type === 'transport' && x.id === session?.['transportId'])
+    ?? report.sets.find((x) => x.type === 'transport');
+  return { ...(session ? { session } : {}), ...(transport ? { transport } : {}) };
+}
+
+/** The relay's round trip (ms) and the rate it received the upload at (bps), updated from each new transport set. */
+function sampleRelay(): { rttMs?: number; rxBps?: number } {
+  const { transport } = relaySets();
+  if (!transport) return {};
+  const bytes = num(transport, 'bytesReceived');
+  if (bytes !== undefined && (relayRx?.id !== transport.id || relayRx.timestamp !== transport.timestamp)) {
+    // Only between reports close together: none may have come for a while.
+    const prev = relayRx?.id === transport.id && transport.timestamp - relayRx.timestamp <= 10_000 ? relayRx : null;
+    const rateBps = prev && transport.timestamp > prev.timestamp && bytes >= prev.bytes
+      ? ((bytes - prev.bytes) * 8 * 1000) / (transport.timestamp - prev.timestamp) : undefined;
+    relayRx = { id: transport.id, timestamp: transport.timestamp, bytes, ...(rateBps !== undefined ? { rateBps } : {}) };
+  }
+  const rtt = num(transport, 'smoothedRtt');
+  const rx = relayRx?.id === transport.id ? relayRx.rateBps : undefined;
+  return { ...(rtt !== undefined ? { rttMs: rtt * 1000 } : {}), ...(rx !== undefined ? { rxBps: rx } : {}) };
+}
+
 /** The relay's report on this session: what it measures of the upload. */
 function relayCells(): string {
   const report = currentSessionTrack?.serverReport;
   if (!report) return '';
-  const num = (set: MetricSet | undefined, k: string): number | undefined =>
-    (typeof set?.[k] === 'number' ? set[k] as number : undefined);
-  const session = report.sets.find((x) => x.type === 'session');
-  const transport = report.sets.find((x) => x.type === 'transport' && x.id === session?.['transportId'])
-    ?? report.sets.find((x) => x.type === 'transport');
+  const { session, transport } = relaySets();
   const ageS = Math.max(0, (Date.now() - report.receivedAt) / 1000);
   const who = report.reporter['relay'] === true || report.reporter['role'] === 'relay' ? 'Relay' : 'Server';
   const cells = [section(`${who} Metrics · ${ageS < 10 ? ageS.toFixed(1) : Math.round(ageS)} s ago`)];
   if (session?.['state'] !== undefined) cells.push(cell('session', esc(session['state']), 'str'));
   if (transport) {
     const bytes = num(transport, 'bytesReceived');
-    if (bytes !== undefined && (relayRx?.id !== transport.id || relayRx.timestamp !== transport.timestamp)) {
-      // Only between reports close together: the panel may have been closed in between.
-      const prev = relayRx?.id === transport.id && transport.timestamp - relayRx.timestamp <= 10_000 ? relayRx : null;
-      const rateBps = prev && transport.timestamp > prev.timestamp && bytes >= prev.bytes
-        ? ((bytes - prev.bytes) * 8 * 1000) / (transport.timestamp - prev.timestamp) : undefined;
-      relayRx = { id: transport.id, timestamp: transport.timestamp, bytes, ...(rateBps !== undefined ? { rateBps } : {}) };
-    }
     cells.push(
       fig('rtt smoothed', num(transport, 'smoothedRtt'), 1, 'ms', 1e-3),
       fig('rtt min', num(transport, 'minRtt'), 1, 'ms', 1e-3),
@@ -1008,11 +1036,7 @@ async function renderTransport(): Promise<void> {
   renderRaw();
 }
 
-// An open panel asks the relay for its session and transport figures; a closed one withdraws it.
-advPanel.addEventListener('toggle', () => {
-  currentSessionTrack?.setOwnRequest(advPanel.open ? PANEL_SERVER_REQUEST : null);
-  void renderTransport();
-});
+advPanel.addEventListener('toggle', () => { void renderTransport(); });
 
 /** Read each track's send stream stats, for the metrics strip and the reports. */
 async function pollUploadStreams(): Promise<void> {
@@ -1029,9 +1053,69 @@ async function pollUploadStreams(): Promise<void> {
   uploadStreams = { video, audio };
 }
 
+// ── Charts under the metrics strip, sampled each second ──
+const CHART_SPAN_MS = 60_000;
+const CHART = {
+  grid: '#667', mark: 'rgba(204, 68, 68, 0.55)', sent: '#4d4', relay: '#b8c2d0',
+  audio: '#6cf', video: '#a98cf0', avg: '#d9c25c', max: '#e07a7a',
+};
+/** Sent, received at the relay, and the encoder's target, kbps. */
+const uploadChart = new SparkSeries(3, CHART_SPAN_MS);
+/** Unsent bytes, audio and video, KB; marks where frames were dropped. */
+const backlogChart = new SparkSeries(2, CHART_SPAN_MS);
+/** Encode time per frame, average and max over each second, ms. */
+const encodeChart = new SparkSeries(2, CHART_SPAN_MS);
+const rttChart = new SparkSeries(1, CHART_SPAN_MS);
+let droppedSeen = 0;
+
+function sampleCharts(): void {
+  const relay = sampleRelay();
+  const p = currentPublisher;
+  const now = performance.now();
+  const since = { ...encodeSince };
+  Object.assign(encodeSince, { sum: 0, count: 0, max: 0 });
+  if (!p) return;
+  const videoTargetBps = uploadBitrate?.currentBps ?? videoBitrate;
+  uploadChart.push(now, aKbps + vKbps, relay.rxBps !== undefined ? relay.rxBps / 1000 : Number.NaN, (videoTargetBps + audioTargetBps) / 1000);
+  const unsentKb = (s: SendStreamTotals | null) => (s ? (s.bytesWritten - s.bytesSent) / 1024 : Number.NaN);
+  backlogChart.push(now, unsentKb(uploadStreams.audio), unsentKb(uploadStreams.video));
+  const dropped = p.videoDropCount + p.audioDropCount;
+  if (dropped > droppedSeen) backlogChart.mark(now);
+  droppedSeen = dropped;
+  encodeChart.push(now, since.count ? since.sum / since.count : Number.NaN, since.count ? since.max : Number.NaN);
+  rttChart.push(now, relay.rttMs ?? Number.NaN);
+}
+
+const chartCanvas = (id: string) => document.getElementById(id) as HTMLCanvasElement;
+const chartLabel = (id: string, html: string) => { document.getElementById(id)!.innerHTML = html; };
+const fixed = (v: number | undefined, digits: number, scale = 1) => (v === undefined ? '—' : (v / scale).toFixed(digits));
+
+function renderCharts(): void {
+  const now = performance.now();
+  const opts = { grid: CHART.grid, mark: CHART.mark };
+  chartLabel('ch-up-label', `upload: <b>${fixed(uploadChart.last(0), 2, 1000)}</b> · relay <b class="r">${fixed(uploadChart.last(1), 2, 1000)}</b>`
+    + ` · target ${fixed(uploadChart.last(2), 2, 1000)} Mbps`);
+  drawSparkline(chartCanvas('ch-up'), uploadChart, now,
+    [{ index: 2, color: CHART.grid, dashed: true }, { index: 1, color: CHART.relay }, { index: 0, color: CHART.sent }], opts);
+  const p = currentPublisher;
+  const dropped = p ? p.videoDropCount + p.audioDropCount : 0;
+  chartLabel('ch-backlog-label', `backlog: a:<b class="a">${fixed(backlogChart.last(0), 0)}</b>/v:<b class="v">${fixed(backlogChart.last(1), 0)}</b> KB`
+    + (dropped > 0 ? ` · dropped <b class="warn">${dropped}</b>` : ''));
+  drawSparkline(chartCanvas('ch-backlog'), backlogChart, now,
+    [{ index: 0, color: CHART.audio }, { index: 1, color: CHART.video }], { ...opts, floor: 4 });
+  chartLabel('ch-enc-label', `encode: avg <b class="avg">${fixed(encodeChart.last(0), 1)}</b> · max <b class="max">${fixed(encodeChart.last(1), 0)}</b> ms`);
+  drawSparkline(chartCanvas('ch-enc'), encodeChart, now,
+    [{ index: 0, color: CHART.avg }, { index: 1, color: CHART.max }], { ...opts, refLine: frameBudgetMs });
+  const served = currentSessionTrack?.serverReport != null;
+  chartLabel('ch-rtt-label', served ? `relay rtt: <b>${fixed(rttChart.last(0), 0)}</b> ms` : 'relay rtt: <b class="na">n/a</b>');
+  drawSparkline(chartCanvas('ch-rtt'), rttChart, now, [{ index: 0, color: CHART.sent }], { ...opts, floor: 20 });
+}
+
 setInterval(() => {
   void pollUploadStreams();
   renderMetrics();
+  sampleCharts();
+  renderCharts();
   renderStatusStats();
   void renderTransport();
   logSnapshot();
@@ -1546,6 +1630,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       width = settings?.width ?? 1280;
       height = settings?.height ?? 720;
       fps = settings?.frameRate ?? 30;
+      frameBudgetMs = 1000 / fps;
       log(`Video: ${width}x${height} @ ${fps}fps`);
 
       const audioTrack = stream.getAudioTracks()[0];
@@ -1607,6 +1692,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         ctx.onCancel(() => { try { ae.destroy(); } catch { /* already destroyed */ } });
         audioEncoder = ae;
         ae.configure(activeAudioCodec, audio.sampleRate, audio.channels, { bitrate: audioBitrate });
+        audioTargetBps = audioBitrate;
         log(`Audio encoder: ${activeAudioCodec} @ ${audioBitrate / 1000}kbps (${audio.sampleRate}Hz, ${audio.channels}ch)`);
       }
       // Disposal is handled per-encoder by the adoptions above.
@@ -1858,11 +1944,14 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // The relay's `.session/analytics`: its reports on this session, and this broadcaster's when it asks.
       // Its own metrics instance, so the catalog-track reporter's rates are not sampled twice.
       const sessionTrackMetrics = new BroadcastMetrics(sessionNumber);
+      let sessionTrack: SessionAnalytics | null = null;
       const newTrack = newSessionTrack(conn, {
         reporterId: reporting.reporterId, reporter: reporterInfo, log,
         collect: async (now) => sessionTrackMetrics.sets(await sample(now)),
+        // The request rides the track the relay subscribed to: a track published only to carry it is refused.
+        onReporting: (ms) => { if (ms !== null) sessionTrack?.setOwnRequest(SERVER_REQUEST); },
       });
-      const sessionTrack = newTrack ? ctx.adopt(newTrack, (t) => t.stop()) : null;
+      sessionTrack = newTrack ? ctx.adopt(newTrack, (t) => t.stop()) : null;
       conn.onClose = (error, reason) => {
         endReport?.({ errorCode: error, reason });
         endReport = null;
@@ -1976,7 +2065,6 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       }
       if (sessionTrack) {
         currentSessionTrack = sessionTrack;
-        if (advPanel.open) sessionTrack.setOwnRequest(PANEL_SERVER_REQUEST);
         readRelaySessionTrack(sessionTrack, requests);
       }
       return session;
