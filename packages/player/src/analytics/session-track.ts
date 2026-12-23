@@ -155,6 +155,8 @@ export class SessionAnalytics {
   private stopped = false;
   /** Set until OWN_REQUEST_PUBLISH_DELAY_MS after the session track was made. */
   private holdTimer: ReturnType<typeof setTimeout> | null;
+  /** The server's SUBSCRIBEs being accepted. */
+  private accepting = 0;
 
   constructor(private readonly conn: SessionTrackConnection, private readonly opts: SessionAnalyticsOptions) {
     this.reporterId = opts.reporterId ?? newReporterId();
@@ -328,7 +330,7 @@ export class SessionAnalytics {
     if (this.stopped || !isRequestStreamDraft(this.conn.draftVersion)) return;
     const needed = this.serverAsks() || this.ownRequest !== null || this.withdrawPending;
     if (!this.out && needed && !this.publishRefused) {
-      if (this.holdTimer !== null && !this.serverAsks()) return;
+      if ((this.holdTimer !== null || this.accepting > 0) && !this.serverAsks()) return;
       this.publish();
     } else if (this.out?.mode === 'published' && !needed) {
       const out = this.out;
@@ -352,10 +354,17 @@ export class SessionAnalytics {
 
   private async serve(requestId: bigint): Promise<void> {
     const alias = this.opts.nextAlias();
+    this.accepting++;
+    let accepted = true;
     try {
       await this.conn.acceptSubscribe(requestId, alias);
     } catch (err) {
+      accepted = false;
       this.opts.log?.warn('Analytics: accepting the SUBSCRIBE to .session/analytics failed: %s', (err as Error)?.message ?? String(err));
+    }
+    this.accepting--;
+    if (!accepted) {
+      this.reconcile();
       return;
     }
     if (this.stopped) return;

@@ -285,6 +285,24 @@ describe('SessionAnalytics', () => {
     await track.stop();
   });
 
+  it('does not publish for its request while a SUBSCRIBE that came in time is still being accepted', async () => {
+    vi.useFakeTimers();
+    const { conn } = fakeConn();
+    let accept!: () => void;
+    conn.acceptSubscribe.mockImplementation(() => new Promise<void>((r) => { accept = r; }));
+    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 4n });
+    track.setOwnRequest({ metricSets: ['transport'], intervalMs: 2000 });
+    await vi.advanceTimersByTimeAsync(1_900);
+    track.onSubscribe(1n, [te.encode('.session')], te.encode('analytics'));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(conn.publish).not.toHaveBeenCalled();
+    accept();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(conn.publish).not.toHaveBeenCalled();
+    expect(sentReports(conn).at(-1)).toEqual(expect.objectContaining({ reportRequest: { metricSets: ['transport'], reportInterval: 2000 } }));
+    await track.stop();
+  });
+
   it('holds reports while the server keeps its subscription at Forward State 0', async () => {
     vi.useFakeTimers();
     const { conn } = fakeConn();

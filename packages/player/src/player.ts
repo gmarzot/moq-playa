@@ -6875,10 +6875,11 @@ export class MoqtPlayer {
     const n = this.sessionNumber(conn);
     const sessionId = setLabel('session', n);
     const transportId = setLabel('transport', n);
+    // Read at `now`, before the wait for transport stats.
+    const stats = this.stats;
     const transport = await conn.getTransportStats();
     // Without getStats() (Chrome), the streams and datagrams the connection counted itself.
     const counts = conn.transportCounts;
-    const stats = this.stats;
     const sets: MetricSet[] = [this.sessionSetFor(conn, n, now, transport || counts ? transportId : undefined)];
     if (transport || counts) {
       let lost = measures.lost.get(conn);

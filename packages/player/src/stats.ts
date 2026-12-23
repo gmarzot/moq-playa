@@ -147,8 +147,8 @@ export interface PlayerStats {
    */
   readonly ongoingStallMs: number;
   /**
-   * Time stalled after startup (ms), as Metric Reports carry it: completed episodes, those ended by pause, seek,
-   * rebuild or teardown up to their end, and the one in progress. Never decreases.
+   * Time stalled after the first frame (ms), as Metric Reports carry it: completed episodes, those ended by pause,
+   * seek, rebuild or teardown up to their end, and the one in progress. Never decreases.
    */
   readonly stallTimeMs: number;
   /** Number of decode errors. */
@@ -281,7 +281,7 @@ export class StatsAccumulator {
   private _totalStallDurationMs = 0;
   /** Onset (Date.now()) of the detected, not yet ended stall episode. */
   private _stallOnsetMs: number | null = null;
-  /** Stall time of episodes ended without recovery, up to their end (ms). */
+  /** Stall time after the first frame of episodes that ended, recovered or not (ms). */
   private _endedStallMs = 0;
   /** The largest stall time reported, so that figure never falls. */
   private _stallTimeMs = 0;
@@ -459,13 +459,20 @@ export class StatsAccumulator {
    */
   recordStallRecovered(durationMs: number): void {
     this._totalStallDurationMs += durationMs;
+    this._endedStallMs += this.stalledAfterFirstFrame(Date.now() - durationMs, Date.now());
     this._stallOnsetMs = null;
   }
 
   /** End a detected episode without completing it (pause, seek, rebuild, teardown). */
   cancelStall(): void {
-    if (this._stallOnsetMs !== null) this._endedStallMs += Math.max(0, Date.now() - this._stallOnsetMs);
+    if (this._stallOnsetMs !== null) this._endedStallMs += this.stalledAfterFirstFrame(this._stallOnsetMs, Date.now());
     this._stallOnsetMs = null;
+  }
+
+  /** The part of a stall from `startMs` to `endMs` (Date.now() times) after the first frame. */
+  private stalledAfterFirstFrame(startMs: number, endMs: number): number {
+    const first = this._firstFrameRenderedMs;
+    return first === null ? 0 : Math.max(0, endMs - Math.max(startMs, first));
   }
 
   /**
@@ -484,6 +491,7 @@ export class StatsAccumulator {
     if (this._stallOnsetMs === null) this._stallCount++;
     this._stallOnsetMs = null;
     this._totalStallDurationMs += durationMs;
+    this._endedStallMs += this.stalledAfterFirstFrame(Date.now() - durationMs, Date.now());
   }
 
   /** Record a decode error. */
@@ -658,8 +666,8 @@ export class StatsAccumulator {
       pauseCount: this._pauseCount,
       totalPauseDurationMs: this._accumulatedPauseMs + (this._pausedAtMs === null ? 0 : Math.max(0, now - this._pausedAtMs)),
       ongoingStallMs: this._stallOnsetMs === null ? 0 : Math.max(0, now - this._stallOnsetMs),
-      stallTimeMs: this._stallTimeMs = Math.max(this._stallTimeMs, this._totalStallDurationMs + this._endedStallMs
-        + (this._stallOnsetMs === null ? 0 : Math.max(0, now - this._stallOnsetMs))),
+      stallTimeMs: this._stallTimeMs = Math.max(this._stallTimeMs, this._endedStallMs
+        + (this._stallOnsetMs === null ? 0 : this.stalledAfterFirstFrame(this._stallOnsetMs, now))),
       decodeErrorCount: this._decodeErrorCount,
       recoveryActionCount: this._recoveryActionCount,
 
