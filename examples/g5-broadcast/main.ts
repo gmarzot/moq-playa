@@ -1796,6 +1796,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
                 sessionUid: conn.sessionUid,
                 namespace,
                 transport: await conn.getTransportStats(),
+                transportCounts: conn.transportCounts,
                 counters: {
                   videoFrames: p.frameCount, keyframes: p.keyframeCount, videoBytes: p.videoByteCount,
                   audioChunks: p.audioChunkCount, audioBytes: p.audioByteCount,

@@ -27,29 +27,41 @@ export class LostPackets {
   }
 }
 
+/** Streams and datagrams the endpoint counted itself. */
+export interface TransportCountsLike {
+  readonly streamsOpened: number;
+  readonly datagramsSent: number;
+  readonly datagramsReceived: number;
+}
+
 /**
- * A `transport` set from WebTransport connection stats; RTTs arrive in ms and are reported in
+ * A `transport` set from WebTransport connection stats, where the browser has them, and from
+ * the streams and datagrams the endpoint counted itself. RTTs arrive in ms and are reported in
  * seconds. `lost` belongs to the connection.
  * @see draft-marzot-moq-analytics, WebTransport Statistics
  */
 export function transportSet(
-  id: string, sessionId: string, timestamp: number, stats: FlatTransportStats, lost: LostPackets,
+  id: string, sessionId: string, timestamp: number, stats: FlatTransportStats | null, lost: LostPackets,
+  counts?: TransportCountsLike,
 ): MetricSet {
-  const payload = stats['bytesSent'];
-  const overhead = stats['bytesSentOverhead'];
+  const payload = stats?.['bytesSent'];
+  const overhead = stats?.['bytesSentOverhead'];
   return metricSet('transport', id, timestamp, {
     sessionId,
     bytesSent: payload !== undefined && overhead !== undefined ? payload + overhead : undefined,
-    bytesReceived: stats['bytesReceived'],
-    packetsSent: stats['packetsSent'],
-    packetsReceived: stats['packetsReceived'],
-    packetsLost: lost.update(stats['packetsLost']),
-    latestRtt: ms(stats['latestRtt']),
-    minRtt: ms(stats['minRtt']),
-    smoothedRtt: ms(stats['smoothedRtt']),
-    rttVar: ms(stats['rttVariation']),
-    availableBitrate: stats['estimatedSendRate'],
-    datagramsLost: stats['datagrams.lostOutgoing'],
+    bytesReceived: stats?.['bytesReceived'],
+    packetsSent: stats?.['packetsSent'],
+    packetsReceived: stats?.['packetsReceived'],
+    packetsLost: stats ? lost.update(stats['packetsLost']) : undefined,
+    latestRtt: ms(stats?.['latestRtt']),
+    minRtt: ms(stats?.['minRtt']),
+    smoothedRtt: ms(stats?.['smoothedRtt']),
+    rttVar: ms(stats?.['rttVariation']),
+    availableBitrate: stats?.['estimatedSendRate'],
+    streamsOpened: counts?.streamsOpened,
+    datagramsSent: counts?.datagramsSent,
+    datagramsReceived: counts?.datagramsReceived,
+    datagramsLost: stats?.['datagrams.lostOutgoing'],
   });
 }
 

@@ -17,6 +17,15 @@ describe('transport set from WebTransport stats', () => {
     expect(transportSet('transport:1', 'session:1', 9, {}, lost)).not.toHaveProperty('packetsLost');
     expect(report(7)).toBe(8);
   });
+
+  it('without stats, reports only the streams and datagrams the endpoint counted', () => {
+    const counts = { streamsOpened: 12, datagramsSent: 0, datagramsReceived: 40 };
+    expect(transportSet('transport:1', 'session:1', 9, null, new LostPackets(), counts)).toEqual({
+      type: 'transport', id: 'transport:1', timestamp: 9, sessionId: 'session:1', ...counts,
+    });
+    expect(transportSet('transport:1', 'session:1', 9, { smoothedRtt: 20 }, new LostPackets(), counts))
+      .toMatchObject({ smoothedRtt: 0.02, streamsOpened: 12, datagramsReceived: 40 });
+  });
 });
 
 describe('Histogram', () => {

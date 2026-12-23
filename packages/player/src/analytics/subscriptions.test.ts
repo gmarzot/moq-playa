@@ -31,6 +31,18 @@ describe('SubscriptionRecords', () => {
     expect(set!['responseTime']).toMatchObject({ count: 1, min: 0.04 });
   });
 
+  it('reports the group order in effect: the one sent, else the publisher\'s, else ascending', () => {
+    const { records } = at();
+    records.sent(1, 2n, 'a', ['x'], { priority: 128, groupOrder: 'descending' });
+    records.sent(1, 4n, 'b', ['x'], { priority: 128 });
+    records.sent(1, 6n, 'c', ['x'], { priority: 128 });
+    records.established(1, 2n, 1n, 'ascending');
+    records.established(1, 4n, 2n, 'descending');
+    records.established(1, 6n, 3n);
+    expect(records.sets(1, 0, () => undefined).map((s) => [s['trackName'], s['groupOrder'], s['priority']]))
+      .toEqual([['a', 'descending', 128], ['b', 'descending', 128], ['c', 'ascending', 128]]);
+  });
+
   it('counts a pause still under way, and gives an ended subscription once with its error', () => {
     const { clock, records } = at();
     records.sent(2, 6n, 'audio', ['x']);

@@ -39,4 +39,4 @@ export { SubscriptionRecords } from './subscriptions.js';
 export type { SubscriptionEnd, SubscriptionState } from './subscriptions.js';
 export type { HistogramSnapshot } from './histogram.js';
 export { sameHostCollector, tokenBytes, collectorTokens } from './collector.js';
-export type { FlatTransportStats, SessionSetInput } from './transport-sets.js';
+export type { FlatTransportStats, SessionSetInput, TransportCountsLike } from './transport-sets.js';

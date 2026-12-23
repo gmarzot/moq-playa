@@ -491,6 +491,16 @@ function loggerFor(config: MoqtPlayerConfig): { log: LoggerLike; infoLoggingEnab
   };
 }
 
+/** SUBSCRIBER_PRIORITY in effect when a subscription request carries none (draft-18 §10.2.7). */
+const DEFAULT_SUBSCRIBER_PRIORITY = 128;
+
+/** The publisher's group order from a SUBSCRIBE_OK: DEFAULT_PUBLISHER_GROUP_ORDER (draft-18 §12.5), when it has one. */
+function publisherGroupOrder(msg: ControlMessage): 'ascending' | 'descending' | undefined {
+  const props = (msg as { trackProperties?: Map<bigint, unknown[]> }).trackProperties;
+  const value = props?.get(0x22n)?.[0];
+  return value === 1n ? 'ascending' : value === 2n ? 'descending' : undefined;
+}
+
 /**
  * MOQT player — load()/play()/pause()/destroy().
  *
@@ -6681,8 +6691,10 @@ export class MoqtPlayer {
         const requestId = BigInt(id);
         this.requestsFor(conn).sent(kind, requestId);
         if (kind !== 'subscribe' || !name) return;
+        // The values in effect: MoQT's default priority when none is sent; the group order the subscriber sent, else the
+        // publisher's (filled in at SUBSCRIBE_OK).
         this.subscriptionRecords.sent(this.sessionNumber(conn), requestId, new TextDecoder().decode(name), this.namespaceFields, {
-          priority: opts.subscriberPriority !== undefined ? this.config.subscriberPriority : undefined,
+          priority: opts.subscriberPriority !== undefined ? this.config.subscriberPriority : DEFAULT_SUBSCRIBER_PRIORITY,
           groupOrder: opts.groupOrder !== undefined ? this.config.groupOrder : undefined,
         });
       },
@@ -6699,7 +6711,8 @@ export class MoqtPlayer {
     switch (msg.type) {
       case 'SUBSCRIBE_OK':
         this.subscriptionRecords.established(this.sessionNumber(conn), requestId,
-          'trackAlias' in msg ? BigInt((msg as { trackAlias: bigint | number }).trackAlias) : undefined);
+          'trackAlias' in msg ? BigInt((msg as { trackAlias: bigint | number }).trackAlias) : undefined,
+          publisherGroupOrder(msg));
         return this.requestsFor(conn).responseTo(requestId);
       case 'FETCH_OK':
       case 'REQUEST_OK':
@@ -6863,12 +6876,14 @@ export class MoqtPlayer {
     const sessionId = setLabel('session', n);
     const transportId = setLabel('transport', n);
     const transport = await conn.getTransportStats();
+    // Without getStats() (Chrome), the streams and datagrams the connection counted itself.
+    const counts = conn.transportCounts;
     const stats = this.stats;
-    const sets: MetricSet[] = [this.sessionSetFor(conn, n, now, transport ? transportId : undefined)];
-    if (transport) {
+    const sets: MetricSet[] = [this.sessionSetFor(conn, n, now, transport || counts ? transportId : undefined)];
+    if (transport || counts) {
       let lost = measures.lost.get(conn);
       if (!lost) measures.lost.set(conn, lost = new LostPackets());
-      sets.push(transportSet(transportId, sessionId, now, transport, lost));
+      sets.push(transportSet(transportId, sessionId, now, transport, lost, counts));
     }
     if (conn !== this.connection) return sets;
     sets.push(...this.requestsFor(conn).sets(n, now));

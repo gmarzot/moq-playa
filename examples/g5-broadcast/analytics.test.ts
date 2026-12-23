@@ -165,6 +165,14 @@ describe('BroadcastMetrics', () => {
     expect(sets[0]).not.toHaveProperty('transportId');
   });
 
+  it('reports a transport set from the connection\'s own counts when the browser has no stats', () => {
+    const counts = { streamsOpened: 5, datagramsSent: 120, datagramsReceived: 0 };
+    const sets = new BroadcastMetrics(1).sets({ ...sample(1, 1), counters: null, transport: null, transportCounts: counts });
+    expect(sets.map((s) => s.type)).toEqual(['session', 'transport']);
+    expect(sets[0]).toMatchObject({ transportId: 'transport:1' });
+    expect(sets[1]).toEqual({ type: 'transport', id: 'transport:1', timestamp: sets[1]!.timestamp, sessionId: 'session:1', ...counts });
+  });
+
   it('leaves out members it has no value for', () => {
     const sets = new BroadcastMetrics(1).sets({
       ...sample(1, 1), setupTimeMs: undefined, startedAt: undefined, goawayCount: undefined,
