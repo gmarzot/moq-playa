@@ -127,7 +127,7 @@ describe('SessionAnalytics', () => {
     expect(track.latestGroups).toEqual({ sent: null, received: null });
     await track.readServerTrack();
     deliver({ version: 'draft-02', sets: [] });
-    expect(track.latestGroups.received).toMatchObject({ groupId: 1n, at: 10_000 });
+    expect(track.latestGroups.received).toMatchObject({ groupId: 1n, objectId: 0n, at: 10_000 });
     expect(new TextDecoder().decode(track.latestGroups.received!.payload)).toBe('{"version":"draft-02","sets":[]}');
     expect(track.latestGroups.sent).toBeNull();
 
@@ -135,13 +135,13 @@ describe('SessionAnalytics', () => {
     await vi.advanceTimersByTimeAsync(2000);
     const sentGroup = (conn.openSubgroup.mock.calls.at(-1) as unknown as [bigint, bigint])[1];
     const { sent } = track.latestGroups;
-    expect(sent).toMatchObject({ groupId: sentGroup, at: 12_000 });
+    expect(sent).toMatchObject({ groupId: sentGroup, objectId: 0n, at: 12_000 });
     expect(sent!.payload).toBe(conn.sendObject.mock.calls.at(-1)![2]);
 
     // The latest replaces the one before; a payload that is not JSON is kept as received.
     const later = conn.subscribeTrack.mock.calls[0]![2]!.onObject!;
-    later({ kind: 'data', groupId: 2n, objectId: 0n, payload: te.encode('not json') } as unknown as MoqtObject);
-    expect(track.latestGroups.received).toMatchObject({ groupId: 2n });
+    later({ kind: 'data', groupId: 2n, objectId: 3n, payload: te.encode('not json') } as unknown as MoqtObject);
+    expect(track.latestGroups.received).toMatchObject({ groupId: 2n, objectId: 3n });
     expect(new TextDecoder().decode(track.latestGroups.received!.payload)).toBe('not json');
     await track.stop();
   });

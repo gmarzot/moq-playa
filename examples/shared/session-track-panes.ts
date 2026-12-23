@@ -37,7 +37,7 @@ export function groupLine(
   if (!group) return `${direction} · ${none}`;
   const ageS = Math.max(0, (nowMs - group.at) / 1000);
   return [
-    direction, `group ${group.groupId}`, `${group.payload.byteLength.toLocaleString('en-US')} B`,
+    direction, `group ${group.groupId} · object ${group.objectId}`, `${group.payload.byteLength.toLocaleString('en-US')} B`,
     ...(sets !== undefined ? [`${sets} set${sets === 1 ? '' : 's'}`] : []),
     `${ageS < 10 ? ageS.toFixed(1) : Math.round(ageS)} s ago`,
     ...(held ? ['held'] : []),

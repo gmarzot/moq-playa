@@ -109,9 +109,10 @@ export interface ServerSessionReport {
   readonly sets: readonly MetricSet[];
 }
 
-/** One group of `.session/analytics`: its object's payload as sent or received. */
+/** The latest report of `.session/analytics` one way: its location and payload as sent or received. */
 export interface SessionTrackGroup {
   readonly groupId: bigint;
+  readonly objectId: bigint;
   /** When it was sent or received, ms since the epoch. */
   readonly at: number;
   readonly payload: Uint8Array;
@@ -411,7 +412,7 @@ export class SessionAnalytics {
 
   private onServerObject(obj: MoqtObject): void {
     if (this.stopped || obj.kind !== 'data' || obj.payload.byteLength === 0) return;
-    this.lastReceived = { groupId: obj.groupId, at: this.now(), payload: obj.payload };
+    this.lastReceived = { groupId: obj.groupId, objectId: obj.objectId, at: this.now(), payload: obj.payload };
     let report: unknown;
     try {
       report = JSON.parse(new TextDecoder().decode(obj.payload));
