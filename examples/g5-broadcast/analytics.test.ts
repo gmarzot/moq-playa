@@ -125,6 +125,12 @@ describe('BroadcastMetrics', () => {
     expect(video).not.toHaveProperty('height');
   });
 
+  it('counts frames out of the encoder as encoded, sent or not', () => {
+    const base = sample(1_000, 1);
+    const sets = new BroadcastMetrics(1).sets({ ...base, counters: { ...base.counters!, encodedFrames: 45, encodedKeyframes: 2 } });
+    expect(sets.find((s) => s.id === 'media-source:1:video')).toMatchObject({ framesEncoded: 45, keyFramesEncoded: 2, totalEncodeTime: 0.09 });
+  });
+
   it('adds each track\'s unsent and in-flight bytes, from its open streams, as extension members', () => {
     const base = sample(1_000, 1);
     const sets = new BroadcastMetrics(1).sets({

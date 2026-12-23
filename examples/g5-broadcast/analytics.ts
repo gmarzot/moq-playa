@@ -113,6 +113,9 @@ export function broadcasterRequest(broadcastNamespace: string, options: Analytic
 export interface BroadcastCounters {
   readonly videoFrames: number;
   readonly keyframes: number;
+  /** Frames and keyframes out of the encoder this session, sent or not; absent, the sent counts stand in. */
+  readonly encodedFrames?: number | undefined;
+  readonly encodedKeyframes?: number | undefined;
   readonly videoBytes: number;
   readonly audioChunks: number;
   readonly audioBytes: number;
@@ -166,7 +169,7 @@ export interface BroadcastSample {
   };
   /** The session's requests. */
   readonly requests?: RequestTally | undefined;
-  /** Cumulative encode time, ms; null when not measured. */
+  /** Encode time this session, ms; null when not measured. */
   readonly encodeMsTotal: number | null;
   /** ms from the start of the connection to setup complete. */
   readonly setupTimeMs?: number | undefined;
@@ -225,7 +228,7 @@ export class BroadcastMetrics {
       sets.push(metricSet('media-source', `media-source:${n}:video`, s.now, {
         trackId: `outbound-track:${n}:video`, kind: 'video', codec: s.video.codec,
         bitrate: bitrateSince(mark(prev?.videoBytes), c.videoBytes, s.now),
-        framesEncoded: c.videoFrames, keyFramesEncoded: c.keyframes,
+        framesEncoded: c.encodedFrames ?? c.videoFrames, keyFramesEncoded: c.encodedKeyframes ?? c.keyframes,
         framesPerSecond: prev && s.now > prev.atMs ? ((c.videoFrames - prev.videoFrames) * 1000) / (s.now - prev.atMs) : undefined,
         keyFrameInterval: s.video.keyFrameIntervalSec,
         frameWidth: s.video.width, frameHeight: s.video.height,
