@@ -1847,8 +1847,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
             priority: AUDIO_PRIORITY, subscriptions: session.subscriptionCount('audio'),
           } } : {}),
           requests,
-          // Encode time is measured only for the status overlay or ?analytics=1.
-          encodeMsTotal: showStatus || analyticsOn ? encodeMsCumulative : null,
+          encodeMsTotal: encodeMsCumulative,
           setupTimeMs,
           startedAt,
           goawayCount,
@@ -2051,7 +2050,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       currentSession = session;
       const ve = videoEncoder!;
       ve.onChunk = (data, isKeyframe, timestamp, duration, description) => {
-        if (showStatus || analyticsOn) noteEncodeEnd(timestamp);
+        noteEncodeEnd(timestamp);
         const videoConfig = description ?? ve.description;
         if (videoConfig) noteVideoDescription(videoConfig);
         mediaPublisher.publishVideo(data, {
@@ -2078,7 +2077,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // 6. Wire capture → encoder
       capture!.onVideoFrame = (frame) => {
         noteCapture('video', frame.timestamp, ve.queueDepth);
-        if (showStatus || analyticsOn) noteEncodeStart(frame.timestamp);
+        noteEncodeStart(frame.timestamp);
         ve.encode(frame);
         frame.close();
       };
