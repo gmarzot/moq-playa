@@ -104,6 +104,20 @@ export interface ServerSessionReport {
   readonly sets: readonly MetricSet[];
 }
 
+/** One group of `.session/analytics`: its object's payload as sent or received. */
+export interface SessionTrackGroup {
+  readonly groupId: bigint;
+  /** When it was sent or received, ms since the epoch. */
+  readonly at: number;
+  readonly payload: Uint8Array;
+}
+
+/** The latest group each way: the client's last report sent, the server's last received. */
+export interface SessionTrackGroups {
+  readonly sent: SessionTrackGroup | null;
+  readonly received: SessionTrackGroup | null;
+}
+
 /** The session track of one session, both directions. */
 export class SessionAnalytics {
   readonly reporterId: string;
@@ -128,6 +142,8 @@ export class SessionAnalytics {
   /** The client's track: served on the server's SUBSCRIBE, or published on the session. */
   private out: { readonly mode: 'served' | 'published'; readonly publisher: AnalyticsTrackPublisher } | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private lastSent: SessionTrackGroup | null = null;
+  private lastReceived: SessionTrackGroup | null = null;
   /** The interval last passed to onReporting; null when not reporting. */
   private reportingMs: number | null = null;
   private sequence = 0;
@@ -163,6 +179,11 @@ export class SessionAnalytics {
       reporter: this.serverReporter, generatedAt: this.serverGeneratedAt, receivedAt: this.serverReceivedAt,
       sets: [...this.serverSets.values()],
     };
+  }
+
+  /** The latest group each way, payloads as on the wire. */
+  get latestGroups(): SessionTrackGroups {
+    return { sent: this.lastSent, received: this.lastReceived };
   }
 
   /**
@@ -266,6 +287,8 @@ export class SessionAnalytics {
     };
     const sent = await out.publisher.send(report);
     if (sent) {
+      const group = out.publisher.lastGroup;
+      if (group) this.lastSent = { ...group, at: this.now() };
       this.sequence++;
       if (withdrawing) {
         this.withdrawPending = false;
@@ -364,6 +387,7 @@ export class SessionAnalytics {
 
   private onServerObject(obj: MoqtObject): void {
     if (this.stopped || obj.kind !== 'data' || obj.payload.byteLength === 0) return;
+    this.lastReceived = { groupId: obj.groupId, at: this.now(), payload: obj.payload };
     let report: unknown;
     try {
       report = JSON.parse(new TextDecoder().decode(obj.payload));

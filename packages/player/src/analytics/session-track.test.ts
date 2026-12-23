@@ -120,6 +120,32 @@ describe('SessionAnalytics', () => {
     expect(collect.mock.calls.length).toBe(calls);
   });
 
+  it('keeps the latest group each way, payloads as on the wire, unparsable ones too', async () => {
+    vi.useFakeTimers({ now: 10_000 });
+    const { conn, deliver } = fakeConn();
+    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 9n, reporter: {} });
+    expect(track.latestGroups).toEqual({ sent: null, received: null });
+    await track.readServerTrack();
+    deliver({ version: 'draft-02', sets: [] });
+    expect(track.latestGroups.received).toMatchObject({ groupId: 1n, at: 10_000 });
+    expect(new TextDecoder().decode(track.latestGroups.received!.payload)).toBe('{"version":"draft-02","sets":[]}');
+    expect(track.latestGroups.sent).toBeNull();
+
+    track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
+    await vi.advanceTimersByTimeAsync(2000);
+    const sentGroup = (conn.openSubgroup.mock.calls.at(-1) as unknown as [bigint, bigint])[1];
+    const { sent } = track.latestGroups;
+    expect(sent).toMatchObject({ groupId: sentGroup, at: 12_000 });
+    expect(sent!.payload).toBe(conn.sendObject.mock.calls.at(-1)![2]);
+
+    // The latest replaces the one before; a payload that is not JSON is kept as received.
+    const later = conn.subscribeTrack.mock.calls[0]![2]!.onObject!;
+    later({ kind: 'data', groupId: 2n, objectId: 0n, payload: te.encode('not json') } as unknown as MoqtObject);
+    expect(track.latestGroups.received).toMatchObject({ groupId: 2n });
+    expect(new TextDecoder().decode(track.latestGroups.received!.payload)).toBe('not json');
+    await track.stop();
+  });
+
   const sentReports = (conn: { sendObject: { mock: { calls: unknown[][] } } }) =>
     conn.sendObject.mock.calls.map((c) => JSON.parse(new TextDecoder().decode(c[2] as Uint8Array)));
   const publishOk = { type: 'PUBLISH_OK', requestId: 0n } as unknown as ControlMessage;

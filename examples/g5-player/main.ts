@@ -9,7 +9,7 @@
 
 import { Player, pickCaptureTime } from '@openmoq/playa';
 import { findAnalyticsRequest } from '@openmoq/player';
-import type { MetricSet, ServerSessionReport } from '@openmoq/player';
+import type { MetricSet, ServerSessionReport, SessionTrackGroups } from '@openmoq/player';
 import type { StreamStatsTotals, TransportInfo } from '@openmoq/webtransport';
 import type { CaptureTimeSource } from '@openmoq/playa';
 import { initBuildInfo } from '../shared/build-info.js';
@@ -133,6 +133,7 @@ import { attachRelayPicker, DEFAULT_RELAY } from '../shared/relay-list.js';
 import { attachSettingsPopup, rememberOpen, rememberedOpen, storeOpen } from '../shared/settings-popup.js';
 import '../shared/settings-popup.css';
 import { copyOnClick } from '../shared/copyable.js';
+import { mountSessionTrackPanes } from '../shared/session-track-panes.js';
 import { setBadge } from '../shared/status-badge.js';
 import { describeControlMessage } from '../shared/control-message-log.js';
 import type { BadgeTone } from '../shared/status-badge.js';
@@ -2071,14 +2072,17 @@ async function main(): Promise<void> {
     (v !== undefined ? tcell(label, String(v), '', v > 0 ? 'fault' : '') : tcell(label, 'n/a', '', 'na'));
   /** A heading on a row of its own: who measured the cells after it. */
   const section = (title: string) => `<div class="sec">${title}</div>`;
+  const serverReport = (): ServerSessionReport | null | undefined => (player as any).engine?.serverSessionReport;
+  const isRelay = (report: ServerSessionReport | null | undefined): boolean =>
+    report?.reporter['relay'] === true || report?.reporter['role'] === 'relay';
   /** The server's `.session/analytics` report about this session, from the other end of it. */
   const serverReportCells = (): string => {
-    const report = (player as any).engine?.serverSessionReport as ServerSessionReport | null | undefined;
+    const report = serverReport();
     if (!report) {
       return serverOffersReport === false
         ? section('Server Metrics') + tcell('session report', 'n/a', '', 'na', 'The server does not offer a report on this session.') : '';
     }
-    const who = report.reporter['relay'] === true || report.reporter['role'] === 'relay' ? 'Relay' : 'Server';
+    const who = isRelay(report) ? 'Relay' : 'Server';
     const ageS = Math.max(0, (Date.now() - report.receivedAt) / 1000);
     const num = (set: MetricSet | undefined, k: string): number | undefined =>
       (typeof set?.[k] === 'number' ? set[k] as number : undefined);
@@ -2189,11 +2193,18 @@ async function main(): Promise<void> {
     }
     advGrid.innerHTML = section('Browser Metrics') + cells.join('') + own + repairCells() + serverReportCells();
   };
+  const rawPanes = mountSessionTrackPanes(advPanel, 'this player', () => renderRaw());
+  function renderRaw(): void {
+    if (!advPanel.open || !rawPanes.open) return;
+    rawPanes.render((player as any).engine?.sessionTrackGroups as SessionTrackGroups | null | undefined,
+      isRelay(serverReport()) ? 'relay' : 'server');
+  }
   // An open panel asks the server for its session, transport and subscription figures; a closed one withdraws it.
   advPanel.addEventListener('toggle', () => {
     (player as any).engine?.requestServerReports?.(advPanel.open
       ? { metricSets: ['session', 'transport', 'subscription'], intervalMs: 2000 } : null);
     void renderTransport();
+    renderRaw();
   });
 
   let advTick = 0;
@@ -2201,7 +2212,10 @@ async function main(): Promise<void> {
   let latencyLowers = 0;
   setInterval(() => {
     watchVideo();
-    if (++advTick % 4 === 0) void renderTransport();
+    if (++advTick % 4 === 0) {
+      void renderTransport();
+      renderRaw();
+    }
     // The MSE adapter exists only after the catalog. Its recovery reports are
     // informational slots the engine leaves to the app.
     const ms = (player as any).engine?.mediaSource;

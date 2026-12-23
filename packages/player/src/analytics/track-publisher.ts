@@ -43,6 +43,7 @@ export class AnalyticsTrackPublisher {
   private _state: AnalyticsTrackState = 'idle';
   private requestIdOf: bigint | null = null;
   private lastGroupId = -1;
+  private lastSent: { readonly groupId: bigint; readonly payload: Uint8Array } | null = null;
   private sending = false;
   /** Stopped during a send: the track ends once it is out. */
   private endAfterSend = false;
@@ -61,6 +62,9 @@ export class AnalyticsTrackPublisher {
   ) {}
 
   get state(): AnalyticsTrackState { return this._state; }
+
+  /** The last report sent: its group and object payload; null before the first. */
+  get lastGroup(): { readonly groupId: bigint; readonly payload: Uint8Array } | null { return this.lastSent; }
 
   /** The PUBLISH's request ID, or the served SUBSCRIBE's; null before it is known. */
   get requestId(): bigint | null { return this.requestIdOf; }
@@ -133,11 +137,14 @@ export class AnalyticsTrackPublisher {
         ...(isRequestStreamDraft(this.conn.draftVersion) ? { firstObject: true } : {}),
       });
       this.lastGroupId = groupId;
+      let payload: Uint8Array | undefined;
       try {
-        await this.conn.sendObject(sid, 0n, encodeReportJson(report));
+        payload = encodeReportJson(report);
+        await this.conn.sendObject(sid, 0n, payload);
       } finally {
         await this.conn.closeSubgroup(sid);
       }
+      this.lastSent = { groupId: BigInt(groupId), payload };
       return true;
     } catch (err) {
       if (this.forwardPaused()) return false;
