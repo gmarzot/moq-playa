@@ -137,13 +137,14 @@ export class AnalyticsTrackPublisher {
         ...(isRequestStreamDraft(this.conn.draftVersion) ? { firstObject: true } : {}),
       });
       this.lastGroupId = groupId;
-      const payload = encodeReportJson(report);
+      let payload: Uint8Array | undefined;
       try {
+        payload = encodeReportJson(report);
         await this.conn.sendObject(sid, 0n, payload);
-        this.lastSent = { groupId: BigInt(groupId), payload };
       } finally {
         await this.conn.closeSubgroup(sid);
       }
+      this.lastSent = { groupId: BigInt(groupId), payload };
       return true;
     } catch (err) {
       if (this.forwardPaused()) return false;

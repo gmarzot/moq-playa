@@ -138,6 +138,29 @@ describe('AnalyticsTrackPublisher', () => {
     expect(broken.calls.filter((c) => c.op === 'closeSubgroup')).toHaveLength(1);
   });
 
+  it('keeps the last group only once its stream closed, and closes the stream when encoding fails', async () => {
+    const conn = fakeConnection();
+    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'analytics', 1n);
+    await pub.start();
+    pub.onControlMessage(ok(7n));
+    expect(pub.lastGroup).toBeNull();
+    expect(await pub.send(report(1000))).toBe(true);
+    expect(pub.lastGroup).toEqual({ groupId: 1000n, payload: conn.calls.find((c) => c.op === 'sendObject')!.args[2] });
+
+    conn.closeSubgroup = async () => { throw new Error('reset'); };
+    expect(await pub.send(report(2000))).toBe(false);
+    expect(pub.lastGroup?.groupId).toBe(1000n);
+
+    const unencodable = fakeConnection();
+    const p2 = new AnalyticsTrackPublisher(unencodable, ['a'], 'analytics', 1n);
+    await p2.start();
+    p2.onControlMessage(ok(7n));
+    const bad = { ...report(5), sets: [{ type: 'x', id: 'x', timestamp: 5, n: 1n }] } as unknown as MetricReport;
+    expect(await p2.send(bad)).toBe(false);
+    expect(unencodable.calls.map((c) => c.op)).toEqual(['publish', 'openSubgroup', 'closeSubgroup']);
+    expect(p2.lastGroup).toBeNull();
+  });
+
   it('holds reports while the peer pauses the track, and resumes', async () => {
     const conn = fakeConnection();
     let forward = false;

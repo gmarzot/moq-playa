@@ -19,7 +19,15 @@ export function groupText(group: SessionTrackGroup, laidOut: boolean): { readonl
     return { text: wire };
   }
   const sets = (parsed as { sets?: unknown } | null)?.sets;
-  return { text: laidOut ? JSON.stringify(parsed, null, 2) : wire, ...(Array.isArray(sets) ? { sets: sets.length } : {}) };
+  let text = wire;
+  if (laidOut) {
+    try {
+      text = JSON.stringify(parsed, null, 2);
+    } catch {
+      // Too deeply nested to lay out: shown as on the wire.
+    }
+  }
+  return { text, ...(Array.isArray(sets) ? { sets: sets.length } : {}) };
 }
 
 /** The line over a pane: direction, then group, size, sets and age. */
@@ -47,6 +55,8 @@ interface Pane {
   readonly pre: HTMLPreElement;
   readonly line: HTMLDivElement;
   shown: SessionTrackGroup | null;
+  /** The other end's name when the shown group arrived, kept while held. */
+  peer: string;
   sets: number | undefined;
 }
 
@@ -89,7 +99,7 @@ export function mountSessionTrackPanes(parent: HTMLElement, self: string, onTogg
     const column = el('div', 'st-pane');
     column.append(line, wrap);
     grid.append(column);
-    return { pre, line, shown: null, sets: undefined };
+    return { pre, line, shown: null, peer: 'server', sets: undefined };
   };
   const sent = pane();
   const received = pane();
@@ -103,7 +113,8 @@ export function mountSessionTrackPanes(parent: HTMLElement, self: string, onTogg
   };
   showView();
 
-  const fill = (p: Pane, group: SessionTrackGroup | null, force: boolean): void => {
+  const fill = (p: Pane, group: SessionTrackGroup | null, peer: string, force: boolean): void => {
+    if (!held) p.peer = peer;
     if (!force && group === p.shown) return;
     p.shown = group;
     const top = p.pre.scrollTop;
@@ -120,13 +131,14 @@ export function mountSessionTrackPanes(parent: HTMLElement, self: string, onTogg
   const render = (groups: SessionTrackGroups | null | undefined, peer: string, force = false): void => {
     last = { groups, peer };
     if (!box.open) return;
-    fill(sent, held ? sent.shown : groups?.sent ?? null, force);
-    fill(received, held ? received.shown : groups?.received ?? null, force);
+    fill(sent, held ? sent.shown : groups?.sent ?? null, peer, force);
+    fill(received, held ? received.shown : groups?.received ?? null, peer, force);
     const now = Date.now();
     // The title carries the whole line where the pane is too narrow for it.
-    sent.line.textContent = sent.line.title = groupLine(`${self} → ${peer}`, sent.shown, sent.sets, now, held, 'nothing sent yet');
+    sent.line.textContent = sent.line.title =
+      groupLine(`${self} → ${sent.peer}`, sent.shown, sent.sets, now, held, 'nothing sent yet');
     received.line.textContent = received.line.title =
-      groupLine(`${peer} → ${self}`, received.shown, received.sets, now, held, 'nothing received yet');
+      groupLine(`${received.peer} → ${self}`, received.shown, received.sets, now, held, 'nothing received yet');
   };
 
   view.addEventListener('click', () => {

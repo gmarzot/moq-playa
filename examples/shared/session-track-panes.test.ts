@@ -12,6 +12,11 @@ describe('groupText', () => {
     expect(groupText(group(wire), false)).toEqual({ text: wire, sets: 2 });
   });
 
+  it('falls back to the wire form when a report is too deeply nested to lay out', () => {
+    const deep = `{"sets":[],"extra":${'['.repeat(8000)}0${']'.repeat(8000)}}`;
+    expect(groupText(group(deep), true)).toEqual({ text: deep, sets: 0 });
+  });
+
   it('gives a payload that is not JSON as received, and no count without sets', () => {
     expect(groupText(group('not json'), true)).toEqual({ text: 'not json' });
     expect(groupText(group('{"version":"draft-02"}'), true)).toEqual({ text: '{\n  "version": "draft-02"\n}' });
