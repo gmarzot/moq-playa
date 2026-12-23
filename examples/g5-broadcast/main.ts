@@ -834,12 +834,12 @@ let fpsEnc = 0, vKbps = 0, aKbps = 0;
 /** When frames went into the encoder, by capture stamp. */
 const encodeStartMs = new Map<number, number>();
 let encodeMsTotal = 0, encodeMsCount = 0, statusStatsAtMs = 0;
-/** Encode time since the page loaded, ms, for the analytics media-source set. */
-let encodeMsCumulative = 0;
+/** Encode time (ms), frames and keyframes out of the encoder since the page loaded; each session reports its own share. */
+let encodeMsCumulative = 0, encodedFrames = 0, encodedKeyframes = 0;
 
 function noteEncodeStart(stampUs: number): void {
-  // Frames the encoder drops never come back.
-  if (encodeStartMs.size >= 256) encodeStartMs.clear();
+  // Frames the encoder drops never come back: the oldest start goes first.
+  if (encodeStartMs.size >= 256) encodeStartMs.delete(encodeStartMs.keys().next().value!);
   encodeStartMs.set(stampUs, performance.now());
 }
 
@@ -1819,6 +1819,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       const reporterInfo = detectClient().catch(() => ({})).then((client) => ({
         ...pageReporter.reporter, client: { ...client, ...pageReporter.reporter.client },
       }));
+      const encodeBase = { ms: encodeMsCumulative, frames: encodedFrames, keyframes: encodedKeyframes };
       /** This session's figures at `now`, for the broadcaster's reports. */
       const sample = async (now: number): Promise<BroadcastSample> => {
         const p = session.publisher;
@@ -1835,6 +1836,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
             videoGroups: p.videoGroupCount, audioGroups: p.audioGroupCount,
             videoUpload: uploadStreams.video, audioUpload: uploadStreams.audio,
             videoDropped: p.videoDropCount, audioDropped: p.audioDropCount,
+            encodedFrames: encodedFrames - encodeBase.frames, encodedKeyframes: encodedKeyframes - encodeBase.keyframes,
           },
           video: {
             codec: catalog.videoCodec, width: catalog.width, height: catalog.height,
@@ -1847,8 +1849,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
             priority: AUDIO_PRIORITY, subscriptions: session.subscriptionCount('audio'),
           } } : {}),
           requests,
-          // Encode time is measured only for the status overlay or ?analytics=1.
-          encodeMsTotal: showStatus || analyticsOn ? encodeMsCumulative : null,
+          encodeMsTotal: encodeMsCumulative - encodeBase.ms,
           setupTimeMs,
           startedAt,
           goawayCount,
@@ -2051,7 +2052,9 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       currentSession = session;
       const ve = videoEncoder!;
       ve.onChunk = (data, isKeyframe, timestamp, duration, description) => {
-        if (showStatus || analyticsOn) noteEncodeEnd(timestamp);
+        encodedFrames++;
+        if (isKeyframe) encodedKeyframes++;
+        noteEncodeEnd(timestamp);
         const videoConfig = description ?? ve.description;
         if (videoConfig) noteVideoDescription(videoConfig);
         mediaPublisher.publishVideo(data, {
@@ -2078,7 +2081,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // 6. Wire capture → encoder
       capture!.onVideoFrame = (frame) => {
         noteCapture('video', frame.timestamp, ve.queueDepth);
-        if (showStatus || analyticsOn) noteEncodeStart(frame.timestamp);
+        noteEncodeStart(frame.timestamp);
         ve.encode(frame);
         frame.close();
       };
