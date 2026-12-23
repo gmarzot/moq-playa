@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { groupLine, groupText } from './session-track-panes.js';
 
 const te = new TextEncoder();
-const group = (payload: string, at = 1_000) => ({ groupId: 1797611991212n, at, payload: te.encode(payload) });
+const group = (payload: string, at = 1_000) => ({ groupId: 1797611991212n, objectId: 7n, at, payload: te.encode(payload) });
 
 describe('groupText', () => {
   const wire = '{"version":"draft-02","sets":[{"type":"session","id":"session:1"},{"type":"transport","id":"transport:1"}]}';
@@ -27,9 +27,9 @@ describe('groupLine', () => {
   it('names the direction, group, size, sets and age, and marks a held pane', () => {
     const g = group('x'.repeat(5886), 10_000);
     expect(groupLine('this player → relay', g, 14, 11_250, false, 'nothing sent yet'))
-      .toBe('this player → relay · group 1797611991212 · 5,886 B · 14 sets · 1.3 s ago');
+      .toBe('this player → relay · group 1797611991212 · object 7 · 5,886 B · 14 sets · 1.3 s ago');
     expect(groupLine('relay → this player', g, 1, 42_000, true, 'nothing received yet'))
-      .toBe('relay → this player · group 1797611991212 · 5,886 B · 1 set · 32 s ago · held');
+      .toBe('relay → this player · group 1797611991212 · object 7 · 5,886 B · 1 set · 32 s ago · held');
   });
 
   it('says so when nothing has gone that way yet', () => {

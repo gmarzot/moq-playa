@@ -2258,9 +2258,16 @@ async function main(): Promise<void> {
       isRelay(serverReport()) ? 'relay' : 'server');
   }
   // An open panel asks the server for its session, transport and subscription figures; a closed one withdraws it.
+  // Applied again once the player exists, and to each new one, so a panel opened first still asks.
+  let panelRequest: { engine: unknown; open: boolean } | null = null;
+  const applyPanelRequest = (): void => {
+    const engine = (player as any).engine;
+    if (!engine?.requestServerReports || (panelRequest?.engine === engine && panelRequest?.open === advPanel.open)) return;
+    engine.requestServerReports(advPanel.open ? { metricSets: ['session', 'transport', 'subscription'], intervalMs: 2000 } : null);
+    panelRequest = { engine, open: advPanel.open };
+  };
   advPanel.addEventListener('toggle', () => {
-    (player as any).engine?.requestServerReports?.(advPanel.open
-      ? { metricSets: ['session', 'transport', 'subscription'], intervalMs: 2000 } : null);
+    applyPanelRequest();
     void renderTransport();
     renderTransportCharts();
     renderRaw();
@@ -2271,6 +2278,7 @@ async function main(): Promise<void> {
   let latencyLowers = 0;
   setInterval(() => {
     watchVideo();
+    applyPanelRequest();
     if (++advTick % 4 === 0) {
       void renderTransport();
       sampleTransportCharts();

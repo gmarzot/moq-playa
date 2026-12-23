@@ -145,7 +145,7 @@ describe('AnalyticsTrackPublisher', () => {
     pub.onControlMessage(ok(7n));
     expect(pub.lastGroup).toBeNull();
     expect(await pub.send(report(1000))).toBe(true);
-    expect(pub.lastGroup).toEqual({ groupId: 1000n, payload: conn.calls.find((c) => c.op === 'sendObject')!.args[2] });
+    expect(pub.lastGroup).toEqual({ groupId: 1000n, objectId: 0n, payload: conn.calls.find((c) => c.op === 'sendObject')!.args[2] });
 
     conn.closeSubgroup = async () => { throw new Error('reset'); };
     expect(await pub.send(report(2000))).toBe(false);
