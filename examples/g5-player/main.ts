@@ -134,6 +134,7 @@ import { attachSettingsPopup, rememberOpen, rememberedOpen, storeOpen } from '..
 import '../shared/settings-popup.css';
 import { copyOnClick } from '../shared/copyable.js';
 import { mountSessionTrackPanes } from '../shared/session-track-panes.js';
+import { SparkSeries, drawSparkline } from '../shared/sparkline.js';
 import { setBadge } from '../shared/status-badge.js';
 import { describeControlMessage } from '../shared/control-message-log.js';
 import type { BadgeTone } from '../shared/status-badge.js';
@@ -179,7 +180,7 @@ const prefersLight = matchMedia('(prefers-color-scheme: light)');
 let themeChoice: 'dark' | 'light' | null = null;
 
 /** Chart colours from the CSS tokens of the same names, re-read on a theme change. */
-const chartColors = { grid: '', loss: '', max: '', p50: '', p95: '', jitter: '', audio: '', video: '' };
+const chartColors = { grid: '', loss: '', max: '', p50: '', p95: '', jitter: '', audio: '', video: '', value: '' };
 /** Series line width in CSS px, from `--chart-line`. */
 let chartLine = 1;
 
@@ -2193,6 +2194,63 @@ async function main(): Promise<void> {
     }
     advGrid.innerHTML = section('Browser Metrics') + cells.join('') + own + repairCells() + serverReportCells();
   };
+  // Transport charts: bitrate sampled each second from the start, so it is full when the panel opens;
+  // the relay's figures from each of its reports, which carry transport and subscriptions only while the panel is open.
+  const TRANSPORT_SPAN_MS = 60_000;
+  /** Video received and the video bitrate the catalog advertises, kbps. */
+  const bitrateChart = new SparkSeries(2, TRANSPORT_SPAN_MS);
+  const relayRttChart = new SparkSeries(1, TRANSPORT_SPAN_MS);
+  /** Bytes the relay holds for this viewer, audio and video, KB; marks where it dropped objects. */
+  const relayQueueChart = new SparkSeries(2, TRANSPORT_SPAN_MS);
+  let relayReportAt = 0;
+  let relayDroppedSeen = 0;
+  const catalogVideoKbps = (): number => {
+    const name = (player as any).engine?.currentVideoTrack as string | undefined;
+    const track = (parsedCatalog as { tracks?: Array<{ name?: string; bitrate?: number }> } | null)?.tracks?.find((t) => t.name === name);
+    return typeof track?.bitrate === 'number' ? track.bitrate / 1000 : Number.NaN;
+  };
+  const sampleTransportCharts = (): void => {
+    const now = performance.now();
+    bitrateChart.push(now, trackKbps('video') ?? Number.NaN, catalogVideoKbps());
+    const report = serverReport();
+    if (!report || report.receivedAt === relayReportAt) return;
+    relayReportAt = report.receivedAt;
+    const transport = report.sets.find((s) => s.type === 'transport');
+    const rtt = transport?.['smoothedRtt'];
+    if (typeof rtt === 'number') relayRttChart.push(now, rtt * 1000);
+    const subs = report.sets.filter((s) => s.type === 'subscription');
+    if (subs.length === 0) return;
+    const queued = (name: string | undefined) => {
+      const q = subs.find((s) => s['trackName'] === name)?.['queuedBytes'];
+      return typeof q === 'number' ? q / 1024 : Number.NaN;
+    };
+    const engine = (player as any).engine;
+    relayQueueChart.push(now, queued(engine?.currentAudioTrack), queued(engine?.currentVideoTrack));
+    const dropped = subs.reduce((n, s) => n + (typeof s['objectsDropped'] === 'number' ? s['objectsDropped'] as number : 0), 0);
+    if (dropped > relayDroppedSeen) relayQueueChart.mark(now);
+    relayDroppedSeen = dropped;
+  };
+  const tcLabel = (id: string, html: string) => { document.getElementById(id)!.innerHTML = html; };
+  const tcFixed = (v: number | undefined, digits: number) => (v === undefined ? '—' : v.toFixed(digits));
+  const renderTransportCharts = (): void => {
+    if (!advPanel.open) return;
+    const now = performance.now();
+    const opts = { grid: chartColors.grid, mark: chartColors.loss, lineWidth: chartLine };
+    tcLabel('tc-bitrate-label', `bitrate: v:<b class="ser-v">${tcFixed(bitrateChart.last(0), 0)}</b>`
+      + ` a:<b class="ser-a">${tcFixed(trackKbps('audio') ?? undefined, 0)}</b> kbps`);
+    drawSparkline(document.getElementById('tc-bitrate') as HTMLCanvasElement, bitrateChart, now,
+      [{ index: 1, color: chartColors.grid, dashed: true }, { index: 0, color: chartColors.video }], opts);
+    const offered = serverOffersReport !== false;
+    tcLabel('tc-rtt-label', offered ? `relay rtt: <b>${tcFixed(relayRttChart.last(0), 0)}</b> ms` : 'relay rtt: <b class="na">n/a</b>');
+    drawSparkline(document.getElementById('tc-rtt') as HTMLCanvasElement, relayRttChart, now,
+      [{ index: 0, color: chartColors.value }], { ...opts, floor: 20 });
+    tcLabel('tc-queue-label', offered
+      ? `relay queue: a:<b class="ser-a">${tcFixed(relayQueueChart.last(0), 0)}</b>/v:<b class="ser-v">${tcFixed(relayQueueChart.last(1), 0)}</b> KB`
+        + (relayDroppedSeen > 0 ? ` · dropped <b class="warn">${relayDroppedSeen}</b>` : '')
+      : 'relay queue: <b class="na">n/a</b>');
+    drawSparkline(document.getElementById('tc-queue') as HTMLCanvasElement, relayQueueChart, now,
+      [{ index: 0, color: chartColors.audio }, { index: 1, color: chartColors.video }], { ...opts, floor: 4 });
+  };
   const rawPanes = mountSessionTrackPanes(advPanel, 'this player', () => renderRaw());
   function renderRaw(): void {
     if (!advPanel.open || !rawPanes.open) return;
@@ -2204,6 +2262,7 @@ async function main(): Promise<void> {
     (player as any).engine?.requestServerReports?.(advPanel.open
       ? { metricSets: ['session', 'transport', 'subscription'], intervalMs: 2000 } : null);
     void renderTransport();
+    renderTransportCharts();
     renderRaw();
   });
 
@@ -2214,6 +2273,8 @@ async function main(): Promise<void> {
     watchVideo();
     if (++advTick % 4 === 0) {
       void renderTransport();
+      sampleTransportCharts();
+      renderTransportCharts();
       renderRaw();
     }
     // The MSE adapter exists only after the catalog. Its recovery reports are

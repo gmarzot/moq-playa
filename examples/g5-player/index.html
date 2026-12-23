@@ -502,6 +502,12 @@
     }
     #adv-grid .sec:not(:first-child) { margin-top: 4px; }
     #adv-grid .row-start { grid-column-start: 1; }
+    /* Transport charts: one column, three from 680px. */
+    .adv-charts { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); margin-top: 10px; }
+    @container (min-width: 680px) { .adv-charts { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    .adv-charts .chart-label { overflow: hidden; text-overflow: ellipsis; }
+    .adv-charts .chart-label b.warn { color: var(--warn); }
+    .adv-charts .chart-label b.na { color: var(--text-na); font-weight: 400; }
     /* Each chart carries its explanation in a title tooltip. */
     .chart { cursor: help; }
     .chart .chart-label { border-bottom: 1px dotted var(--chart-rule); padding-bottom: 2px; }
@@ -879,6 +885,17 @@
     <details class="adv" id="adv-panel">
       <summary>transport metrics</summary>
       <div class="diag-grid" id="adv-grid"></div>
+      <div class="adv-charts">
+        <div class="chart" title="Video received, kbps (purple). Dashed: the video bitrate the catalog advertises. Audio in the label.">
+          <span class="chart-label" id="tc-bitrate-label">bitrate</span><canvas id="tc-bitrate"></canvas>
+        </div>
+        <div class="chart" title="Round-trip time to the relay, ms, as the relay measures it. Reported while this panel is open.">
+          <span class="chart-label" id="tc-rtt-label">relay rtt</span><canvas id="tc-rtt"></canvas>
+        </div>
+        <div class="chart" title="Bytes the relay holds for this viewer, audio (blue) and video (purple), KB. Red: objects the relay dropped. Reported while this panel is open.">
+          <span class="chart-label" id="tc-queue-label">relay queue</span><canvas id="tc-queue"></canvas>
+        </div>
+      </div>
     </details>
 
     <footer class="attrib-note">Built on <a href="https://github.com/openmoq/moq-playa" target="_blank" rel="noopener noreferrer">openmoq/moq-playa</a> · build <span data-build></span></footer>

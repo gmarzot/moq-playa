@@ -14,6 +14,8 @@ export interface BroadcastSessionTrackOptions {
   /** The broadcaster's sets for a report at `now`. */
   readonly collect: (now: number) => MetricSet[] | Promise<MetricSet[]>;
   readonly log: (line: string) => void;
+  /** Reporting to the relay started or changed interval (ms), or ended (null). */
+  readonly onReporting?: (intervalMs: number | null) => void;
 }
 
 /** Admit the relay's SUBSCRIBE to `.session/analytics`, which the session otherwise refuses. Call before connect. */
@@ -35,7 +37,10 @@ export function newSessionTrack(conn: SessionTrackConnection, opts: BroadcastSes
     onServerTrack: (served) => log(served ? 'Analytics: the relay serves session analytics' : 'Analytics: the relay has no session analytics'),
     onReportRequest: (r) => log(`Analytics: the relay's report request${r.metricSets ? `: sets ${r.metricSets.join(', ')}` : ''}`
       + `${r.intervalMs ? `, every ${r.intervalMs / 1000} s` : ''}`),
-    onReporting: (ms) => log(ms === null ? 'Analytics: reports on this session stopped' : `Analytics: reports on this session every ${ms / 1000} s`),
+    onReporting: (ms) => {
+      log(ms === null ? 'Analytics: reports on this session stopped' : `Analytics: reports on this session every ${ms / 1000} s`);
+      opts.onReporting?.(ms);
+    },
   });
 }
 
