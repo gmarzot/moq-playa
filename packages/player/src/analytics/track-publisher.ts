@@ -1,7 +1,7 @@
 /**
- * Publishes Metric Reports on an analytics track, by PUBLISH or for a peer's accepted SUBSCRIBE: one
- * report per group, the group id the report's generatedAt (kept increasing), one object per group,
- * lowest priority.
+ * Publishes Metric Reports on an analytics track, by PUBLISH or for a peer's accepted SUBSCRIBE, at the lowest
+ * priority. A report is one group of one object, or with `oneStream` the next object of the open group. A new
+ * group's id is the report's generatedAt, kept increasing.
  *
  * @see draft-marzot-moq-analytics, Analytics Tracks
  * @module
@@ -36,6 +36,22 @@ export interface AnalyticsLog {
 
 export type AnalyticsTrackState = 'idle' | 'pending' | 'active' | 'stopped';
 
+export interface AnalyticsTrackOptions {
+  /**
+   * Send reports as the objects of one open group on one stream. A new group starts after a pause, or when the
+   * stream cannot take the next object.
+   */
+  readonly oneStream?: boolean;
+}
+
+/** Longest wait for the open group's FIN before PUBLISH_DONE, ms. */
+const FIN_WAIT_MS = 2_000;
+
+function settledWithin(p: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([p, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]).finally(() => clearTimeout(timer));
+}
+
 /** Publisher priority of analytics objects: after all media. */
 export const ANALYTICS_PUBLISHER_PRIORITY = 255;
 
@@ -53,6 +69,14 @@ export class AnalyticsTrackPublisher {
   /** Serving a peer's SUBSCRIBE rather than our PUBLISH. */
   private accepted = false;
   private refusedOf = false;
+  /** The open group with `oneStream`: its stream, and the next Object ID. */
+  private group: { readonly streamId: bigint; readonly groupId: bigint; nextObjectId: bigint } | null = null;
+  /** Settles once every group close started so far has. */
+  private closing: Promise<void> = Promise.resolve();
+  /** Group FINs started and not yet settled. */
+  private finsPending = 0;
+  /** The last object written: the track's Largest Location. */
+  private written: { group: bigint; object: bigint } | null = null;
 
   constructor(
     private readonly conn: AnalyticsPublishConnection,
@@ -60,6 +84,7 @@ export class AnalyticsTrackPublisher {
     private readonly trackName: string,
     private readonly trackAlias: bigint,
     private readonly log?: AnalyticsLog,
+    private readonly opts: AnalyticsTrackOptions = {},
   ) {}
 
   get state(): AnalyticsTrackState { return this._state; }
@@ -119,6 +144,7 @@ export class AnalyticsTrackPublisher {
       case 'UNSUBSCRIBE':
         this._state = 'stopped';
         this.refusedOf = msg.type === 'REQUEST_ERROR';
+        void this.closeGroup();
         this.log?.warn('Analytics: %s ended by the peer (%s)', this.label(), msg.type);
         return true;
       default:
@@ -131,28 +157,14 @@ export class AnalyticsTrackPublisher {
     return this._state === 'active' && !this.sending && !this.forwardPaused();
   }
 
-  /** Send one report as a new group. False when not active, paused by the peer, or a send is in flight. */
+  /** Send one report. False when not active, paused by the peer, or a send is in flight. */
   async send(report: MetricReport): Promise<boolean> {
     if (!this.ready) return false;
     this.sending = true;
-    const groupId = Math.max(report.generatedAt, this.lastGroupId + 1);
     try {
-      const sid = await this.conn.openSubgroup(this.trackAlias, BigInt(groupId), 0n, {
-        publisherPriority: ANALYTICS_PUBLISHER_PRIORITY,
-        endOfGroup: true,
-        ...(isRequestStreamDraft(this.conn.draftVersion) ? { firstObject: true } : {}),
-      });
-      this.lastGroupId = groupId;
-      let payload: Uint8Array | undefined;
-      try {
-        payload = encodeReportJson(report);
-        await this.conn.sendObject(sid, 0n, payload);
-      } finally {
-        await this.conn.closeSubgroup(sid);
-      }
-      this.lastSent = { groupId: BigInt(groupId), objectId: 0n, payload };
-      return true;
+      return this.opts.oneStream ? await this.sendInGroup(report) : await this.sendGroup(report);
     } catch (err) {
+      void this.closeGroup();
       if (this.forwardPaused()) return false;
       this._state = 'stopped';
       this.log?.warn('Analytics: sending on %s failed: %s', this.label(), (err as Error)?.message ?? String(err));
@@ -160,12 +172,84 @@ export class AnalyticsTrackPublisher {
     } finally {
       this.sending = false;
       if (this.endAfterSend) void this.endTrack();
+      else if (this._state === 'stopped') void this.closeGroup();
     }
+  }
+
+  /** The report as a group of its own. */
+  private async sendGroup(report: MetricReport): Promise<boolean> {
+    const groupId = this.newGroupId(report);
+    const sid = await this.openGroup(groupId);
+    let payload: Uint8Array | undefined;
+    try {
+      payload = encodeReportJson(report);
+      await this.conn.sendObject(sid, 0n, payload);
+    } finally {
+      await this.conn.closeSubgroup(sid);
+    }
+    this.lastSent = { groupId: BigInt(groupId), objectId: 0n, payload };
+    this.written = { group: BigInt(groupId), object: 0n };
+    return true;
+  }
+
+  /** The report as the next object of the open group; a new group when there is none or its stream failed. */
+  private async sendInGroup(report: MetricReport): Promise<boolean> {
+    const payload = encodeReportJson(report);
+    const open = this.group;
+    if (open) {
+      try {
+        await this.conn.sendObject(open.streamId, open.nextObjectId, payload);
+        return this.sentInGroup(open, payload);
+      } catch (err) {
+        if (this.group === open) void this.closeGroup();
+        if (this.forwardPaused() || this._state !== 'active') return false;
+        this.log?.info('Analytics: %s starts a new group: %s', this.label(), (err as Error)?.message ?? String(err));
+      }
+    }
+    const groupId = this.newGroupId(report);
+    const group = { streamId: await this.openGroup(groupId), groupId: BigInt(groupId), nextObjectId: 0n };
+    this.group = group;
+    await this.conn.sendObject(group.streamId, 0n, payload);
+    return this.sentInGroup(group, payload);
+  }
+
+  private sentInGroup(group: { readonly groupId: bigint; nextObjectId: bigint }, payload: Uint8Array): true {
+    this.lastSent = { groupId: group.groupId, objectId: group.nextObjectId, payload };
+    this.written = { group: group.groupId, object: group.nextObjectId };
+    group.nextObjectId++;
+    return true;
+  }
+
+  private newGroupId(report: MetricReport): number {
+    return Math.max(report.generatedAt, this.lastGroupId + 1);
+  }
+
+  /** Open a subgroup stream for group `groupId`, Object 0 first. */
+  private async openGroup(groupId: number): Promise<bigint> {
+    const sid = await this.conn.openSubgroup(this.trackAlias, BigInt(groupId), 0n, {
+      publisherPriority: ANALYTICS_PUBLISHER_PRIORITY,
+      endOfGroup: true,
+      ...(isRequestStreamDraft(this.conn.draftVersion) ? { firstObject: true } : {}),
+    });
+    this.lastGroupId = groupId;
+    return sid;
+  }
+
+  /** FIN the open group's stream. */
+  private closeGroup(): Promise<void> {
+    const group = this.group;
+    this.group = null;
+    if (group) {
+      this.finsPending++;
+      const fin = this.conn.closeSubgroup(group.streamId).catch(() => {}).finally(() => { this.finsPending--; });
+      this.closing = Promise.all([this.closing, fin]).then(() => {});
+    }
+    return this.closing;
   }
 
   /** The Largest Location of this track when `requestId` is its PUBLISH, else null. */
   largestLocation(requestId: bigint): { group: bigint; object: bigint } | null {
-    return requestId === this.requestIdOf && this.lastGroupId >= 0 ? { group: BigInt(this.lastGroupId), object: 0n } : null;
+    return requestId === this.requestIdOf ? this.written : null;
   }
 
   /** End the track: PUBLISH_DONE (TRACK_ENDED) when it was accepted. */
@@ -178,6 +262,8 @@ export class AnalyticsTrackPublisher {
   }
 
   private async endTrack(): Promise<void> {
+    // A FIN the peer never takes must not hold up stop().
+    if (this.group || this.finsPending > 0) await settledWithin(this.closeGroup(), FIN_WAIT_MS);
     if (this.requestIdOf === null) return;
     const code = isRequestStreamDraft(this.conn.draftVersion) ? PublishDoneCode18.TRACK_ENDED : PublishDoneCode.TRACK_ENDED;
     try {
@@ -194,6 +280,8 @@ export class AnalyticsTrackPublisher {
       ? this.conn.getSubscribeForwardState?.(id) : this.conn.getPublishForwardState?.(id)) === false;
     if (paused !== this.paused) {
       this.paused = paused;
+      // Reports after the resume start a new group.
+      if (paused) void this.closeGroup();
       this.log?.info(paused ? 'Analytics: %s paused (Forward State 0)' : 'Analytics: %s resumed', this.label());
     }
     return paused;
