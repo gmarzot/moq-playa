@@ -136,6 +136,7 @@ import { copyOnClick } from '../shared/copyable.js';
 import { mountSessionTrackPanes } from '../shared/session-track-panes.js';
 import { SparkSeries, drawSparkline } from '../shared/sparkline.js';
 import { setBadge } from '../shared/status-badge.js';
+import { LogPanel } from '../shared/log.js';
 import { describeControlMessage } from '../shared/control-message-log.js';
 import type { BadgeTone } from '../shared/status-badge.js';
 import type { SubscriptionStatus } from '@openmoq/playa';
@@ -256,16 +257,19 @@ const catBadge = document.getElementById('cat-badge')!;
 const catCopy = document.getElementById('cat-copy') as HTMLButtonElement;
 const logCopy = document.getElementById('log-copy') as HTMLButtonElement;
 const layoutEl = document.getElementById('layout')!;
+const catalogShown = (): boolean => !layoutEl.classList.contains('cat-hidden');
+const logPanelEl = document.getElementById('log-panel') as HTMLDetailsElement;
 const logEl = document.getElementById('log')!;
+// Transport metrics and logs start collapsed; each keeps this tab's choice across reloads.
+rememberOpen(advPanel, 'g5-transport-open');
+rememberOpen(logPanelEl, 'g5-log-open');
+const logPanel = new LogPanel(logPanelEl, logEl);
 const playerContainer = document.getElementById('player-container')!;
 
 const setText = (id: string, value: string): void => {
   const el = document.getElementById(id);
   if (el) el.textContent = value;
 };
-
-/** Lines kept; the oldest are dropped past this. */
-const MAX_LOG_LINES = 2000;
 
 /** Metrics-row hover text. */
 /** The fields of the engine's AudioRepairStats this page reads. */
@@ -326,9 +330,7 @@ function log(msg: string): void {
   const ts = new Date().toLocaleTimeString('en-US', {
     hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3,
   });
-  logEl.append(`[${ts}] ${msg}\n`);
-  while (logEl.childNodes.length > MAX_LOG_LINES) logEl.firstChild!.remove();
-  logEl.scrollTop = logEl.scrollHeight;
+  logPanel.append(`[${ts}] ${msg}\n`);
 }
 
 // ─── Settings popup ──────────────────────────────────────────────────
@@ -488,13 +490,16 @@ function formatTime(ms: number): string {
 
 async function main(): Promise<void> {
   initBuildInfo(log);
+  /** Draws the catalog panel from the latest state; set once the catalog code is ready. */
+  let renderCatalogView = (): void => {};
   const setCatalogHidden = (hidden: boolean): void => {
     layoutEl.classList.toggle('cat-hidden', hidden);
     catToggle.setAttribute('aria-pressed', String(!hidden));
     catToggle.title = hidden ? 'Show the catalog' : 'Hide the catalog';
+    if (!hidden) renderCatalogView();
   };
-  // Shown by default; a hide sticks for this tab's reloads; set before relay discovery awaits.
-  setCatalogHidden(rememberedOpen('g5-catalog-open') === false);
+  // Hidden unless shown in this tab; set before relay discovery awaits.
+  setCatalogHidden(rememberedOpen('g5-catalog-open') !== true);
   catToggle.addEventListener('click', () => {
     const hidden = !layoutEl.classList.contains('cat-hidden');
     setCatalogHidden(hidden);
@@ -706,6 +711,7 @@ async function main(): Promise<void> {
   const catalogWaitingText = catMeta.textContent ?? '';
   let catalogLabelText = catalogWaitingText;
   const renderCatalogStatus = (): void => {
+    if (!catalogShown()) return;
     const retry = (player as any).engine?.catalogRetry;
     let text = catalogLabelText;
     let color = text === catalogWaitingText ? 'var(--badge-idle-fg)' : '';
@@ -808,10 +814,31 @@ async function main(): Promise<void> {
     }
     setBadge(el, 'FWD 1', 'ok', `${req} · Forward State 1`);
   };
-  const renderStatusBadges = (nowMs: number): void => {
+  /** The catalog step the bootstrap is on. */
+  const catalogStep = (phase: string | null): string =>
+    phase === null ? 'subscribe-only' : (CATALOG_PHASE_TEXT[phase] ?? phase);
+  /** Accepted, forwarding, and no catalog yet. */
+  const awaitingCatalog = (sub: SubscriptionStatus | undefined): boolean =>
+    !!sub?.established && sub.forward && !catalogArrived;
+  /** The catalog panel's status and badges, while it is shown. */
+  const showBadges = (nowMs: number): void => {
+    if (!catalogShown()) return;
     renderCatalogStatus();
     setBadge(setupBadge, 'SETUP', setupBadgeState.tone, setupBadgeState.detail);
     setBadge(nsBadge, 'SUB_NS', nsBadgeState.tone, nsBadgeState.detail);
+    const subs = player.subscriptions;
+    const catSub = subs.find((s) => s.kind === 'catalog');
+    if (awaitingCatalog(catSub)) {
+      setBadge(catBadge, 'FWD 1', 'wait',
+        `SUBSCRIBE reqId=${catSub!.requestId} · Forward State 1, but no catalog yet: ${catalogStep(player.catalogBootstrapPhase)}`);
+    } else {
+      subscriptionBadge(catBadge, catSub, nowMs);
+    }
+    for (const el of catTracks.querySelectorAll<HTMLElement>('.badge[data-track]')) {
+      subscriptionBadge(el, subs.find((s) => s.kind !== 'catalog' && s.trackName === el.dataset['track']), nowMs);
+    }
+  };
+  const renderStatusBadges = (nowMs: number): void => {
     const subs = player.subscriptions;
     noteQuietSpells(subs, nowMs);
     const catSub = subs.find((s) => s.kind === 'catalog');
@@ -822,21 +849,14 @@ async function main(): Promise<void> {
         log(`Catalog retrieval: ${CATALOG_PHASE_TEXT[phase] ?? phase}`);
       }
     }
-    if (catSub?.established && catSub.forward && !catalogArrived) {
+    if (awaitingCatalog(catSub)) {
       catalogWaitSinceMs ??= nowMs;
-      const step = phase === null ? 'subscribe-only' : (CATALOG_PHASE_TEXT[phase] ?? phase);
       if (!catalogWaitLogged && nowMs - catalogWaitSinceMs > 5_000) {
         catalogWaitLogged = true;
-        log(`No catalog 5s after SUBSCRIBE_OK (${step})`);
+        log(`No catalog 5s after SUBSCRIBE_OK (${catalogStep(phase)})`);
       }
-      setBadge(catBadge, 'FWD 1', 'wait',
-        `SUBSCRIBE reqId=${catSub.requestId} · Forward State 1, but no catalog yet: ${step}`);
-    } else {
-      subscriptionBadge(catBadge, catSub, nowMs);
     }
-    for (const el of catTracks.querySelectorAll<HTMLElement>('.badge[data-track]')) {
-      subscriptionBadge(el, subs.find((s) => s.kind !== 'catalog' && s.trackName === el.dataset['track']), nowMs);
-    }
+    showBadges(nowMs);
   };
 
   const logCongestionControl = (): void => log(`Congestion control: requested `
@@ -1195,6 +1215,8 @@ async function main(): Promise<void> {
   const renderCushionMs = (): number | null =>
     (player as any).engine?.stats?.loc?.renderCushionMs ?? null;
   let lastSyncResets = 0;
+  /** The latest stats event, drawn into the Playback grid while transport metrics is open. */
+  let lastStats: any = null;
   player.on('stats', (s: any) => {
     const syncResets: number = (player as any).engine?.stats?.loc?.syncResetCount ?? 0;
     if (syncResets > lastSyncResets) {
@@ -1202,6 +1224,14 @@ async function main(): Promise<void> {
       lastSyncResets = syncResets;
       clockDrift.disturb(performance.now());
     }
+    noteAudioDatagrams();
+    lastStats = s;
+    renderDiagGrid();
+  });
+  function renderDiagGrid(): void {
+    if (!advPanel.open || lastStats === null) return;
+    const s = lastStats;
+    const syncResets: number = (player as any).engine?.stats?.loc?.syncResetCount ?? 0;
     // `unit` renders small and muted after the value; `tone` colours the value
     // by health, so a non-zero fault counter is visible without reading labels.
     const cell = (label: string, v: string, unit = '', tone = '', unitTone = '', tip = CELL_TIPS[label]) =>
@@ -1234,7 +1264,6 @@ async function main(): Promise<void> {
     });
     // TTFF runs from connection start; the connect share goes in its tooltip.
     const connectMs: number | null = (player as any).engine?.stats?.ttffBreakdown?.setupCompleteMs ?? null;
-    noteAudioDatagrams();
     // Compared against the playout cushion, which is on screen and static: a
     // reorder settling inside it is absorbed invisibly, one settling beyond it
     // arrived later than the buffer was sized to cope with. The adaptive gap
@@ -1300,7 +1329,7 @@ async function main(): Promise<void> {
       cell('stalls', stallsNow.sec.toFixed(1), 's', FAULT(stallsNow.faults), '',
         `${CELL_TIPS['stalls']} ${stallsNow.detail}`),
     ].join('');
-  });
+  }
 
   // ── Latency & jitter sparklines (from media_object arrivals) ─────
 
@@ -2266,8 +2295,14 @@ async function main(): Promise<void> {
     engine.requestServerReports(advPanel.open ? { metricSets: ['session', 'transport', 'subscription'], intervalMs: 2000 } : null);
     panelRequest = { engine, open: advPanel.open };
   };
+  /** Draws the Playback charts from the last tick; null before the first. */
+  let drawPlayback: (() => void) | null = null;
   advPanel.addEventListener('toggle', () => {
     applyPanelRequest();
+    if (advPanel.open) {
+      renderDiagGrid();
+      drawPlayback?.();
+    }
     void renderTransport();
     renderTransportCharts();
     renderRaw();
@@ -2419,9 +2454,6 @@ async function main(): Promise<void> {
 
     const peakMs = maxFinite(latTickMaxSamples);
     const peakAt = peakMs === null ? -1 : latTickMaxSamples.indexOf(peakMs);
-    drawSpark2(latSpark, tickNowMs, latP50Samples, chartColors.p50, latP95Samples, chartColors.p95, 0, undefined,
-      peakAt >= 0 ? { atMs: sampleAtMs[peakAt]!, value: peakMs! } : null);
-    drawSpark(jitSpark, tickNowMs, jitSamples, chartColors.jitter);
     // An adaptive posture moves the buffer: show the one in force (the LOC cushion, else the MSE hold).
     const smooth = player.stats.latency;
     const cushionTargetSec: number | undefined = eng?.mediaSource?.cushionTargetSec;
@@ -2433,14 +2465,6 @@ async function main(): Promise<void> {
       latencyRaises = smooth.raises;
       latencyLowers = smooth.lowers;
     }
-    drawSpark2(cusSpark, tickNowMs, queuedASamples, chartColors.audio, queuedVSamples, chartColors.video,
-               targetNowMs, stallMarks);
-    cusAVal.textContent = aMs != null ? aMs.toFixed(0) : '—';
-    cusVVal.textContent = vMs != null ? vMs.toFixed(0) : '—';
-    // a − v, following the order the pair is printed in.
-    cusDVal.textContent = (vMs != null && aMs != null)
-      ? `${aMs - vMs >= 0 ? '+' : ''}${(aMs - vMs).toFixed(0)}` : '—';
-    cusTarget.textContent = targetNowMs ? `${targetNowMs}` : '—';
     overlayAudioMs = aMs ?? null;
     overlayVideoMs = vMs ?? null;
     overlayTargetMs = targetNowMs || null;
@@ -2495,14 +2519,10 @@ async function main(): Promise<void> {
       }
       underrunWindow = emptyUnderrunWindow();
     }
-    // Own strings only — no remote input reaches this, so markup is safe here.
     // One label for one concept: playout sped up to shed latency. CMAF does it
     // with the video element's playbackRate, LOC inside WebAudioOutput where
     // there is none to read — the value carries the difference, not the name.
     const chaseRate = audioOut ? (audioOut.chasing ? 1.02 : 1) : rateNow;
-    cusCushion.innerHTML = audioOut || rateNow !== 1
-      ? `rate: <b${chaseRate > 1 ? '' : ' class="idle"'}>${chaseRate.toFixed(2)}x</b>`
-      : '';
 
     // The chase acts on `lead`, which the panel cannot see; the queue also holds
     // the cushion and output buffering, so it alone is no contradiction. Log a
@@ -2522,45 +2542,65 @@ async function main(): Promise<void> {
       }
     }
 
-    // Nothing is on screen to be late: a figure here would describe arrivals only.
-    const STALLED = 'stalled';
-    // A publisher clock ahead of ours makes every figure here meaningless: say so instead.
-    const CLOCK = 'clock';
     const clockFault = clockAhead !== null;
-    const shown = (v: number): string => shownLatencyMs(v).toFixed(0);
-    latVal.textContent = frozen ? STALLED : clockFault ? CLOCK : latVals.length ? shown(percentile(latVals, 0.5)) : '—';
-    latP95.textContent = frozen ? STALLED : clockFault ? CLOCK : latVals.length ? shown(percentile(latVals, 0.95)) : '—';
     const clockOffset = referenceClock.offset;
-    latKind.textContent = relativeDelay ? 'relative delay' : 'latency';
-    latScreen.textContent = frozen ? STALLED : relativeDelay ? '—' : clockFault ? CLOCK
-      : screenVals.length ? shown(percentile(screenVals, 0.5))
-      : cmafPlayoutMs != null ? `≈${shown(cmafPlayoutMs)}` : '—';
     // Reports carry only frames aged with the offset in force, never the CMAF estimate.
     const reportVals = screenWindow.filter(([t]) => t >= clockAdoptedAtMs).map(([, v]) => v - driftCorrectionMs);
     liveLatencyForReportsMs = reportedLiveLatencyMs({
       medianMs: reportVals.length ? percentile(reportVals, 0.5) : null,
       clockCalibrated: clockOffset !== null, clockShared: publisherClockShared, clockFault, relativeDelay, frozen,
     });
-    latMax.textContent = frozen ? STALLED : clockFault ? CLOCK : peakMs?.toFixed(0) ?? '—';
-    for (const el of [latVal, latP95, latMax, latScreen]) el.style.color = clockFault ? 'var(--warn)' : '';
     renderOverlayLine();
-    // Drift details ride the label's hover; an empty title falls back to the chart's.
-    latLabel.title = relativeDelay
-      ? 'The stream carries media time, not a capture clock: delay above the lowest seen.'
-      : [clockAhead !== null
-          ? `Publisher timestamps are ${clockAhead.toFixed(0)} ms ahead of this page (clock error ±${errMs.toFixed(0)} ms): `
-            + 'latency is not measurable until the clocks agree.' : '',
-        latencySource ? SOURCE_TIP[latencySource] : '',
-        clockOffset
-          ? `Clock: ${(clockOffset.offsetMs >= 0 ? '+' : '') + clockOffset.offsetMs.toFixed(0)} ms against `
-            + `${new URL(clockUrl).host}, ±${(clockOffset.rttMs / 2).toFixed(0)} ms; applied to latency and E2E.`
-          : 'No clock reference answered: this machine\'s clock, uncorrected.',
-        clockDriftMsPerMin !== null
-        ? `Clock drift ${clockDriftMsPerMin.toFixed(1)} ms/min; `
-          + (clockDriftApplied ? `${driftCorrectionMs.toFixed(0)} ms removed. Constant offset remains.`
-            : 'not applied until it holds steadily across the window.')
-        : ''].filter(Boolean).join(' ');
-    jitVal.textContent = lastFinite(jitSamples)?.toFixed(1) ?? '—';
+
+    // The Playback charts and readouts as of this tick: drawn now while transport metrics is open, and when it opens.
+    drawPlayback = (): void => {
+      drawSpark2(latSpark, tickNowMs, latP50Samples, chartColors.p50, latP95Samples, chartColors.p95, 0, undefined,
+        peakAt >= 0 ? { atMs: sampleAtMs[peakAt]!, value: peakMs! } : null);
+      drawSpark(jitSpark, tickNowMs, jitSamples, chartColors.jitter);
+      drawSpark2(cusSpark, tickNowMs, queuedASamples, chartColors.audio, queuedVSamples, chartColors.video,
+                 targetNowMs, stallMarks);
+      cusAVal.textContent = aMs != null ? aMs.toFixed(0) : '—';
+      cusVVal.textContent = vMs != null ? vMs.toFixed(0) : '—';
+      // a − v, following the order the pair is printed in.
+      cusDVal.textContent = (vMs != null && aMs != null)
+        ? `${aMs - vMs >= 0 ? '+' : ''}${(aMs - vMs).toFixed(0)}` : '—';
+      cusTarget.textContent = targetNowMs ? `${targetNowMs}` : '—';
+      // Own strings only — no remote input reaches this, so markup is safe here.
+      cusCushion.innerHTML = audioOut || rateNow !== 1
+        ? `rate: <b${chaseRate > 1 ? '' : ' class="idle"'}>${chaseRate.toFixed(2)}x</b>`
+        : '';
+      // Nothing is on screen to be late: a figure here would describe arrivals only.
+      const STALLED = 'stalled';
+      // A publisher clock ahead of ours makes every figure here meaningless: say so instead.
+      const CLOCK = 'clock';
+      const shown = (v: number): string => shownLatencyMs(v).toFixed(0);
+      latVal.textContent = frozen ? STALLED : clockFault ? CLOCK : latVals.length ? shown(percentile(latVals, 0.5)) : '—';
+      latP95.textContent = frozen ? STALLED : clockFault ? CLOCK : latVals.length ? shown(percentile(latVals, 0.95)) : '—';
+      latKind.textContent = relativeDelay ? 'relative delay' : 'latency';
+      latScreen.textContent = frozen ? STALLED : relativeDelay ? '—' : clockFault ? CLOCK
+        : screenVals.length ? shown(percentile(screenVals, 0.5))
+        : cmafPlayoutMs != null ? `≈${shown(cmafPlayoutMs)}` : '—';
+      latMax.textContent = frozen ? STALLED : clockFault ? CLOCK : peakMs?.toFixed(0) ?? '—';
+      for (const el of [latVal, latP95, latMax, latScreen]) el.style.color = clockFault ? 'var(--warn)' : '';
+      // Drift details ride the label's hover; an empty title falls back to the chart's.
+      latLabel.title = relativeDelay
+        ? 'The stream carries media time, not a capture clock: delay above the lowest seen.'
+        : [clockAhead !== null
+            ? `Publisher timestamps are ${clockAhead.toFixed(0)} ms ahead of this page (clock error ±${errMs.toFixed(0)} ms): `
+              + 'latency is not measurable until the clocks agree.' : '',
+          latencySource ? SOURCE_TIP[latencySource] : '',
+          clockOffset
+            ? `Clock: ${(clockOffset.offsetMs >= 0 ? '+' : '') + clockOffset.offsetMs.toFixed(0)} ms against `
+              + `${new URL(clockUrl).host}, ±${(clockOffset.rttMs / 2).toFixed(0)} ms; applied to latency and E2E.`
+            : 'No clock reference answered: this machine\'s clock, uncorrected.',
+          clockDriftMsPerMin !== null
+          ? `Clock drift ${clockDriftMsPerMin.toFixed(1)} ms/min; `
+            + (clockDriftApplied ? `${driftCorrectionMs.toFixed(0)} ms removed. Constant offset remains.`
+              : 'not applied until it holds steadily across the window.')
+          : ''].filter(Boolean).join(' ');
+      jitVal.textContent = lastFinite(jitSamples)?.toFixed(1) ?? '—';
+    };
+    if (advPanel.open) drawPlayback();
   }, TICK_MS);
 
   // ── CMSF / MSF catalog panel ──────────────────────────────────────
@@ -2593,6 +2633,7 @@ async function main(): Promise<void> {
     const via = nowMs - datagramAudioAtMs < 3_000;
     if (via === audioViaDatagrams) return;
     audioViaDatagrams = via;
+    if (!catalogShown()) return;
     const dt = catTracks.querySelector<HTMLElement>('.cat-track.audio .dt');
     if (dt?.dataset['base'] !== undefined) dt.textContent = audioDetail(dt.dataset['base']);
   }
@@ -2655,8 +2696,14 @@ async function main(): Promise<void> {
     noteCatalogLatency(tracks);
     // Same header as the broadcaster's catalog panel.
     catalogLabelText = catalogLabel(tracks.map((t) => t.packaging), receivedVersion ?? cat?.version);
-    renderCatalogStatus();
+    parsedCatalog = cat;
+    renderCatalogView();
+  }
 
+  /** The catalog's tracks, one line each, while the catalog is shown. */
+  function renderCatalogTracks(): void {
+    if (!catalogShown()) return;
+    const tracks: any[] = (parsedCatalog as { tracks?: any[] } | null)?.tracks ?? [];
     // Display order only; the catalog keeps its published order.
     const ordered = [...tracks].sort((a, b) => trackRank(a.role ?? a.name) - trackRank(b.role ?? b.name));
     catTracks.replaceChildren(...ordered.map((t) => {
@@ -2693,9 +2740,6 @@ async function main(): Promise<void> {
       row.append(name, detail, badge);
       return row;
     }));
-
-    parsedCatalog = cat;
-    showCatalogJson();
   }
 
   // The pane shows the last full catalog as received, values untouched and
@@ -2708,6 +2752,7 @@ async function main(): Promise<void> {
   let deltasSinceReceived = 0;
   let showParsed = false;
   function showCatalogJson(): void {
+    if (!catalogShown()) return;
     const received = !showParsed && receivedCatalog !== null;
     catJson.textContent = received
       ? receivedCatalog
@@ -2816,9 +2861,15 @@ async function main(): Promise<void> {
     log(`Catalog raw #${rawSeen}: ${bytes}B ${head}`);
   });
 
-  wireCopy(logCopy, () => logEl.textContent ?? '');
+  renderCatalogView = () => {
+    if (!catalogShown()) return;
+    renderCatalogStatus();
+    renderCatalogTracks();
+    if (parsedCatalog !== null || receivedCatalog !== null) showCatalogJson();
+    showBadges(performance.now());
+  };
+  wireCopy(logCopy, () => logPanel.text());
   logCopy.addEventListener('click', (e) => e.preventDefault());
-  rememberOpen(document.getElementById('log-panel') as HTMLDetailsElement, 'g5-log-open');
   wireCopy(catCopy, () => catJson.textContent ?? '');
 
   // ── Controls ──────────────────────────────────────────────────────

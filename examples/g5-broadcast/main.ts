@@ -42,7 +42,7 @@ import {
 import {
   aacAudioSpecificConfig, buildAudioInit, buildVideoInit, MICROSECOND_TIMESCALE, opusHead,
 } from '../shared/browser/cmaf-mux.js';
-import { log } from '../shared/log.js';
+import { LogPanel, log, logTo } from '../shared/log.js';
 import { ClockReference, describeClockOffset } from '../shared/clock-sync.js';
 import { parseCertHashHex } from '../shared/relay-url.js';
 import { parseCompat } from '../shared/compat.js';
@@ -570,6 +570,13 @@ const catToggle = document.getElementById('cat-toggle') as HTMLButtonElement;
 const catCopy = document.getElementById('cat-copy') as HTMLButtonElement;
 const logCopy = document.getElementById('log-copy') as HTMLButtonElement;
 const layoutEl = document.getElementById('layout')!;
+const catalogShown = (): boolean => !layoutEl.classList.contains('cat-hidden');
+const logPanelEl = document.getElementById('log-panel') as HTMLDetailsElement;
+// Transport metrics and logs start collapsed; each keeps this tab's choice across reloads.
+rememberOpen(advPanel, 'g5-broadcast-transport-open');
+rememberOpen(logPanelEl, 'g5-broadcast-log-open');
+const logPanel = new LogPanel(logPanelEl, document.getElementById('log')!);
+logTo(logPanel);
 const startCameraBtn = document.getElementById('start-camera') as HTMLButtonElement;
 const cameraMenu = document.getElementById('camera-menu')!;
 // Phone browsers cannot capture the screen.
@@ -731,9 +738,14 @@ const catalogLabel = (packagings: unknown[], version: unknown): string => {
   return `${format} ${v.startsWith('draft-') ? v : `v${v}`}`;
 };
 
+/** The catalog last given to the panel, drawn when the catalog is shown. */
+let panelCatalog: BroadcastCatalogParams | null = null;
+
 /** Render the catalog from the SAME builder the catalog track publishes, so
- *  the panel cannot drift from the bytes on the wire. */
+ *  the panel cannot drift from the bytes on the wire. Only while the catalog is shown. */
 function renderCatalogPanel(params: BroadcastCatalogParams): void {
+  panelCatalog = params;
+  if (!catalogShown()) return;
   const bytes = buildCatalogPayload(params);
   const text = new TextDecoder().decode(bytes);
   let tracks: Array<Record<string, unknown>> = [];
@@ -789,6 +801,7 @@ function trackBadge(el: HTMLElement, status: TrackStatus | null): void {
 }
 
 function renderStatusBadges(): void {
+  if (!catalogShown()) return;
   setBadge(setupBadge, 'SETUP', setupBadgeState.tone, setupBadgeState.detail);
   setBadge(nsBadge, 'PUB_NS', nsBadgeState.tone, nsBadgeState.detail);
   trackBadge(catBadge, currentSession?.trackStatus('catalog') ?? null);
@@ -907,6 +920,14 @@ function renderMetrics(): void {
       };
     }
   }
+  renderDiagGrid();
+  renderStatusBadges();
+}
+
+/** The Broadcast grid, while transport metrics is open. */
+function renderDiagGrid(): void {
+  if (!advPanel.open) return;
+  const p = currentPublisher;
   const upS = liveSinceMs === null ? 0 : Math.floor((Date.now() - liveSinceMs) / 1000);
   const up = `${Math.floor(upS / 60)}:${String(upS % 60).padStart(2, '0')}`;
   const q = p?.queueLimits ?? { video: 0, audio: 0 };
@@ -935,7 +956,6 @@ function renderMetrics(): void {
     ] : []),
     cell('uptime', up, liveSinceMs === null ? 'idle' : 'num'),
   ].join('');
-  renderStatusBadges();
 }
 
 /** A heading on a row of its own: who measured the cells after it. */
@@ -1038,7 +1058,11 @@ async function renderTransport(): Promise<void> {
   renderRaw();
 }
 
-advPanel.addEventListener('toggle', () => { void renderTransport(); });
+advPanel.addEventListener('toggle', () => {
+  renderDiagGrid();
+  renderCharts();
+  void renderTransport();
+});
 
 /** Read each track's send stream stats, for the metrics strip and the reports. */
 async function pollUploadStreams(): Promise<void> {
@@ -1092,7 +1116,9 @@ const chartCanvas = (id: string) => document.getElementById(id) as HTMLCanvasEle
 const chartLabel = (id: string, html: string) => { document.getElementById(id)!.innerHTML = html; };
 const fixed = (v: number | undefined, digits: number, scale = 1) => (v === undefined ? '—' : (v / scale).toFixed(digits));
 
+/** The Broadcast charts, while transport metrics is open. */
 function renderCharts(): void {
+  if (!advPanel.open) return;
   const now = performance.now();
   const opts = { grid: CHART.grid, mark: CHART.mark };
   chartLabel('ch-up-label', `upload: <b>${fixed(uploadChart.last(0), 2, 1000)}</b> · relay <b class="r">${fixed(uploadChart.last(1), 2, 1000)}</b>`
@@ -1166,19 +1192,21 @@ const setCatalogHidden = (hidden: boolean): void => {
   layoutEl.classList.toggle('cat-hidden', hidden);
   catToggle.setAttribute('aria-pressed', String(!hidden));
   catToggle.title = hidden ? 'Show the catalog' : 'Hide the catalog';
+  if (hidden) return;
+  if (panelCatalog) renderCatalogPanel(panelCatalog);
+  renderStatusBadges();
 };
-// Shown by default; a hide sticks for this tab's reloads.
-setCatalogHidden(rememberedOpen('g5-broadcast-catalog-open') === false);
+// Hidden unless shown in this tab.
+setCatalogHidden(rememberedOpen('g5-broadcast-catalog-open') !== true);
 catToggle.addEventListener('click', () => {
   const hidden = !layoutEl.classList.contains('cat-hidden');
   setCatalogHidden(hidden);
   storeOpen('g5-broadcast-catalog-open', !hidden);
 });
 wireCopy(catCopy, () => catJson.textContent ?? '');
-wireCopy(logCopy, () => document.getElementById('log')?.textContent ?? '');
+wireCopy(logCopy, () => logPanel.text());
 // The copy button rides the log's summary without toggling it.
 logCopy.addEventListener('click', (e) => e.preventDefault());
-rememberOpen(document.getElementById('log-panel') as HTMLDetailsElement, 'g5-broadcast-log-open');
 
 // ─── Share modal ─────────────────────────────────────────────────────
 

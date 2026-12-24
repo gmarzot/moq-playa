@@ -382,8 +382,8 @@
       padding: 10px 12px; box-shadow: 0 6px 20px var(--shadow);
     }
 
-    /* Diagnostics strip — always visible beneath the playback window */
-    .diag { padding: 10px 0; display: flex; flex-direction: column; gap: 10px; }
+    /* Playback: the first sub-section of transport metrics. */
+    .diag { padding: 6px 0 10px; display: flex; flex-direction: column; gap: 10px; }
     /* Equal columns on a tight gap: every cell is the same width, and a
        second row lines up under the first instead of stretching. */
     /* Content-sized, not equal columns: a static ttff and a counter climbing
@@ -488,14 +488,15 @@
     .adv > summary:hover { color: var(--text-muted-hover); }
     .adv[open] > summary { color: var(--text-muted-hover); }
     .adv .diag-grid { padding: 6px 0 2px; }
-    /* Transport metrics: the playback metrics' columns; a section heading takes a row of its own. */
+    .adv .diag > .diag-grid { padding: 2px 0 0; }
+    /* Transport metrics: the playback metrics' columns; a sub-section heading takes a row of its own. */
     #adv-panel { container-type: inline-size; }
     #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; }
     @container (min-width: 350px) { #adv-grid { grid-template-columns: repeat(3, auto); } }
     @container (min-width: 450px) { #adv-grid { grid-template-columns: repeat(4, auto); } }
     @container (min-width: 680px) { #adv-grid { grid-template-columns: repeat(6, auto); } }
     @container (min-width: 1180px) { #adv-grid { grid-template-columns: repeat(12, auto); } }
-    #adv-grid .sec {
+    #adv-panel .sec {
       grid-column: 1 / -1; color: var(--text-muted); font-size: .68rem;
       text-transform: uppercase; letter-spacing: .06em;
       border-bottom: 1px dotted var(--chart-rule); padding-bottom: 2px;
@@ -720,7 +721,7 @@
       </button>
     </header>
 
-    <div class="layout" id="layout">
+    <div class="layout cat-hidden" id="layout">
     <div class="main-col">
     <div class="video-wrap">
       <div id="player-container"></div>
@@ -828,7 +829,7 @@
           </div>
         </div>
       </div>
-      <button id="cat-toggle" class="mini" type="button" title="Hide the catalog" aria-label="Catalog" aria-pressed="true">
+      <button id="cat-toggle" class="mini" type="button" title="Show the catalog" aria-label="Catalog" aria-pressed="false">
         <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect
           x="3" y="5" width="18" height="14" rx="2"/><path d="M14 5v14"/></svg>
       </button>
@@ -855,35 +856,31 @@
     </div>
     </div>
 
-    <div class="diag">
-      <div class="diag-grid" id="diag-grid"></div>
-      <div class="diag-charts">
-        <div class="chart" title="Video arrival latency, ms: p50 (mustard) and p95 (amber) over 4 s; red dot is the 45 s max. E2E is capture to paint (≈ estimated on CMAF). Relative unless both clocks agree; * marks a publisher not on this page's clock.">
-          <span class="chart-label split2" id="lat-label"><span><span id="lat-kind">latency</span>:
-            p50:<b id="lat-val">—</b> p95:<b id="lat-p95">—</b> max:<b id="lat-max">—</b></span>
-            <span>e2e: <b id="lat-screen">—</b></span></span>
-          <canvas id="lat-spark"></canvas>
-        </div>
-        <div class="chart" title="Arrival jitter (RFC 3550), ms. Rises with network bursts or a blocked page.">
-          <span class="chart-label">jitter: <b id="jit-val">—</b></span>
-          <canvas id="jit-spark"></canvas>
-        </div>
-        <div class="chart" title="Media buffered ahead of the playhead, per track, ms. Dashed: target. Red: stalls.">
-          <span class="chart-label split3"><span>queued: a:<b id="cus-a" class="ser-a">—</b>/<!--
-            -->v:<b id="cus-v" class="ser-v">—</b> Δ: <b id="cus-d">—</b></span>
-            <span>target: <b id="cus-target">—</b></span>
-            <span id="cus-cushion" class="aside"></span></span>
-          <canvas id="cus-spark"></canvas>
-        </div>
-      </div>
-    </div>
-
-    <details class="adv log-panel" id="log-panel">
-      <summary>log<button id="log-copy" class="mini copy" type="button">copy</button></summary>
-      <pre id="log"></pre>
-    </details>
     <details class="adv" id="adv-panel">
       <summary>transport metrics</summary>
+      <div class="diag">
+        <div class="sec">Playback</div>
+        <div class="diag-grid" id="diag-grid"></div>
+        <div class="diag-charts">
+          <div class="chart" title="Video arrival latency, ms: p50 (mustard) and p95 (amber) over 4 s; red dot is the 45 s max. E2E is capture to paint (≈ estimated on CMAF). Relative unless both clocks agree; * marks a publisher not on this page's clock.">
+            <span class="chart-label split2" id="lat-label"><span><span id="lat-kind">latency</span>:
+              p50:<b id="lat-val">—</b> p95:<b id="lat-p95">—</b> max:<b id="lat-max">—</b></span>
+              <span>e2e: <b id="lat-screen">—</b></span></span>
+            <canvas id="lat-spark"></canvas>
+          </div>
+          <div class="chart" title="Arrival jitter (RFC 3550), ms. Rises with network bursts or a blocked page.">
+            <span class="chart-label">jitter: <b id="jit-val">—</b></span>
+            <canvas id="jit-spark"></canvas>
+          </div>
+          <div class="chart" title="Media buffered ahead of the playhead, per track, ms. Dashed: target. Red: stalls.">
+            <span class="chart-label split3"><span>queued: a:<b id="cus-a" class="ser-a">—</b>/<!--
+              -->v:<b id="cus-v" class="ser-v">—</b> Δ: <b id="cus-d">—</b></span>
+              <span>target: <b id="cus-target">—</b></span>
+              <span id="cus-cushion" class="aside"></span></span>
+            <canvas id="cus-spark"></canvas>
+          </div>
+        </div>
+      </div>
       <div class="diag-grid" id="adv-grid"></div>
       <div class="adv-charts">
         <div class="chart" title="Video received, kbps (purple). Dashed: the video bitrate the catalog advertises. Audio in the label.">
@@ -896,6 +893,11 @@
           <span class="chart-label" id="tc-queue-label">relay queue</span><canvas id="tc-queue"></canvas>
         </div>
       </div>
+    </details>
+
+    <details class="adv log-panel" id="log-panel">
+      <summary>logs<button id="log-copy" class="mini copy" type="button">copy</button></summary>
+      <pre id="log"></pre>
     </details>
 
     <footer class="attrib-note">Built on <a href="https://github.com/openmoq/moq-playa" target="_blank" rel="noopener noreferrer">openmoq/moq-playa</a> · build <span data-build></span></footer>
