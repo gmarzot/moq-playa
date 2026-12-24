@@ -3,7 +3,7 @@ import type { CatalogTrack } from '@openmoq/msf';
 import type { ControlMessage, DraftVersion } from '@openmoq/transport';
 import {
   AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, CountsSince, analyticsNamespace, findAnalyticsRequest,
-  metricSet, bitrateSince, sessionSet, transportSet, LostPackets, ANALYTICS_PUBLISHER_PRIORITY,
+  metricSet, bitrateSince, sessionSet, transportSet, LostPackets, ANALYTICS_PUBLISHER_PRIORITY, encodeReportJson,
   collectorTokens, sameHostCollector, tokenBytes, reporterInfo, framesPerSecondSince, inboundMediaSet, ArrivalJitter,
 } from './index.js';
 import type { AnalyticsPublishConnection, MetricReport } from './index.js';
@@ -41,6 +41,27 @@ describe('metricSet', () => {
   it('omits unmeasured members instead of reporting zero', () => {
     expect(metricSet('playback', 'P1', 5, { a: 1, b: undefined, c: null, d: Number.NaN, e: Infinity, f: 0, g: 'x' }))
       .toEqual({ type: 'playback', id: 'P1', timestamp: 5, a: 1, f: 0, g: 'x' });
+  });
+});
+
+describe('encodeReportJson', () => {
+  it('sends no more precision than measured: whole bits/s and bytes, else 0.1 ms', () => {
+    const report = {
+      version: 'draft-00', reporter: { id: 'r' }, generatedAt: 1_700_000_000_123, sequence: 3,
+      sets: [{
+        type: 'inbound-media', id: 'm', timestamp: 1_700_000_000_120, jitter: 0.00046459374257610023, bitrate: 312456.78,
+        framesPerSecond: 29.97002997002997, objectsReceived: 42, availableBitrate: 999.5, bytesInFlight: 10.4,
+        renderInterval: { count: 2, sum: 0.0331, min: 0.010362671244308352, max: 1234.56789, bounds: [0.0125, 0.018], counts: [1, 1, 0] },
+        responseTime: { sum: 0.0006999969482421875 }, liveLatency: -0.12345678,
+      }],
+    };
+    const decoded = JSON.parse(new TextDecoder().decode(encodeReportJson(report as never)));
+    expect(decoded.generatedAt).toBe(1_700_000_000_123);
+    expect(decoded.sets[0]).toMatchObject({
+      jitter: 0.0005, bitrate: 312457, framesPerSecond: 29.97, objectsReceived: 42, availableBitrate: 1000, bytesInFlight: 10,
+      renderInterval: { count: 2, sum: 0.0331, min: 0.0104, max: 1234.5679, bounds: [0.0125, 0.018], counts: [1, 1, 0] },
+      responseTime: { sum: 0.0007 }, liveLatency: -0.1235,
+    });
   });
 });
 

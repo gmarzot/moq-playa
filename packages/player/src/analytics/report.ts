@@ -90,9 +90,18 @@ export function metricSet(
   return set as MetricSet;
 }
 
+/** Members in bits per second or bytes: sent as whole numbers. */
+const WHOLE_UNIT_MEMBER = /bitrate|bytes/i;
+
+/** No more precision than measured: whole bits/s and bytes, else four decimals (0.1 ms of a second). */
+function measuredPrecision(key: string, value: unknown): unknown {
+  if (typeof value !== 'number' || Number.isInteger(value) || !Number.isFinite(value)) return value;
+  return WHOLE_UNIT_MEMBER.test(key) ? Math.round(value) : Math.round(value * 1e4) / 1e4;
+}
+
 /** The `application/moq-analytics+json` encoding of a report. */
 export function encodeReportJson(report: MetricReport): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify(report));
+  return new TextEncoder().encode(JSON.stringify(report, measuredPrecision));
 }
 
 /** A random reporter id: 16 hex digits. */
