@@ -44,6 +44,14 @@ export interface AnalyticsTrackOptions {
   readonly oneStream?: boolean;
 }
 
+/** Longest wait for the open group's FIN before PUBLISH_DONE, ms. */
+const FIN_WAIT_MS = 2_000;
+
+function settledWithin(p: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([p, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]).finally(() => clearTimeout(timer));
+}
+
 /** Publisher priority of analytics objects: after all media. */
 export const ANALYTICS_PUBLISHER_PRIORITY = 255;
 
@@ -64,7 +72,10 @@ export class AnalyticsTrackPublisher {
   private group: { readonly streamId: bigint; readonly groupId: bigint; nextObjectId: bigint } | null = null;
   /** Settles once every group close started so far has. */
   private closing: Promise<void> = Promise.resolve();
-  private largestObject = 0n;
+  /** Group FINs started and not yet settled. */
+  private finsPending = 0;
+  /** The last object written: the track's Largest Location. */
+  private written: { group: bigint; object: bigint } | null = null;
 
   constructor(
     private readonly conn: AnalyticsPublishConnection,
@@ -171,6 +182,7 @@ export class AnalyticsTrackPublisher {
       await this.conn.closeSubgroup(sid);
     }
     this.lastSent = { groupId: BigInt(groupId), objectId: 0n, payload };
+    this.written = { group: BigInt(groupId), object: 0n };
     return true;
   }
 
@@ -197,7 +209,7 @@ export class AnalyticsTrackPublisher {
 
   private sentInGroup(group: { readonly groupId: bigint; nextObjectId: bigint }, payload: Uint8Array): true {
     this.lastSent = { groupId: group.groupId, objectId: group.nextObjectId, payload };
-    this.largestObject = group.nextObjectId;
+    this.written = { group: group.groupId, object: group.nextObjectId };
     group.nextObjectId++;
     return true;
   }
@@ -214,7 +226,6 @@ export class AnalyticsTrackPublisher {
       ...(isRequestStreamDraft(this.conn.draftVersion) ? { firstObject: true } : {}),
     });
     this.lastGroupId = groupId;
-    this.largestObject = 0n;
     return sid;
   }
 
@@ -223,7 +234,8 @@ export class AnalyticsTrackPublisher {
     const group = this.group;
     this.group = null;
     if (group) {
-      const fin = this.conn.closeSubgroup(group.streamId).catch(() => {});
+      this.finsPending++;
+      const fin = this.conn.closeSubgroup(group.streamId).catch(() => {}).finally(() => { this.finsPending--; });
       this.closing = Promise.all([this.closing, fin]).then(() => {});
     }
     return this.closing;
@@ -231,7 +243,7 @@ export class AnalyticsTrackPublisher {
 
   /** The Largest Location of this track when `requestId` is its PUBLISH, else null. */
   largestLocation(requestId: bigint): { group: bigint; object: bigint } | null {
-    return requestId === this.requestIdOf && this.lastGroupId >= 0 ? { group: BigInt(this.lastGroupId), object: this.largestObject } : null;
+    return requestId === this.requestIdOf ? this.written : null;
   }
 
   /** End the track: PUBLISH_DONE (TRACK_ENDED) when it was accepted. */
@@ -244,7 +256,8 @@ export class AnalyticsTrackPublisher {
   }
 
   private async endTrack(): Promise<void> {
-    await this.closeGroup();
+    // A FIN the peer never takes must not hold up stop().
+    if (this.group || this.finsPending > 0) await settledWithin(this.closeGroup(), FIN_WAIT_MS);
     if (this.requestIdOf === null) return;
     const code = isRequestStreamDraft(this.conn.draftVersion) ? PublishDoneCode18.TRACK_ENDED : PublishDoneCode.TRACK_ENDED;
     try {

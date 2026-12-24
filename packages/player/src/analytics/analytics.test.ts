@@ -283,6 +283,43 @@ describe('AnalyticsTrackPublisher', () => {
     expect(ops(conn, 'openSubgroup').map((a) => a[1])).toEqual([1000n, 1500n, 2000n]);
   });
 
+  it('with oneStream, reports as Largest Location only an object whose write completed', async () => {
+    const conn = fakeConnection();
+    const pub = await oneStream(conn);
+    await pub.send(report(1000));
+    const send = conn.sendObject.bind(conn);
+    let release!: () => void;
+    conn.sendObject = async (sid, ...rest) => {
+      if (sid === 100n) throw new Error('stream reset');
+      await new Promise<void>((r) => { release = r; });
+      await send(sid, ...rest);
+    };
+    const sending = pub.send(report(2000));
+    await vi.waitFor(() => expect(ops(conn, 'openSubgroup')).toHaveLength(2));
+    expect(pub.largestLocation(7n)).toEqual({ group: 1000n, object: 0n });
+    release();
+    expect(await sending).toBe(true);
+    expect(pub.largestLocation(7n)).toEqual({ group: 2000n, object: 0n });
+  });
+
+  it('with oneStream, stop() does not wait forever for a FIN the peer never takes', async () => {
+    vi.useFakeTimers();
+    try {
+      const conn = fakeConnection();
+      const pub = await oneStream(conn);
+      await pub.send(report(1000));
+      conn.closeSubgroup = () => new Promise<void>(() => {});
+      let stopped = false;
+      void pub.stop().then(() => { stopped = true; });
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(stopped).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stopped).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('with oneStream, closes the group when the peer ends the track', async () => {
     const conn = fakeConnection();
     const pub = await oneStream(conn);
