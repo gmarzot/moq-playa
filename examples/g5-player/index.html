@@ -426,23 +426,23 @@
     .diag-grid .cell b.na { color: var(--text-na); font-weight: 400; }
     /* A unit can warn while its value stays neutral. */
     .diag-grid .cell b .u.fault { color: var(--warn); }
-    /* Three across while every label fits, latency and jitter giving up width first;
-       otherwise one full-width column, never a ragged 2 + 1. Under 1150 px the labels
-       shrink and the queued label packs its parts, so three across holds to 900 px. */
+    /* Playback and relay charts share one template, so the two rows line up: three equal
+       columns from 900px, one below. Three across, labels shorten with an ellipsis (the
+       queued label's rate first) and shrink under 1150px. */
     .diag { container-type: inline-size; }
-    .diag-charts {
+    .diag-charts, .adv-charts {
       display: grid; gap: 16px;
       grid-template-columns: minmax(0, 1fr);
     }
-    .diag-charts > .chart { min-width: 120px; }
     @container (min-width: 900px) {
-      .diag-charts {
-        grid-template-columns: minmax(min-content, 1fr) minmax(min-content, .6fr) minmax(min-content, 1.2fr);
-      }
+      .diag-charts, .adv-charts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .diag-charts .chart-label { overflow: hidden; text-overflow: ellipsis; }
+      .diag-charts .chart-label > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+      .diag-charts .chart-label.split2 > :last-child { flex: none; }
+      .diag-charts .chart-label.split3 { grid-template-columns: max-content max-content minmax(0, auto); justify-content: space-between; }
     }
     @container (min-width: 900px) and (max-width: 1149.98px) {
       .diag-charts .chart-label { font-size: .72rem; }
-      .diag-charts .chart-label.split3 { grid-template-columns: auto auto auto; justify-content: space-between; }
     }
     /* A phone-width column: labels wrap rather than clip. */
     @container (max-width: 599.98px) {
@@ -489,7 +489,7 @@
     .adv[open] > summary { color: var(--text-muted-hover); }
     .adv .diag-grid { padding: 6px 0 2px; }
     .adv .diag > .diag-grid { padding: 2px 0 0; }
-    /* Transport metrics: the playback metrics' columns; a sub-section heading takes a row of its own. */
+    /* Browser and relay metrics: the playback metrics' columns; a heading takes a row of its own. */
     #adv-panel { container-type: inline-size; }
     #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; }
     @container (min-width: 350px) { #adv-grid { grid-template-columns: repeat(3, auto); } }
@@ -503,9 +503,12 @@
     }
     #adv-grid .sec:not(:first-child) { margin-top: 4px; }
     #adv-grid .row-start { grid-column-start: 1; }
-    /* Transport charts: one column, three from 680px. */
-    .adv-charts { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); margin-top: 10px; }
-    @container (min-width: 680px) { .adv-charts { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    /* One line while it fits (main.ts measures): the headings share the first row, each over its own cells. */
+    #adv-grid.one-line { grid-template-columns: repeat(var(--cols), auto); }
+    #adv-grid.one-line .sec { grid-row: 1; grid-column: span var(--span); white-space: nowrap; margin-top: 0; }
+    #adv-grid.one-line .row-start { grid-column-start: var(--start); }
+    #adv-grid .sec b { color: var(--link); font-weight: 600; }
+    .adv-charts { margin-top: 10px; }
     .adv-charts .chart-label { overflow: hidden; text-overflow: ellipsis; }
     .adv-charts .chart-label b.warn { color: var(--warn); }
     .adv-charts .chart-label b.na { color: var(--text-na); font-weight: 400; }
