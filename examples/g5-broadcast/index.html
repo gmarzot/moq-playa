@@ -158,8 +158,8 @@
     .status-line:not(:has(> span:not(:empty))) { display: none; }
     .status-overlay:not(:has(.status-line > span:not(:empty))) .state-badge { border-radius: 4px; }
 
-    /* Metrics strip */
-    .diag { padding: 10px 0; display: flex; flex-direction: column; gap: 10px; container-type: inline-size; }
+    /* Broadcast: the first sub-section of transport metrics. */
+    .diag { padding: 6px 0 10px; display: flex; flex-direction: column; gap: 10px; container-type: inline-size; }
     /* Charts under the strip: one column, two from 600px, four from 1100px. */
     .diag-charts { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
     @container (min-width: 600px) { .diag-charts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
@@ -211,14 +211,15 @@
     .adv > summary:hover { color: #b8c2d0; }
     .adv[open] > summary { color: #b8c2d0; }
     .adv .diag-grid { padding: 6px 0 2px; }
-    /* Transport metrics: columns by panel width; a section heading takes a row of its own. */
+    .adv .diag > .diag-grid { padding: 2px 0 0; }
+    /* Transport metrics: columns by panel width; a sub-section heading takes a row of its own. */
     #adv-panel { container-type: inline-size; }
     #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; }
     @container (min-width: 350px) { #adv-grid { grid-template-columns: repeat(3, auto); } }
     @container (min-width: 450px) { #adv-grid { grid-template-columns: repeat(4, auto); } }
     @container (min-width: 680px) { #adv-grid { grid-template-columns: repeat(6, auto); } }
     @container (min-width: 1180px) { #adv-grid { grid-template-columns: repeat(12, auto); } }
-    #adv-grid .sec {
+    #adv-panel .sec {
       grid-column: 1 / -1; color: #8a94a6; font-size: .68rem;
       text-transform: uppercase; letter-spacing: .06em;
       border-bottom: 1px dotted #3a3a52; padding-bottom: 2px;
@@ -340,7 +341,7 @@
   <div class="wrapper">
     <h1>G<span class="five">5</span> Broadcast<span class="conn" id="conn">(<span>relay: <b id="conn-relay">—</b></span><span>ns: <b id="conn-ns">—</b></span><span>draft: <b id="conn-draft">—</b></span>)</span><a id="build-update" class="build-update" href="#" hidden></a></h1>
 
-    <div class="layout" id="layout">
+    <div class="layout cat-hidden" id="layout">
       <div class="main-col">
         <div class="preview-container">
           <video id="preview" autoplay muted playsinline></video>
@@ -481,7 +482,7 @@
               stroke-linecap="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path
               d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>
           </button>
-          <button id="cat-toggle" class="mini" type="button" title="Hide the catalog" aria-label="Catalog" aria-pressed="true">
+          <button id="cat-toggle" class="mini" type="button" title="Show the catalog" aria-label="Catalog" aria-pressed="false">
             <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect
               x="3" y="5" width="18" height="14" rx="2"/><path d="M14 5v14"/></svg>
           </button>
@@ -510,32 +511,32 @@
       </div>
     </div>
 
-    <div class="diag">
-      <div class="diag-grid" id="diag-grid"></div>
-      <div class="diag-charts">
-        <div class="chart" title="Upload rate, Mbps: sent (green) and as the relay received it (grey). Dashed: the encoder's target, lowered while the upload is slow.">
-          <span class="chart-label" id="ch-up-label">upload</span><canvas id="ch-up"></canvas>
-        </div>
-        <div class="chart" title="Bytes written to the streams and not yet sent, audio (blue) and video (purple), KB: the upload backlog. Red: frames dropped from the send queue.">
-          <span class="chart-label" id="ch-backlog-label">backlog</span><canvas id="ch-backlog"></canvas>
-        </div>
-        <div class="chart" title="Encode time per video frame, ms: average (mustard) and max (red) each second. Dashed: one frame's time at the capture rate.">
-          <span class="chart-label" id="ch-enc-label">encode</span><canvas id="ch-enc"></canvas>
-        </div>
-        <div class="chart" title="Round-trip time to the relay, ms, as the relay measures it. n/a: the relay sends no session reports.">
-          <span class="chart-label" id="ch-rtt-label">relay rtt</span><canvas id="ch-rtt"></canvas>
-        </div>
-      </div>
-    </div>
-
-    <details class="adv log-panel" id="log-panel">
-      <summary>log<button id="log-copy" class="mini copy" type="button">copy</button></summary>
-      <pre id="log"></pre>
-    </details>
-
     <details class="adv" id="adv-panel">
       <summary>transport metrics</summary>
+      <div class="diag">
+        <div class="sec">Broadcast</div>
+        <div class="diag-grid" id="diag-grid"></div>
+        <div class="diag-charts">
+          <div class="chart" title="Upload rate, Mbps: sent (green) and as the relay received it (grey). Dashed: the encoder's target, lowered while the upload is slow.">
+            <span class="chart-label" id="ch-up-label">upload</span><canvas id="ch-up"></canvas>
+          </div>
+          <div class="chart" title="Bytes written to the streams and not yet sent, audio (blue) and video (purple), KB: the upload backlog. Red: frames dropped from the send queue.">
+            <span class="chart-label" id="ch-backlog-label">backlog</span><canvas id="ch-backlog"></canvas>
+          </div>
+          <div class="chart" title="Encode time per video frame, ms: average (mustard) and max (red) each second. Dashed: one frame's time at the capture rate.">
+            <span class="chart-label" id="ch-enc-label">encode</span><canvas id="ch-enc"></canvas>
+          </div>
+          <div class="chart" title="Round-trip time to the relay, ms, as the relay measures it. n/a: the relay sends no session reports.">
+            <span class="chart-label" id="ch-rtt-label">relay rtt</span><canvas id="ch-rtt"></canvas>
+          </div>
+        </div>
+      </div>
       <div class="diag-grid" id="adv-grid"></div>
+    </details>
+
+    <details class="adv log-panel" id="log-panel">
+      <summary>logs<button id="log-copy" class="mini copy" type="button">copy</button></summary>
+      <pre id="log"></pre>
     </details>
 
     <footer class="attrib-note">Built on <a href="https://github.com/openmoq/moq-playa" target="_blank" rel="noopener noreferrer">openmoq/moq-playa</a> · build <span data-build></span></footer>
