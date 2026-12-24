@@ -409,6 +409,23 @@ describe('player analytics over the d18 loopback', () => {
         await player.destroy();
     });
 
+    it('reports a page suspension as one pause, not as stall time', async () => {
+        const { player, received, errors } = await startPlayer(catalog([ANALYTICS_ENTRY]), undefined, false, locPath());
+        player.play();
+        (player as unknown as { _stats: { recordFirstFrameRendered(): void } })._stats.recordFirstFrameRendered();
+        player.setSuspended(true);
+        await sleep(300);
+        player.setSuspended(false);
+        const sent = playbackSets(received.objects).length;
+        await waitFor(() => playbackSets(received.objects).length > sent, 3000);
+        const set = playbackSets(received.objects).at(-1)!;
+        expect(set).toMatchObject({ state: 'playing', pauseCount: 1, totalStallTime: 0 });
+        expect(set['totalPauseTime']).toBeGreaterThanOrEqual(0.29);
+        expect(set['totalPauseTime']).toBeLessThan(1);
+        expect(errors).toEqual([]);
+        await player.destroy();
+    });
+
     it.each([
         ['the catalog asks for it', [...ANALYTICS_ENTRY.metricSets, 'environment'], true],
         ['the catalog names other sets', ANALYTICS_ENTRY.metricSets, false],

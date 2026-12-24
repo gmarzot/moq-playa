@@ -604,6 +604,74 @@ describe('StatsAccumulator — pauses and key frames', () => {
     expect(snap).toMatchObject({ pauseCount: 2, totalPauseDurationMs: 2500, totalStallDurationMs: 0 });
   });
 
+  it('counts a platform suspension as one pause of its length', () => {
+    const stats = new StatsAccumulator();
+    stats.recordSuspend();
+    vi.advanceTimersByTime(1_000);
+    stats.recordSuspendEnd();
+    expect(stats.snapshot()).toMatchObject({ pauseCount: 0, totalPauseDurationMs: 0 });
+
+    stats.recordFirstFrameRendered();
+    vi.advanceTimersByTime(10_000);
+    stats.recordSuspend();
+    stats.recordSuspend();
+    vi.advanceTimersByTime(6_000);
+    stats.recordSuspendEnd();
+    stats.recordSuspendEnd();
+    vi.advanceTimersByTime(5_000);
+    expect(stats.snapshot()).toMatchObject({ pauseCount: 1, totalPauseDurationMs: 6_000, stallTimeMs: 0 });
+  });
+
+  it('a suspension inside a pause adds nothing, and a pause taken during one carries it on', () => {
+    const stats = new StatsAccumulator();
+    stats.recordFirstFrameRendered();
+    stats.recordPause();
+    vi.advanceTimersByTime(2_000);
+    stats.recordSuspend();
+    vi.advanceTimersByTime(6_000);
+    stats.recordSuspendEnd();
+    vi.advanceTimersByTime(1_000);
+    expect(stats.snapshot()).toMatchObject({ pauseCount: 1, totalPauseDurationMs: 9_000 });
+    stats.recordResume();
+
+    stats.recordSuspend();
+    vi.advanceTimersByTime(3_000);
+    stats.recordPause();
+    stats.recordSuspendEnd();
+    vi.advanceTimersByTime(2_000);
+    expect(stats.snapshot()).toMatchObject({ pauseCount: 2, totalPauseDurationMs: 14_000 });
+    stats.recordResume();
+    vi.advanceTimersByTime(1_000);
+    expect(stats.snapshot()).toMatchObject({ pauseCount: 2, totalPauseDurationMs: 14_000 });
+  });
+
+  it('ends a stall at the suspension, and no stall reaches back into it', () => {
+    const stats = new StatsAccumulator();
+    stats.recordFirstFrameRendered();
+    vi.advanceTimersByTime(1_000);
+    stats.recordStall(250);
+    vi.advanceTimersByTime(750);
+    stats.recordSuspend();
+    expect(stats.snapshot()).toMatchObject({ ongoingStallMs: 0, stallTimeMs: 1_000 });
+    vi.advanceTimersByTime(6_000);
+    stats.recordSuspendEnd();
+    vi.advanceTimersByTime(500);
+    // The detector's own episode spans the suspension.
+    stats.recordStallRecovered(7_500);
+    expect(stats.snapshot()).toMatchObject({
+      stallCount: 1, stallTimeMs: 1_500, totalStallDurationMs: 500, pauseCount: 1, totalPauseDurationMs: 6_000,
+    });
+
+    stats.recordSuspend();
+    vi.advanceTimersByTime(4_000);
+    stats.recordSuspendEnd();
+    vi.advanceTimersByTime(300);
+    stats.recordStall(4_300);
+    expect(stats.snapshot().ongoingStallMs).toBe(300);
+    stats.recordResolvedStall(4_400);
+    expect(stats.snapshot()).toMatchObject({ stallCount: 2, stallTimeMs: 1_800, totalStallDurationMs: 800 });
+  });
+
   it('counts key frames among decoded frames', () => {
     const stats = new StatsAccumulator();
     stats.recordFrameDecoded(true);
