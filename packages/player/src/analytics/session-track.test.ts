@@ -243,6 +243,18 @@ describe('SessionAnalytics', () => {
     await track.stop();
   });
 
+  it.each([18, 22] as const)('publishes its own track at the lowest Subscriber Priority only on draft 22 (draft %i)', async (draft) => {
+    vi.useFakeTimers();
+    const { conn } = fakeConn(draft);
+    const track = new SessionAnalytics(conn, { collect: () => [], nextAlias: () => 4n });
+    track.setOwnRequest({ metricSets: ['transport'] });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(conn.publish).toHaveBeenCalledOnce();
+    expect((conn.publish.mock.calls[0] as unknown[])[3]).toEqual(draft === 22
+      ? { sessionLevel: true, parameters: new Map([[0x20n, [255n]]]) } : { sessionLevel: true });
+    await track.stop();
+  });
+
   it('does not publish again on a session whose server refused its PUBLISH', async () => {
     vi.useFakeTimers();
     const { conn } = fakeConn();

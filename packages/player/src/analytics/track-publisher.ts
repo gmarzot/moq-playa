@@ -7,15 +7,17 @@
  * @module
  */
 
-import { isRequestStreamDraft, PublishDoneCode, PublishDoneCode18 } from '@openmoq/transport';
-import type { ControlMessage, DraftVersion, Varint } from '@openmoq/transport';
+import { isDraft22, isRequestStreamDraft, MessageParam, PublishDoneCode, PublishDoneCode18, varint } from '@openmoq/transport';
+import type { ControlMessage, DraftVersion, Parameters, Varint } from '@openmoq/transport';
 import { encodeReportJson } from './report.js';
 import type { MetricReport } from './report.js';
 
 /** The subset of MoqtConnection an analytics track uses. */
 export interface AnalyticsPublishConnection {
   readonly draftVersion: DraftVersion;
-  publish(namespace: Uint8Array[], name: Uint8Array, trackAlias: bigint, options?: { sessionLevel?: boolean }): Promise<bigint>;
+  publish(
+    namespace: Uint8Array[], name: Uint8Array, trackAlias: bigint, options?: { sessionLevel?: boolean; parameters?: Parameters },
+  ): Promise<bigint>;
   openSubgroup(
     trackAlias: bigint, groupId: bigint, subgroupId: bigint,
     opts?: { publisherPriority?: number; endOfGroup?: boolean; firstObject?: boolean },
@@ -42,6 +44,8 @@ export interface AnalyticsTrackOptions {
    * stream cannot take the next object.
    */
   readonly oneStream?: boolean;
+  /** Draft 22: the Subscriber Priority the PUBLISH sets, so the peer need not update it. */
+  readonly subscriberPriority?: number;
 }
 
 /** Longest wait for the open group's FIN before PUBLISH_DONE, ms. */
@@ -107,9 +111,15 @@ export class AnalyticsTrackPublisher {
     if (this._state !== 'idle') return;
     this._state = 'pending';
     const te = new TextEncoder();
+    const priority = this.opts.subscriberPriority;
+    const options = {
+      ...(this.namespace[0] === '.session' ? { sessionLevel: true } : {}),
+      ...(priority !== undefined && isDraft22(this.conn.draftVersion)
+        ? { parameters: new Map([[MessageParam.SUBSCRIBER_PRIORITY as bigint, [varint(priority)]]]) } : {}),
+    };
     try {
       this.requestIdOf = await this.conn.publish(this.namespace.map((p) => te.encode(p)), te.encode(this.trackName), this.trackAlias,
-        this.namespace[0] === '.session' ? { sessionLevel: true } : undefined);
+        Object.keys(options).length > 0 ? options : undefined);
     } catch (err) {
       this._state = 'stopped';
       this.refusedOf = true;

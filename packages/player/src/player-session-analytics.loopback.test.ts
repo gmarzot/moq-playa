@@ -11,7 +11,8 @@ import { MoqtPlayer } from './player.js';
 import type { MoqtPlayerConfig } from './config.js';
 import type { SessionAnalyticsEvent } from './events.js';
 import type { MoqtConnection, IncomingPublish } from '@openmoq/webtransport';
-import type { MoqtObject } from '@openmoq/transport';
+import { varint } from '@openmoq/transport';
+import type { ControlMessage, MoqtObject, Parameters } from '@openmoq/transport';
 import type { MetricReport } from './analytics/index.js';
 
 const enc = (o: unknown) => new TextEncoder().encode(JSON.stringify(o));
@@ -192,6 +193,32 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
     for (const r of reports()) expect(new Set(r.sets.map((s) => s.type))).toEqual(new Set(['session', 'playback']));
     const gaps = reports().slice(1).map((r, i) => r.generatedAt - reports()[i]!.generatedAt);
     expect(Math.max(...gaps)).toBeLessThan(900);
+    expect(errors).toEqual([]);
+    await player.destroy();
+  });
+
+  it('keeps reporting when the relay updates the Subscriber Priority of the player\'s track', async () => {
+    const { player, relay, errors } = await start(draft, { serves: true });
+    const seen: ControlMessage[] = [];
+    relay.server.onMessage = (m) => seen.push(m);
+    // A relay on draft 22 sets subscription parameters by REQUEST_UPDATE, as PUBLISH_OK carries none.
+    relay.server.onPublish = (publish) => {
+      relay.publishes.push(publish);
+      publish.onObject = (obj) => { relay.published.push(obj); };
+      void relay.server.acceptSubscribe(publish.requestId, publish.trackAlias)
+        .then(() => relay.server.requestUpdate(publish.requestId, { subscriberPriority: varint(255n) }))
+        .catch((e: Error) => errors.push(e));
+    };
+    await relay.sendReport({
+      version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: Date.now(), sets: [],
+      reportRequest: { metricSets: ['session'], reportInterval: 500 },
+    });
+    await waitFor(() => relay.published.filter((o) => o.kind === 'data').length >= 3, 3000);
+    expect(relay.published.filter((o) => o.kind === 'data').length).toBeGreaterThanOrEqual(3);
+    const publish = seen.find((m) => m.type === 'PUBLISH') as { parameters: Parameters } | undefined;
+    expect(publish?.parameters.get(0x20n)).toEqual(draft === 22 ? [255n] : undefined);
+    expect(seen.filter((m) => m.type === 'REQUEST_OK')).toHaveLength(1);
+    expect(seen.some((m) => m.type === 'REQUEST_ERROR' || m.type === 'PUBLISH_DONE')).toBe(false);
     expect(errors).toEqual([]);
     await player.destroy();
   });

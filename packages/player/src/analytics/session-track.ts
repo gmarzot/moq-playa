@@ -11,7 +11,7 @@ import type { ControlMessage, DraftVersion, MoqtObject } from '@openmoq/transpor
 import { MIN_REPORT_INTERVAL_MS } from './catalog.js';
 import { ANALYTICS_REPORT_VERSION, newReporterId, reporterInfo } from './report.js';
 import type { MetricReport, MetricSet, ReporterInfo } from './report.js';
-import { AnalyticsTrackPublisher } from './track-publisher.js';
+import { ANALYTICS_PUBLISHER_PRIORITY, AnalyticsTrackPublisher } from './track-publisher.js';
 import type { AnalyticsLog, AnalyticsPublishConnection } from './track-publisher.js';
 
 export const SESSION_TRACK_NAMESPACE = '.session';
@@ -67,6 +67,8 @@ function sameRequest(a: ReportRequest | null, b: ReportRequest): boolean {
 
 /** The client's reports are the objects of one open group on one stream. */
 const ONE_STREAM = { oneStream: true } as const;
+/** The client's PUBLISH sets the lowest Subscriber Priority too. */
+const PUBLISHED = { ...ONE_STREAM, subscriberPriority: ANALYTICS_PUBLISHER_PRIORITY } as const;
 
 /** How often a track that carries only the client's own request repeats it. */
 const OWN_REQUEST_REFRESH_MS = 30_000;
@@ -349,7 +351,7 @@ export class SessionAnalytics {
 
   private publish(): void {
     const publisher = new AnalyticsTrackPublisher(
-      this.conn, [SESSION_TRACK_NAMESPACE], SESSION_ANALYTICS_TRACK, this.opts.nextAlias(), this.opts.log, ONE_STREAM);
+      this.conn, [SESSION_TRACK_NAMESPACE], SESSION_ANALYTICS_TRACK, this.opts.nextAlias(), this.opts.log, PUBLISHED);
     this.out = { mode: 'published', publisher };
     void publisher.start().then(() => {
       if (this.out?.publisher !== publisher) return;

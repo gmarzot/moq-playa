@@ -189,6 +189,17 @@ describe('AnalyticsTrackPublisher', () => {
     expect(conn.calls.filter((c) => c.op === 'sendObject').map((c) => decode(c.args[2]).generatedAt)).toEqual([3000, 6000]);
   });
 
+  it('on draft 22, sets the PUBLISH\'s Subscriber Priority when asked', async () => {
+    for (const draft of [18, 22] as const) {
+      const conn = fakeConnection(draft);
+      await new AnalyticsTrackPublisher(conn, ['.session'], 'analytics', 1n, undefined, { subscriberPriority: 255 }).start();
+      await new AnalyticsTrackPublisher(conn, ['a'], 'analytics', 2n).start();
+      expect(conn.calls.filter((c) => c.op === 'publish').map((c) => c.args[3])).toEqual(draft === 22
+        ? [{ sessionLevel: true, parameters: new Map([[0x20n, [255n]]]) }, undefined]
+        : [{ sessionLevel: true }, undefined]);
+    }
+  });
+
   it('keeps the last group only once its stream closed, and closes the stream when encoding fails', async () => {
     const conn = fakeConnection();
     const pub = new AnalyticsTrackPublisher(conn, ['a'], 'analytics', 1n);
