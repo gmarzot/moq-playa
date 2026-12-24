@@ -102,6 +102,8 @@ export interface PipelineCallbacks {
   onAvSkew?: (skewUs: number) => void;
   /** Back in view after a hidden page, video decoding waits for a keyframe. */
   onVideoKeyframeWanted?: () => void;
+  /** A video chunk went to the decoder; `key` for a keyframe. */
+  onVideoDecoded?: (key: boolean) => void;
 }
 
 /** Result of createPipelines — player stores these in its fields. */
@@ -483,6 +485,7 @@ export function createPipelines(
       onFeedback: (fb: DecoderFeedback) => callbacks.onFeedback(fb),
       onAvSkew: callbacks.onAvSkew,
       onVideoKeyframeWanted: callbacks.onVideoKeyframeWanted,
+      onVideoDecoded: callbacks.onVideoDecoded,
       // Recompute video render time at decode OUTPUT using the SyncController.
       // Eliminates startup stutter from async decode latency — render times
       // are fresh relative to the current clock, not stale from pipeline processing.

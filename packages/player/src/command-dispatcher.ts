@@ -97,11 +97,15 @@ export interface CommandDispatcherOptions {
    */
   readonly hasSyncReference?: () => boolean;
 
-  /** The page is hidden: video is not decoded. Default: `document.visibilityState === 'hidden'`. */
+  /** The page is hidden: video is held, not decoded. Default: `document.visibilityState === 'hidden'`. */
   readonly isHidden?: () => boolean;
-  /** Back in view after a hidden page, video decoding waits for a keyframe; called once per return. */
+  /** Back in view, video decoding waits for a keyframe (too much was held); called once per return. */
   readonly onVideoKeyframeWanted?: () => void;
+  /** A video chunk went to the decoder; `key` for a keyframe. */
+  readonly onVideoDecoded?: (key: boolean) => void;
 }
+
+type DecodeVideo = Extract<DecoderCommand, { type: 'decode_video' }>;
 
 const documentHidden = (): boolean =>
   (globalThis as { document?: { visibilityState?: string } }).document?.visibilityState === 'hidden';
@@ -144,9 +148,18 @@ export class CommandDispatcher {
   private readonly _getPlaybackDelayUs: ((renderTimeUs?: number) => number) | undefined;
   private readonly isHidden: () => boolean;
   private readonly onVideoKeyframeWanted: (() => void) | undefined;
-  /** Video decoding is off: the page is hidden, or was and no keyframe has come since. */
-  private videoOff = false;
+  private readonly onVideoDecoded: ((key: boolean) => void) | undefined;
+  /** Video chunks held while the page is hidden: those since the last keyframe, decoded on return. */
+  private heldVideo: DecodeVideo[] = [];
+  /** Back in view: held chunks, and those after them, fed as the decoder's queue drains. */
+  private catchUp: DecodeVideo[] = [];
+  private videoHidden = false;
+  /** Too much was held: decoding waits for the next keyframe. */
+  private awaitingKey = false;
   private keyframeAsked = false;
+  private static readonly MAX_HELD_VIDEO = 1_000;
+  /** Decoder queue depth up to which catch-up chunks are fed: below the decoder's overflow reset. */
+  private static readonly CATCH_UP_DEPTH = 8;
 
   constructor(opts: CommandDispatcherOptions) {
     this.videoDecoder = opts.videoDecoder;
@@ -167,6 +180,7 @@ export class CommandDispatcher {
     this._getPlaybackDelayUs = opts.getPlaybackDelayUs;
     this.isHidden = opts.isHidden ?? documentHidden;
     this.onVideoKeyframeWanted = opts.onVideoKeyframeWanted;
+    this.onVideoDecoded = opts.onVideoDecoded;
 
     // Wire video decoder → renderer
     // Also check queue pressure on output — this is the un-throttle path.
@@ -195,6 +209,7 @@ export class CommandDispatcher {
 
         // Drain any held frames first (reference just became ready)
         this.drainVideoHoldQueue(renderer);
+        this.feedCatchUp();
 
         // Recompute render time at decode OUTPUT for correct pacing.
         const actualRenderTime = recompute
@@ -357,15 +372,7 @@ export class CommandDispatcher {
         break;
 
       case 'decode_video':
-        if (this.skipVideo(cmd.chunk.type)) break;
-        try {
-          this.videoDecoder?.decode(cmd.chunk, cmd.renderTimeUs);
-        } catch (err) {
-          const e = err instanceof Error ? err : new Error(String(err));
-          this.onError?.('video', e);
-          this.onFeedback?.({ type: 'decode_error', mediaType: 'video', message: e.message });
-        }
-        if (this.videoDecoder) this.checkQueuePressure('video', this.videoDecoder);
+        if (!this.holdVideo(cmd)) this.decodeVideo(cmd);
         break;
 
       case 'decode_audio':
@@ -391,6 +398,8 @@ export class CommandDispatcher {
 
       case 'reset':
         if (cmd.mediaType === 'video') {
+          this.heldVideo = [];
+          this.catchUp = [];
           this.closeVideoHoldQueue();
           this.renderer?.flush();
           this.videoDecoder?.reset();
@@ -411,16 +420,65 @@ export class CommandDispatcher {
     }
   }
 
-  /** No video decoding while the page is hidden; back in view, it resumes at a keyframe. */
-  private skipVideo(chunkType: 'key' | 'delta'): boolean {
+  private decodeVideo(cmd: DecodeVideo): void {
+    if (!this.videoDecoder) return;
+    try {
+      this.videoDecoder.decode(cmd.chunk, cmd.renderTimeUs);
+      this.onVideoDecoded?.(cmd.chunk.type === 'key');
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
+      this.onError?.('video', e);
+      this.onFeedback?.({ type: 'decode_error', mediaType: 'video', message: e.message });
+    }
+    this.checkQueuePressure('video', this.videoDecoder);
+  }
+
+  /** Feed catch-up chunks in order while the decoder's queue has room. */
+  private feedCatchUp(): void {
+    while (this.catchUp.length > 0 && this.videoDecoder
+      && this.videoDecoder.queueDepth < CommandDispatcher.CATCH_UP_DEPTH) {
+      this.decodeVideo(this.catchUp.shift()!);
+    }
+  }
+
+  /**
+   * While the page is hidden, video is held, not decoded: the chunks since the last keyframe, fed to the decoder on
+   * return as its queue drains. True when `cmd` was held, queued behind them, or dropped.
+   */
+  private holdVideo(cmd: DecodeVideo): boolean {
+    const key = cmd.chunk.type === 'key';
     if (this.isHidden()) {
-      this.videoOff = true;
-      this.keyframeAsked = false;
+      this.videoHidden = true;
+      if (this.catchUp.length > 0) {
+        this.heldVideo = this.catchUp;
+        this.catchUp = [];
+      }
+      if (key) {
+        this.heldVideo = [cmd];
+        this.awaitingKey = false;
+      } else if (!this.awaitingKey) {
+        this.heldVideo.push(cmd);
+      }
+      if (this.heldVideo.length > CommandDispatcher.MAX_HELD_VIDEO) {
+        this.heldVideo = [];
+        this.awaitingKey = true;
+      }
       return true;
     }
-    if (!this.videoOff) return false;
-    if (chunkType === 'key') {
-      this.videoOff = false;
+    if (this.videoHidden) {
+      this.videoHidden = false;
+      this.keyframeAsked = false;
+      this.catchUp = this.heldVideo;
+      this.heldVideo = [];
+    }
+    if (this.catchUp.length > 0) {
+      this.catchUp.push(cmd);
+      this.feedCatchUp();
+      return true;
+    }
+    if (!this.awaitingKey) return false;
+    if (key) {
+      this.awaitingKey = false;
       return false;
     }
     if (!this.keyframeAsked) {
