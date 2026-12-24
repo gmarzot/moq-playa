@@ -65,6 +65,8 @@ export class SubscriptionStateMachine {
    */
   private _terminationCause: 'unsubscribed' | 'publish-done' | 'request-error' | 'publisher-unsubscribed' | undefined;
   private _largestLocation: Location | undefined;
+  private _sentGroup = -1n;
+  private _sentObject = -1n;
   private _trackKey: string | undefined;
   /**
    * Number of data streams opened by the publisher for this subscription.
@@ -542,6 +544,19 @@ export class SubscriptionStateMachine {
     ) {
       this._largestLocation = { groupId, objectId };
     }
+  }
+
+  /** Publisher side: record an Object written on this subscription. Allocation-free (per-object path). */
+  noteObjectSent(group: bigint, object: bigint): void {
+    if (group > this._sentGroup || (group === this._sentGroup && object > this._sentObject)) {
+      this._sentGroup = group;
+      this._sentObject = object;
+    }
+  }
+
+  /** Publisher side: the largest Location written on this subscription; null before the first Object. */
+  get largestSent(): { group: bigint; object: bigint } | null {
+    return this._sentGroup < 0n ? null : { group: this._sentGroup, object: this._sentObject };
   }
 
   // ─── Helpers ──────────────────────────────────────────────────────────

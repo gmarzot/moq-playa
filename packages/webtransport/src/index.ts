@@ -7,7 +7,8 @@ export { MoqtConnection } from './adapter.js';
 export type { TrackSubscription, TrackSubscribeOptions, IncomingPublish, ConnectOptions } from './adapter.js';
 export { catToken, AuthorizationError } from './authorization.js';
 export type { AuthorizationToken, AuthorizationContext, AuthorizationOperation, AuthorizationProvider, ConnectionAuthorization } from './authorization.js';
-export type { DataStreamTerminal, GoawayNotice } from './adapter.js';
+export type { DataStreamTerminal, GoawayNotice, SendStreamTotals, StreamStatsTotals, TransportInfo } from './adapter.js';
+export type { TransportCounts } from './transport-counts.js';
 export type {
   WebTransportLike,
   WebTransportBidirectionalStream,

@@ -25,6 +25,7 @@ import type {
   QlogStreamType,
 } from './types.js';
 import { varint } from '../primitives/varint.js';
+import { SESSION_UID_OPTION } from '../control/parameters.js';
 import type {
   ControlMessage,
   ParameterValue,
@@ -886,6 +887,18 @@ describe('control message serialization (-06)', () => {
     expect(data.playa_reason).toBe('not defined by moqt-06');
     expect(data.number_of_parameters).toBe(1);
     expect(data.setup_parameters).toEqual([{ name: 'authority', value: 'relay.example' }]);
+  });
+
+  it('records a SESSION_UID without its value', () => {
+    const data = messageData({
+      type: 'SETUP',
+      setupOptions: new Map<bigint, SetupOptionValue[]>([
+        [SESSION_UID_OPTION, [0xa1b2c3d4e5f60718n]],
+      ]),
+    });
+    expect(data.setup_parameters).toEqual([
+      { name: 'unknown', name_bytes: Number(SESSION_UID_OPTION) },
+    ]);
   });
 
   it('omits parameter fields for messages that carry none', () => {

@@ -59,8 +59,8 @@ function createMockAudioDecoder(): AudioDecoderLike & {
     onData: null,
     onError: null,
     destroy: vi.fn(),
-    _triggerData(data: unknown, renderTimeUs: number) {
-      mock.onData?.(data, renderTimeUs);
+    _triggerData(data: unknown, renderTimeUs: number, captureUs?: number) {
+      mock.onData?.(data, renderTimeUs, captureUs);
     },
     _triggerError(err: Error) {
       mock.onError?.(err);
@@ -254,6 +254,99 @@ describe('CommandDispatcher', () => {
     );
   });
 
+  const videoCmd = (type: 'key' | 'delta', timestamp: number): DecoderCommand =>
+    ({ type: 'decode_video', chunk: { type, timestamp, data: new Uint8Array([1]) }, renderTimeUs: timestamp });
+  const decodedTimestamps = (vd: ReturnType<typeof createMockVideoDecoder>) =>
+    (vd.decode as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0].timestamp);
+
+  it('holds video while the page is hidden and decodes what it held since the last keyframe on return', () => {
+    const videoDecoder = createMockVideoDecoder();
+    const audioDecoder = createMockAudioDecoder();
+    let hidden = false;
+    const wanted = vi.fn();
+    const decoded: boolean[] = [];
+    const dispatcher = new CommandDispatcher({
+      videoDecoder, audioDecoder, isHidden: () => hidden, onVideoKeyframeWanted: wanted, onVideoDecoded: (key) => decoded.push(key),
+    });
+    dispatcher.dispatch(videoCmd('key', 0));
+    dispatcher.dispatch(videoCmd('delta', 1));
+    hidden = true;
+    dispatcher.dispatch(videoCmd('delta', 2));
+    dispatcher.dispatch(videoCmd('key', 3));
+    dispatcher.dispatch(videoCmd('delta', 4));
+    dispatcher.dispatch({ type: 'decode_audio', chunk: { type: 'key', timestamp: 3, data: new Uint8Array([2]) }, renderTimeUs: 3 });
+    expect(decodedTimestamps(videoDecoder)).toEqual([0, 1]);
+    expect(audioDecoder.decode).toHaveBeenCalledOnce();
+
+    hidden = false;
+    dispatcher.dispatch(videoCmd('delta', 5));
+    expect(decodedTimestamps(videoDecoder)).toEqual([0, 1, 3, 4, 5]);
+    expect(decoded).toEqual([true, false, true, false, false]);
+    expect(wanted).not.toHaveBeenCalled();
+  });
+
+  it('feeds what it held as the decoder queue drains, keeping order with new chunks', () => {
+    const videoDecoder = createMockVideoDecoder();
+    const renderer = createMockRenderer();
+    let hidden = false;
+    const dispatcher = new CommandDispatcher({ videoDecoder, renderer, isHidden: () => hidden });
+    (videoDecoder.decode as ReturnType<typeof vi.fn>).mockImplementation(() => { (videoDecoder as any).queueDepth++; });
+    hidden = true;
+    dispatcher.dispatch(videoCmd('key', 0));
+    for (let t = 1; t < 12; t++) dispatcher.dispatch(videoCmd('delta', t));
+    hidden = false;
+    dispatcher.dispatch(videoCmd('delta', 12));
+    expect(decodedTimestamps(videoDecoder)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    (videoDecoder as any).queueDepth = 4;
+    videoDecoder._triggerFrame({ timestamp: 0, close() {} }, 0);
+    expect(decodedTimestamps(videoDecoder)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    (videoDecoder as any).queueDepth = 0;
+    dispatcher.dispatch(videoCmd('delta', 13));
+    expect(decodedTimestamps(videoDecoder)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+  });
+
+  it('continues the group in progress when no keyframe came while hidden', () => {
+    const videoDecoder = createMockVideoDecoder();
+    let hidden = false;
+    const dispatcher = new CommandDispatcher({ videoDecoder, isHidden: () => hidden });
+    dispatcher.dispatch(videoCmd('key', 0));
+    hidden = true;
+    dispatcher.dispatch(videoCmd('delta', 1));
+    dispatcher.dispatch(videoCmd('delta', 2));
+    hidden = false;
+    dispatcher.dispatch(videoCmd('delta', 3));
+    expect(decodedTimestamps(videoDecoder)).toEqual([0, 1, 2, 3]);
+  });
+
+  it('waits for a keyframe, asking once, when too much was held', () => {
+    const videoDecoder = createMockVideoDecoder();
+    let hidden = false;
+    const wanted = vi.fn();
+    const dispatcher = new CommandDispatcher({ videoDecoder, isHidden: () => hidden, onVideoKeyframeWanted: wanted });
+    dispatcher.dispatch(videoCmd('key', 0));
+    hidden = true;
+    for (let t = 1; t <= 1_001; t++) dispatcher.dispatch(videoCmd('delta', t));
+    hidden = false;
+    dispatcher.dispatch(videoCmd('delta', 2_000));
+    dispatcher.dispatch(videoCmd('delta', 2_001));
+    expect(decodedTimestamps(videoDecoder)).toEqual([0]);
+    expect(wanted).toHaveBeenCalledOnce();
+    dispatcher.dispatch(videoCmd('key', 2_002));
+    dispatcher.dispatch(videoCmd('delta', 2_003));
+    expect(decodedTimestamps(videoDecoder)).toEqual([0, 2_002, 2_003]);
+  });
+
+  it('drops what it held when the video decoder is reset', () => {
+    const videoDecoder = createMockVideoDecoder();
+    let hidden = true;
+    const dispatcher = new CommandDispatcher({ videoDecoder, isHidden: () => hidden });
+    dispatcher.dispatch(videoCmd('key', 0));
+    dispatcher.dispatch({ type: 'reset', mediaType: 'video' } as DecoderCommand);
+    hidden = false;
+    dispatcher.dispatch(videoCmd('key', 1));
+    expect(decodedTimestamps(videoDecoder)).toEqual([1]);
+  });
+
   it('dispatches decode_audio to audio decoder (LOC §4.1)', () => {
     const audioDecoder = createMockAudioDecoder();
     const dispatcher = new CommandDispatcher({ audioDecoder });
@@ -326,9 +419,10 @@ describe('CommandDispatcher', () => {
     const _dispatcher = new CommandDispatcher({ audioDecoder, audioOutput });
 
     const fakeAudioData = { sampleRate: 48000 };
-    audioDecoder._triggerData(fakeAudioData, 3000);
+    audioDecoder._triggerData(fakeAudioData, 3000, 7_000_000);
 
-    expect(audioOutput.schedule).toHaveBeenCalledWith(fakeAudioData, 3000);
+    // The chunk's capture timestamp rides along: decoders may rebase their own.
+    expect(audioOutput.schedule).toHaveBeenCalledWith(fakeAudioData, 3000, 7_000_000);
   });
 
   it('reports video decoder error via onError callback', () => {
@@ -450,6 +544,18 @@ describe('CommandDispatcher', () => {
       expect(errFb.mediaType).toBe('video');
       expect(errFb.message).toMatch(/decoder is closed/);
     }
+  });
+
+  it('reports an unsupported audio configuration without feeding recovery', () => {
+    const audioDecoder = createMockAudioDecoder();
+    const onError = vi.fn();
+    const feedbacks: DecoderFeedback[] = [];
+    new CommandDispatcher({ audioDecoder, onError, onFeedback: (fb) => feedbacks.push(fb) });
+
+    audioDecoder.onError!(Object.assign(new Error('audio decoder does not support opus'), { name: 'NotSupportedError' }));
+
+    expect(onError).toHaveBeenCalledWith('audio', expect.objectContaining({ name: 'NotSupportedError' }));
+    expect(feedbacks.filter((f) => f.type === 'decode_error')).toEqual([]);
   });
 
   it('catches synchronous throw from audioDecoder.decode() and routes to error callbacks', () => {
@@ -590,6 +696,22 @@ describe('CommandDispatcher', () => {
       if (pressure?.type === 'queue_pressure') {
         expect(pressure.depth).toBe(4);
       }
+    });
+
+    it('a reconfigured video decoder reports its own pressure, not the old one\'s', () => {
+      const videoDecoder = createMockVideoDecoder();
+      const feedbacks: DecoderFeedback[] = [];
+      const dispatcher = new CommandDispatcher({ videoDecoder, onFeedback: (fb) => feedbacks.push(fb) });
+      const fill = () => {
+        (videoDecoder as any).queueDepth = 8;
+        dispatcher.dispatch({
+          type: 'decode_video', chunk: { type: 'key', timestamp: 0, data: new Uint8Array([0xFF]) }, renderTimeUs: 1000,
+        });
+      };
+      fill();
+      dispatcher.dispatch({ type: 'configure', mediaType: 'video', config: new Uint8Array([1]) });
+      fill();
+      expect(feedbacks.filter(f => f.type === 'queue_pressure')).toHaveLength(2);
     });
 
     it('no spam when depth stays above high threshold', () => {
@@ -1001,7 +1123,7 @@ describe('unified playout cushion — audio consumes the shared pipeline delay',
       getPlaybackDelayUs: () => 200_000,
     });
     audioDecoder._triggerData({ sampleRate: 48000 }, 3000);
-    expect(audioOutput.schedule).toHaveBeenCalledWith({ sampleRate: 48000 }, 203_000);
+    expect(audioOutput.schedule).toHaveBeenCalledWith({ sampleRate: 48000 }, 203_000, undefined);
   });
 
   it('adaptive cushion changes reach subsequent audio schedule() arguments (adoption at anchor/underrun is pinned in webaudio-output.test.ts)', () => {
@@ -1015,8 +1137,8 @@ describe('unified playout cushion — audio consumes the shared pipeline delay',
     audioDecoder._triggerData({ sampleRate: 48000 }, 1000);
     cushion = 400_000; // adaptive gap timeout grew under jitter
     audioDecoder._triggerData({ sampleRate: 48000 }, 2000);
-    expect(audioOutput.schedule).toHaveBeenNthCalledWith(1, expect.anything(), 201_000);
-    expect(audioOutput.schedule).toHaveBeenNthCalledWith(2, expect.anything(), 402_000);
+    expect(audioOutput.schedule).toHaveBeenNthCalledWith(1, expect.anything(), 201_000, undefined);
+    expect(audioOutput.schedule).toHaveBeenNthCalledWith(2, expect.anything(), 402_000, undefined);
   });
 
   it('without the hook, audio render times pass through unchanged (standalone back-compat)', () => {
@@ -1024,6 +1146,6 @@ describe('unified playout cushion — audio consumes the shared pipeline delay',
     const audioOutput = createMockAudioOutput();
     const _d = new CommandDispatcher({ audioDecoder, audioOutput });
     audioDecoder._triggerData({ sampleRate: 48000 }, 3000);
-    expect(audioOutput.schedule).toHaveBeenCalledWith(expect.anything(), 3000);
+    expect(audioOutput.schedule).toHaveBeenCalledWith(expect.anything(), 3000, undefined);
   });
 });

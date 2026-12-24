@@ -82,10 +82,11 @@ export interface CommandDispatcherOptions {
    *
    * @see draft-ietf-moq-loc-01 §2.3.1.1 (CaptureTimestamp)
    */
-  readonly recomputeVideoRenderTime?: (captureTimestampUs: bigint) => number;
+  readonly recomputeVideoRenderTime?: (captureTimestampUs: bigint, fromHoldQueue?: boolean) => number;
   /** Current playback delay (µs) for A/V sync — applied to audio so it
-   *  matches the same delay that recomputeVideoRenderTime adds to video. */
-  readonly getPlaybackDelayUs?: () => number;
+   *  matches the same delay that recomputeVideoRenderTime adds to video.
+   *  Given the buffer's render time, a smooth latency policy may raise it. */
+  readonly getPlaybackDelayUs?: (renderTimeUs?: number) => number;
 
   /**
    * Returns true when the sync reference is established.
@@ -95,7 +96,19 @@ export interface CommandDispatcherOptions {
    * @see Chromium VideoRendererAlgorithm (OnTimeProgressing gate)
    */
   readonly hasSyncReference?: () => boolean;
+
+  /** The page is hidden: video is held, not decoded. Default: `document.visibilityState === 'hidden'`. */
+  readonly isHidden?: () => boolean;
+  /** Back in view, video decoding waits for a keyframe (too much was held); called once per return. */
+  readonly onVideoKeyframeWanted?: () => void;
+  /** A video chunk went to the decoder; `key` for a keyframe. */
+  readonly onVideoDecoded?: (key: boolean) => void;
 }
+
+type DecodeVideo = Extract<DecoderCommand, { type: 'decode_video' }>;
+
+const documentHidden = (): boolean =>
+  (globalThis as { document?: { visibilityState?: string } }).document?.visibilityState === 'hidden';
 
 // ─── CommandDispatcher ────────────────────────────────────────────────
 
@@ -115,9 +128,9 @@ export class CommandDispatcher {
   private videoCodec: string;
   private videoWidth: number | undefined;
   private videoHeight: number | undefined;
-  private readonly audioCodec: string;
-  private readonly audioSampleRate: number | undefined;
-  private readonly audioChannels: number | undefined;
+  private audioCodec: string;
+  private audioSampleRate: number | undefined;
+  private audioChannels: number | undefined;
 
   private readonly onError: ((mediaType: 'video' | 'audio', error: Error) => void) | undefined;
   private readonly onFeedback: ((fb: DecoderFeedback) => void) | undefined;
@@ -131,8 +144,22 @@ export class CommandDispatcher {
   private readonly videoHoldQueue: Array<{ frame: unknown; captureTimestampUs: bigint }> = [];
   private static readonly MAX_HOLD_QUEUE = 30; // 1 GOP at 30fps
   private readonly _hasSyncReference: (() => boolean) | undefined;
-  private readonly _recomputeVideoRenderTime: ((captureTimestampUs: bigint) => number) | undefined;
-  private readonly _getPlaybackDelayUs: (() => number) | undefined;
+  private readonly _recomputeVideoRenderTime: ((captureTimestampUs: bigint, fromHoldQueue?: boolean) => number) | undefined;
+  private readonly _getPlaybackDelayUs: ((renderTimeUs?: number) => number) | undefined;
+  private readonly isHidden: () => boolean;
+  private readonly onVideoKeyframeWanted: (() => void) | undefined;
+  private readonly onVideoDecoded: ((key: boolean) => void) | undefined;
+  /** Video chunks held while the page is hidden: those since the last keyframe, decoded on return. */
+  private heldVideo: DecodeVideo[] = [];
+  /** Back in view: held chunks, and those after them, fed as the decoder's queue drains. */
+  private catchUp: DecodeVideo[] = [];
+  private videoHidden = false;
+  /** Too much was held: decoding waits for the next keyframe. */
+  private awaitingKey = false;
+  private keyframeAsked = false;
+  private static readonly MAX_HELD_VIDEO = 1_000;
+  /** Decoder queue depth up to which catch-up chunks are fed: below the decoder's overflow reset. */
+  private static readonly CATCH_UP_DEPTH = 8;
 
   constructor(opts: CommandDispatcherOptions) {
     this.videoDecoder = opts.videoDecoder;
@@ -151,6 +178,9 @@ export class CommandDispatcher {
     this._hasSyncReference = opts.hasSyncReference;
     this._recomputeVideoRenderTime = opts.recomputeVideoRenderTime;
     this._getPlaybackDelayUs = opts.getPlaybackDelayUs;
+    this.isHidden = opts.isHidden ?? documentHidden;
+    this.onVideoKeyframeWanted = opts.onVideoKeyframeWanted;
+    this.onVideoDecoded = opts.onVideoDecoded;
 
     // Wire video decoder → renderer
     // Also check queue pressure on output — this is the un-throttle path.
@@ -179,6 +209,7 @@ export class CommandDispatcher {
 
         // Drain any held frames first (reference just became ready)
         this.drainVideoHoldQueue(renderer);
+        this.feedCatchUp();
 
         // Recompute render time at decode OUTPUT for correct pacing.
         const actualRenderTime = recompute
@@ -193,19 +224,19 @@ export class CommandDispatcher {
     if (this.audioDecoder && this.audioOutput) {
       const audioOutput = this.audioOutput;
       const ad = this.audioDecoder;
-      this.audioDecoder.onData = (data, renderTimeUs) => {
+      this.audioDecoder.onData = (data, renderTimeUs, captureUs) => {
         // Delay unification: audio receives THE SAME playout cushion as the
         // video render-time recompute (getPlaybackDelayUs — adaptive gap
         // timeout with a static floor), applied here so the cushion arrives
         // inside renderTimeUs. Integrated audio outputs are constructed with
         // playbackDelayMs 0 and add no delay of their own. NOTE the adoption
-        // boundary: WebAudioOutput intentionally ignores renderTimeUs while
-        // its chain is healthy, so audio adopts a changed cushion at the
-        // next anchor/underrun — video adopts per-frame. One policy source;
-        // any divergence from a changed cushion persists until the next
-        // audio anchor/underrun/reset (pinned in webaudio-output.test.ts).
-        const cushionUs = this._getPlaybackDelayUs?.() ?? 0;
-        audioOutput.schedule(data, renderTimeUs + cushionUs);
+        // boundary: WebAudioOutput never retimes a healthy chain to
+        // renderTimeUs, so a grown cushion reaches audio at the next
+        // anchor/underrun — video adopts per-frame. It does bound how far
+        // the chain runs BEHIND renderTimeUs (rate chase, then a snap that
+        // drops queued audio); pinned in webaudio-output.test.ts.
+        const cushionUs = this._getPlaybackDelayUs?.(renderTimeUs) ?? 0;
+        audioOutput.schedule(data, renderTimeUs + cushionUs, captureUs);
         this.checkQueuePressure('audio', ad);
       };
     }
@@ -214,12 +245,16 @@ export class CommandDispatcher {
     if (this.videoDecoder) {
       this.videoDecoder.onError = (err) => {
         opts.onError?.('video', err);
+        // An unsupported configuration is not a stream fault: recovery cannot fix it.
+        if (err.name === 'NotSupportedError') return;
         this.onFeedback?.({ type: 'decode_error', mediaType: 'video', message: err.message });
       };
     }
     if (this.audioDecoder) {
       this.audioDecoder.onError = (err) => {
         opts.onError?.('audio', err);
+        // An unsupported configuration is not a stream fault: recovery cannot fix it.
+        if (err.name === 'NotSupportedError') return;
         this.onFeedback?.({ type: 'decode_error', mediaType: 'audio', message: err.message });
       };
     }
@@ -264,6 +299,23 @@ export class CommandDispatcher {
     }
   }
 
+  /** Video re-anchored: audio drains the lag it now has against its slot. */
+  drainAudioLag(): void {
+    this.audioOutput?.drainLag?.();
+  }
+
+  /** Frames waiting in the decoder; undefined without one. */
+  decodeQueue(mediaType: 'video' | 'audio'): number | undefined {
+    return (mediaType === 'video' ? this.videoDecoder : this.audioDecoder)?.queueDepth;
+  }
+
+  /** Video queued for presentation, ms ahead of now: 0 when empty, undefined when the renderer cannot tell. */
+  get videoQueuedAheadMs(): number | undefined {
+    const renderer = this.renderer;
+    if (this.renderFeedbackRetired || !renderer || !('queuedAheadMs' in renderer)) return undefined;
+    return renderer.queuedAheadMs ?? 0;
+  }
+
   /** Historical draw evidence; unavailable without the optional renderer hook. */
   get videoPresentation(): VideoPresentation | null {
     if (this.renderFeedbackRetired) return null;
@@ -288,6 +340,16 @@ export class CommandDispatcher {
   }
 
   /**
+   * Update audio codec metadata for subsequent configure commands.
+   * Called during an audio track switch (e.g. a language change).
+   */
+  updateAudioCodec(codec: string, sampleRate?: number, channels?: number): void {
+    this.audioCodec = codec;
+    this.audioSampleRate = sampleRate;
+    this.audioChannels = channels;
+  }
+
+  /**
    * Dispatch a decoder command to the appropriate adapter.
    *
    * @see draft-ietf-moq-loc-01 §2.1 (decode_video)
@@ -301,6 +363,7 @@ export class CommandDispatcher {
           this.videoDecoder?.configure(
             cmd.config, this.videoCodec, this.videoWidth, this.videoHeight,
           );
+          this.videoQueuePressureHigh = false; // a fresh decoder
         } else {
           this.audioDecoder?.configure(
             cmd.config, this.audioCodec, this.audioSampleRate, this.audioChannels,
@@ -309,14 +372,7 @@ export class CommandDispatcher {
         break;
 
       case 'decode_video':
-        try {
-          this.videoDecoder?.decode(cmd.chunk, cmd.renderTimeUs);
-        } catch (err) {
-          const e = err instanceof Error ? err : new Error(String(err));
-          this.onError?.('video', e);
-          this.onFeedback?.({ type: 'decode_error', mediaType: 'video', message: e.message });
-        }
-        if (this.videoDecoder) this.checkQueuePressure('video', this.videoDecoder);
+        if (!this.holdVideo(cmd)) this.decodeVideo(cmd);
         break;
 
       case 'decode_audio':
@@ -342,6 +398,8 @@ export class CommandDispatcher {
 
       case 'reset':
         if (cmd.mediaType === 'video') {
+          this.heldVideo = [];
+          this.catchUp = [];
           this.closeVideoHoldQueue();
           this.renderer?.flush();
           this.videoDecoder?.reset();
@@ -360,6 +418,74 @@ export class CommandDispatcher {
         this.audioOutput?.setPlaybackRate?.(cmd.rate);
         break;
     }
+  }
+
+  private decodeVideo(cmd: DecodeVideo): void {
+    if (!this.videoDecoder) return;
+    try {
+      this.videoDecoder.decode(cmd.chunk, cmd.renderTimeUs);
+      this.onVideoDecoded?.(cmd.chunk.type === 'key');
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
+      this.onError?.('video', e);
+      this.onFeedback?.({ type: 'decode_error', mediaType: 'video', message: e.message });
+    }
+    this.checkQueuePressure('video', this.videoDecoder);
+  }
+
+  /** Feed catch-up chunks in order while the decoder's queue has room. */
+  private feedCatchUp(): void {
+    while (this.catchUp.length > 0 && this.videoDecoder
+      && this.videoDecoder.queueDepth < CommandDispatcher.CATCH_UP_DEPTH) {
+      this.decodeVideo(this.catchUp.shift()!);
+    }
+  }
+
+  /**
+   * While the page is hidden, video is held, not decoded: the chunks since the last keyframe, fed to the decoder on
+   * return as its queue drains. True when `cmd` was held, queued behind them, or dropped.
+   */
+  private holdVideo(cmd: DecodeVideo): boolean {
+    const key = cmd.chunk.type === 'key';
+    if (this.isHidden()) {
+      this.videoHidden = true;
+      if (this.catchUp.length > 0) {
+        this.heldVideo = this.catchUp;
+        this.catchUp = [];
+      }
+      if (key) {
+        this.heldVideo = [cmd];
+        this.awaitingKey = false;
+      } else if (!this.awaitingKey) {
+        this.heldVideo.push(cmd);
+      }
+      if (this.heldVideo.length > CommandDispatcher.MAX_HELD_VIDEO) {
+        this.heldVideo = [];
+        this.awaitingKey = true;
+      }
+      return true;
+    }
+    if (this.videoHidden) {
+      this.videoHidden = false;
+      this.keyframeAsked = false;
+      this.catchUp = this.heldVideo;
+      this.heldVideo = [];
+    }
+    if (this.catchUp.length > 0) {
+      this.catchUp.push(cmd);
+      this.feedCatchUp();
+      return true;
+    }
+    if (!this.awaitingKey) return false;
+    if (key) {
+      this.awaitingKey = false;
+      return false;
+    }
+    if (!this.keyframeAsked) {
+      this.keyframeAsked = true;
+      this.onVideoKeyframeWanted?.();
+    }
+    return true;
   }
 
   /**
@@ -400,7 +526,7 @@ export class CommandDispatcher {
   private drainVideoHoldQueue(renderer: VideoRendererLike): void {
     for (const held of this.videoHoldQueue) {
       const renderTimeUs = this._recomputeVideoRenderTime
-        ? this._recomputeVideoRenderTime(held.captureTimestampUs)
+        ? this._recomputeVideoRenderTime(held.captureTimestampUs, true)
         : 0;
       renderer.enqueue(held.frame, renderTimeUs);
     }

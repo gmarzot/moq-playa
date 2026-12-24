@@ -190,12 +190,13 @@ describe('draft-22 fill parameter scope (9.20.15)', () => {
     expect(session.fillSubscriptionFor(requestId)).toBeUndefined();
   });
   it.each([
-    { description: 'FORWARD is not a fill parameter', bytes: [0x10, 1] },
-    { description: 'recursive FILL_PARAMETERS is forbidden', bytes: [0x23, 0] },
-    { description: 'GROUP_ORDER must be 1 or 2', bytes: [0x22, 3] },
-    { description: 'duplicate GROUP_ORDER is forbidden', bytes: [0x22, 1, 0, 2] },
-    { description: 'truncated GROUP_ORDER is malformed', bytes: [0x22] },
-    { description: 'Next Object filter has no fields', bytes: [0x21, 5, 0, 0, 0, 0, 0] },
+    { description: 'FORWARD is not a fill parameter', bytes: [1, 0x10, 1] },
+    { description: 'recursive FILL_PARAMETERS is forbidden', bytes: [1, 0x23, 0] },
+    { description: 'GROUP_ORDER must be 1 or 2', bytes: [1, 0x22, 3] },
+    { description: 'duplicate GROUP_ORDER is forbidden', bytes: [2, 0x22, 1, 0, 2] },
+    { description: 'truncated GROUP_ORDER is malformed', bytes: [1, 0x22] },
+    { description: 'Next Object filter has no fields', bytes: [1, 0x21, 5, 0, 0, 0, 0, 0] },
+    { description: 'bytes past the counted fill parameters are malformed', bytes: [1, 0x22, 1, 0] },
   ])('$description', ({ bytes }) => {
     const session = established();
     const actions = session.handleControlMessage({
@@ -211,7 +212,7 @@ describe('draft-22 fill parameter scope (9.20.15)', () => {
     const parameters: Parameters = new Map([
       [0x21n, [new Uint8Array([0])]],
       [0x22n, [1n]],
-      [0x23n, [new Uint8Array([0x21, 0, 1, 2])]],
+      [0x23n, [new Uint8Array([2, 0x21, 0, 1, 2])]],
     ]);
     expect(session.handleControlMessage({
       type: 'SUBSCRIBE', requestId: varint(1n), trackNamespace: namespace, trackName: name, parameters,
@@ -257,7 +258,7 @@ describe('draft-22 filter updates', () => {
     const session = established();
     session.handleControlMessage({ type: 'PUBLISH_NAMESPACE', requestId: 1n, trackNamespace: namespace, parameters: new Map() });
     const actions = session.handleControlMessage({ type: 'REQUEST_UPDATE', requestId: 3n, existingRequestId: 1n,
-      parameters: new Map([[0x23n, [new Uint8Array()]]]),
+      parameters: new Map([[0x23n, [new Uint8Array([0])]]]),
     });
     expect(actions).toContainEqual(expect.objectContaining({ type: 'close_connection', error: 3n }));
   });
@@ -292,7 +293,7 @@ describe('draft-22 filter updates', () => {
     session.setLargestLocationProvider(() => null);
     const actions = session.handleControlMessage({
       type: 'REQUEST_UPDATE', requestId: varint(3n), existingRequestId: 1n,
-      parameters: new Map([[0x10n, [0n]], [0x23n, [new Uint8Array([0x25, 2, 0, 0])]]]),
+      parameters: new Map([[0x10n, [0n]], [0x23n, [new Uint8Array([1, 0x25, 2, 0, 0])]]]),
     });
     expect(actions).toContainEqual(expect.objectContaining({ type: 'send_control', message: expect.objectContaining({
       type: 'REQUEST_ERROR', requestId: 3n, errorCode: 0x36n,
@@ -423,5 +424,49 @@ describe('draft-22 parameter contracts', () => {
     const { requestId } = session.publishNamespace(namespace);
     expect(session.handleControlMessage({ type: 'REQUEST_OK', requestId, parameters: new Map([[0x08n, [1000n]]]) })).toEqual([]);
     expect(session.state).toBe(SessionState.ESTABLISHED);
+  });
+});
+
+describe('draft-22 updates to an outbound PUBLISH without a Largest Location provider', () => {
+  const answer = (session: Session, requestId: bigint, parameters: Parameters) =>
+    session.handleControlMessage({ type: 'REQUEST_UPDATE', requestId, existingRequestId: 0n, parameters });
+  const priority: Parameters = new Map([[0x20n, [200n]]]);
+
+  it('answers an update of a forwarding subscription with the Largest Object communicated or sent', () => {
+    const session = established();
+    const { requestId } = session.publish(namespace, name, 4n, { parameters: new Map([[0x09n, [{ group: 3n, object: 1n }]]]) });
+    session.handleControlMessage({ type: 'REQUEST_OK', requestId, parameters: new Map() });
+    const pub = session.getOutgoingPublish(requestId)!;
+    expect(answer(session, 1n, priority)).toContainEqual(expect.objectContaining({ type: 'send_control', message: expect.objectContaining({
+      type: 'REQUEST_OK', requestId: 1n, parameters: new Map([[0x09n, [{ group: 3n, object: 1n }]]]),
+    }) }));
+    pub.noteObjectSent(5n, 2n);
+    pub.noteObjectSent(5n, 0n);
+    expect(answer(session, 3n, new Map([[0x10n, [0n]]]))).toContainEqual(expect.objectContaining({ type: 'send_control', message: expect.objectContaining({
+      type: 'REQUEST_OK', requestId: 3n, parameters: new Map([[0x09n, [{ group: 5n, object: 2n }]]]),
+    }) }));
+    expect(pub.forwardState).toBe(0);
+    expect(session.state).toBe(SessionState.ESTABLISHED);
+  });
+
+  it('answers without LARGEST_OBJECT before any Object', () => {
+    const session = established();
+    const { requestId } = session.publish(namespace, name, 4n);
+    session.handleControlMessage({ type: 'REQUEST_OK', requestId, parameters: new Map() });
+    expect(answer(session, 1n, priority)).toContainEqual(expect.objectContaining({ type: 'send_control', message: expect.objectContaining({
+      type: 'REQUEST_OK', requestId: 1n, parameters: new Map(),
+    }) }));
+    expect(session.getOutgoingPublish(requestId)!.forwardState).toBe(1);
+  });
+
+  it.each(['paused', 'resumed'] as const)('still refuses an update to a %s subscription', (shape) => {
+    const session = established();
+    const { requestId } = session.publish(namespace, name, 4n, { parameters: new Map([[0x10n, [0n]]]) });
+    session.handleControlMessage({ type: 'REQUEST_OK', requestId, parameters: new Map() });
+    const actions = answer(session, 1n, shape === 'paused' ? priority : new Map([[0x10n, [1n]]]));
+    expect(actions).toContainEqual(expect.objectContaining({ type: 'send_control', message: expect.objectContaining({
+      type: 'REQUEST_ERROR', requestId: 1n, errorReason: expect.stringMatching(/no Largest Location provider/),
+    }) }));
+    expect(session.getOutgoingPublish(requestId)!.forwardState).toBe(0);
   });
 });

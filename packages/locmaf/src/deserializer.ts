@@ -4,12 +4,12 @@
  * Returned genBox payloads, rawBoxes bytes and the mdat payload are subarrays
  * of the input (no copy): the draft carries them verbatim (sections 8.3, 9.4).
  *
- * @see draft-einarsson-moq-locmaf-01 sections 7, 8, 9, 18
+ * @see draft-einarsson-moq-locmaf-02 sections 7, 8, 9, 18
  * @module
  */
 
 import { LocmafFormatError } from './errors.js';
-import { LocmafElementType, LocmafFieldId, fieldKind } from './fields.js';
+import { LOCMAF_VERSION, LocmafElementType, LocmafFieldId, fieldKind, type LocmafVersion } from './fields.js';
 import { LocmafHeader, type GenBox, type LocmafObject } from './model.js';
 import { readVi64 } from './vi64.js';
 
@@ -17,10 +17,11 @@ import { readVi64 } from './vi64.js';
 export const MAX_GEN_BOX_SIZE = 0xfffffffbn;
 
 /**
- * Parse one LOCMAF Object payload (section 7.1).
+ * Parse one LOCMAF Object payload (section 7.1). Header fields that `version`
+ * does not define are skipped (section 7.3).
  * @throws {LocmafFormatError} for any structural violation.
  */
-export function deserializeLocmafObject(payload: Uint8Array): LocmafObject {
+export function deserializeLocmafObject(payload: Uint8Array, version: LocmafVersion = LOCMAF_VERSION): LocmafObject {
     if (payload.length === 0) {
         throw new LocmafFormatError('7.1', 0, 'empty payload');
     }
@@ -48,7 +49,7 @@ export function deserializeLocmafObject(payload: Uint8Array): LocmafObject {
             case BigInt(LocmafElementType.FULL_HEADER):
             case BigInt(LocmafElementType.DELTA_HEADER): {
                 const full = type.value === BigInt(LocmafElementType.FULL_HEADER);
-                const { header, end } = readHeader(payload, pos, full, elementStart);
+                const { header, end } = readHeader(payload, pos, full, elementStart, version);
                 return { kind: 'moof', genBoxes, header, mdat: payload.subarray(end) };
             }
             default:
@@ -106,6 +107,7 @@ function readHeader(
     pos: number,
     full: boolean,
     elementStart: number,
+    version: LocmafVersion,
 ): { header: LocmafHeader; end: number } {
     const length = readVi64(payload, pos);
     pos += length.bytesRead;
@@ -124,7 +126,7 @@ function readHeader(
             throw new LocmafFormatError('7.3', fieldStart, `field ${idv.value} repeated`);
         }
         seen.add(idv.value);
-        const known = idv.value <= 64n ? fieldKind(Number(idv.value)) : undefined;
+        const known = idv.value <= 64n ? fieldKind(Number(idv.value), version) : undefined;
         const id = Number(idv.value);
         if ((idv.value & 1n) === 0n) {
             const value = readVi64(block, pos);
@@ -159,6 +161,12 @@ function checkRestriction(full: boolean, id: number, offset: number): void {
     }
     if (!full && id === LocmafFieldId.TFDT_BASE_MEDIA_DECODE_TIME) {
         throw new LocmafFormatError('12.2', offset, 'field 10 in a delta header');
+    }
+    if (full && id === LocmafFieldId.MFHD_SEQUENCE_NUMBER_STEP) {
+        throw new LocmafFormatError('10.1', offset, 'field 20 in a full header');
+    }
+    if (!full && id === LocmafFieldId.MFHD_SEQUENCE_NUMBER) {
+        throw new LocmafFormatError('10.1', offset, 'field 18 in a delta header');
     }
 }
 

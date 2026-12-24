@@ -14,11 +14,12 @@
 // ─── Player ──────────────────────────────────────────────────────────
 
 export { MoqtPlayer } from './player.js';
-export type { SubscribeIntent, QualitySwitchIntent } from './player.js';
+export type { SubscribeIntent, QualitySwitchIntent, SubscriptionStatus, VideoTrackInfo, VideoViewInfo, AudioTrackInfo, ProgramInfo } from './player.js';
 
 // ─── Capability Detection ─────────────────────────────────────────────
 
 export { checkSupport } from './support.js';
+export { invalidGoawayUriReason, webTransportUri } from './player-connect.js';
 export type { SupportReport } from './support.js';
 
 // ─── Events ──────────────────────────────────────────────────────────
@@ -31,6 +32,8 @@ export type {
   SessionGoawayEvent,
   RequestGoawayEvent,
   SessionClosedEvent,
+  SessionReconnectingEvent,
+  SessionAnalyticsEvent,
   SessionErrorEvent,
   PlayerErrorEvent,
   CatalogRawEvent,
@@ -41,6 +44,7 @@ export type {
   MediaObjectEvent,
   GapDetectedEvent,
   SkipForwardEvent,
+  TimelineJumpEvent,
   SyncDriftEvent,
   SyncSkewEvent,
   KeyframeWaitingEvent,
@@ -51,9 +55,16 @@ export type {
   StallEvent,
   GapJumpEvent,
   QualitySwitchedEvent,
+  ViewChangedEvent,
+  AudioTrackChangedEvent,
+  AudioTrackSwitchFailedEvent,
+  ProgramChangedEvent,
   CatchUpChangedEvent,
   StateChangedEvent,
+  NamespaceState,
+  NamespaceStateEvent,
 } from './events.js';
+export type { BootstrapPhase } from './catalog-bootstrap.js';
 
 // ─── Errors ──────────────────────────────────────────────────────────
 
@@ -91,6 +102,8 @@ export type { PlayerStateValue } from './state.js';
 
 export type { MoqtPlayerConfig } from './config.js';
 export type { PlayerAuthorization } from './config.js';
+/** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */
+export type { AnalyticsReporterConfig, TransportConnectHint } from './config.js';
 export { catToken, AuthorizationError } from '@openmoq/webtransport';
 export type { AuthorizationToken, AuthorizationContext, AuthorizationProvider, AuthorizationOperation } from '@openmoq/webtransport';
 export {
@@ -104,6 +117,7 @@ export {
 export type {
   KnownTrackConfig,
   ConnectionConfig,
+  PlayerCompat,
   PlaybackTuningConfig,
   LatencyConfig,
   QualityConfig,
@@ -139,6 +153,11 @@ export type { CommandDispatcherOptions } from './command-dispatcher.js';
 export { StatsAccumulator } from './stats.js';
 export type { PlayerStats, TTFFBreakdown } from './stats.js';
 
+// ─── Latency policy ──────────────────────────────────────────────────
+
+export { LatencyPolicy, SMOOTH_CEILING_MS, SMOOTH_FLOOR_MS, SMOOTH_STARTUP_GRACE_US } from './latency-policy.js';
+export type { LatencyMode, LatencyPolicyOptions, LatencyStats } from './latency-policy.js';
+
 // ─── Internal managers (exported for advanced use / testing) ─────────
 
 /** @experimental Advanced API — may change between minor versions. */
@@ -146,9 +165,11 @@ export { CatalogManager } from './catalog-manager.js';
 /** @experimental Advanced API — may change between minor versions. */
 export { QualityController } from './quality-controller.js';
 /** @experimental Advanced API — may change between minor versions. */
-export type { QualityControllerConfig, SelectionConstraints, SelectedTracks } from './quality-controller.js';
+export type { QualityControllerConfig, SelectionConstraints, SelectedTracks, VideoView, CatalogProgram } from './quality-controller.js';
 /** @experimental Advanced API — may change between minor versions. */
 export { SubscriptionManager } from './subscription-manager.js';
+export { pickCaptureTime, parseTimestampTrack, TIMESTAMP_PROPERTY } from './capture-time.js';
+export type { CaptureTimes, CaptureTimeSource, TimestampTrack, TimestampMapping } from './capture-time.js';
 export type { TrackPackaging } from './subscription-manager.js';
 export { isMsePackaging, usesMsePath } from './packaging.js';
 export type { LocmafDecoding } from './packaging.js';
@@ -169,3 +190,24 @@ export {
   formatLogMessage,
 } from './trace-recorder.js';
 export type { TraceLimits, TraceLane, TraceRecorderOptions } from './trace-recorder.js';
+
+// ─── Client analytics (draft-marzot-moq-analytics) ──────────────────
+
+/** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */
+export {
+  ANALYTICS_PACKAGING, ANALYTICS_ROLE, ANALYTICS_JSON_MIME_TYPE, ANALYTICS_REPORT_VERSION,
+  REPORTER_ID_PLACEHOLDER, DEFAULT_REPORT_INTERVAL_MS, MIN_REPORT_INTERVAL_MS, ANALYTICS_PUBLISHER_PRIORITY,
+  AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, RequestTally,
+  findAnalyticsRequest, analyticsNamespace, metricSet, encodeReportJson, newReporterId, bitrateSince,
+  sessionSet, transportSet, LostPackets, sameHostCollector, tokenBytes, collectorTokens,
+  reporterInfo, reporterLocationProblem, detectClient, DEVICE_TYPES, EnvironmentMonitor,
+  SessionAnalytics, parseReportRequest, isSessionAnalyticsTrack, SESSION_TRACK_NAMESPACE, SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS,
+} from './analytics/index.js';
+/** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */
+export type {
+  MetricSet, MetricReport, ReportedLocation, AnalyticsRequest, AnalyticsPublishConnection,
+  AnalyticsLog, AnalyticsTrackOptions, AnalyticsTrackState, AnalyticsSessionOptions, InboundTrackSnapshot, FlatTransportStats, SessionSetInput, TransportCountsLike,
+  ReporterInfo, ReporterClient, ReporterLocation, DeviceType, NavigatorLike,
+  ReportRequest, ServerSessionReport, SessionAnalyticsOptions, SessionTrackConnection, SessionTrackGroup, SessionTrackGroups,
+  RequestKind, RequestDirection,
+} from './analytics/index.js';

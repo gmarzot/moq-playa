@@ -31,7 +31,7 @@ export function observeConnectionObjects(connection: { onObject?: MoqtConnection
 
 /** Bounded observations of the actual browser-delivered catalog and media bytes. */
 export function observeLocmafDelivery() {
-  let catalog: { version: unknown; tracks: { name: string; packaging: unknown; locmafVersion: unknown; initRef: unknown; initResolved: boolean }[] } | null = null;
+  let catalog: { version: unknown; tracks: { name: string; packaging: unknown; packagingMetadata: unknown; initRef: unknown; initResolved: boolean }[] } | null = null;
   const groups = new Map<string, { alias: string; group: string; full: number; delta: number; streams: Set<string> }>();
   const errors: string[] = [];
   return {
@@ -43,7 +43,7 @@ export function observeLocmafDelivery() {
           const value = JSON.parse(new TextDecoder().decode(payload));
           if (Array.isArray(value.tracks)) {
             catalog = { version: value.version, tracks: value.tracks.map((track: Record<string, unknown>) => ({
-              name: String(track.name), packaging: track.packaging, locmafVersion: track.locmafVersion, initRef: track.initRef,
+              name: String(track.name), packaging: track.packaging, packagingMetadata: track.packagingMetadata, initRef: track.initRef,
               initResolved: Array.isArray(value.initDataList) && value.initDataList.some((entry: Record<string, unknown>) =>
                 entry.id === track.initRef && entry.type === 'inline' && typeof entry.data === 'string' && entry.data.length > 0),
             })) };
@@ -76,7 +76,7 @@ export function observeLocmafDelivery() {
 export function assessLocmafDelivery(observed: ReturnType<ReturnType<typeof observeLocmafDelivery>['snapshot']>): string[] {
   const failures: string[] = [];
   if (observed.catalog?.version !== '1' || observed.catalog.tracks.length !== 2
-    || observed.catalog.tracks.some((track) => track.packaging !== 'locmaf' || track.locmafVersion !== '0.3'
+    || observed.catalog.tracks.some((track) => track.packaging !== 'locmaf' || track.packagingMetadata !== 'version=0.4'
       || typeof track.initRef !== 'string' || !track.initResolved)) failures.push('locmaf-catalog');
   const aliases = new Set(observed.groups.map((group) => group.alias));
   if (aliases.size !== 2 || [...aliases].some((alias) =>

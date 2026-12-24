@@ -31,6 +31,15 @@ export function buildConnectUrl(config: MoqtPlayerConfig, urlOverride?: string):
 }
 
 /**
+ * The https URI WebTransport dials for a `moqt` one: the scheme replaced, and the
+ * fragment, which is never sent, left out. Any other URI is returned as it is.
+ * @see draft-ietf-moq-transport-18 §3.1.3
+ */
+export function webTransportUri(uri: string): string {
+  return /^moqt:\/\//i.test(uri) ? `https${uri.slice(4).replace(/#.*$/s, '')}` : uri;
+}
+
+/**
  * Why a GOAWAY New Session URI cannot be used as a migration target, or null
  * if it can. The field is peer-controlled text (a misbehaving relay has been
  * observed placing its own error string there), so it must be validated
@@ -80,6 +89,9 @@ export function buildSetupOptions(config: MoqtPlayerConfig, urlOverride?: string
     options.authTokens = config.authTokens;
   }
 
+  if (config.compat?.includes('request-credit')) {
+    options.requestsUncappedUntilMaxRequestId = true;
+  }
   if (config.authorization) {
     if (config.authTokens !== undefined) throw new AuthorizationError('Specify authorization or authTokens, not both');
     const relayUrl = buildConnectUrl(config, urlOverride);
