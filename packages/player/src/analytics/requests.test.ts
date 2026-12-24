@@ -21,7 +21,7 @@ describe('RequestTally', () => {
     const sub = sets[0]!;
     expect(sub).toMatchObject({
       type: 'requests', timestamp: 1_000, kind: 'subscribe', direction: 'incoming', sessionId: 'session:2',
-      count: 3, succeeded: 1, failed: 1, active: 1, errorCodes: [[16, 1]],
+      count: 3, succeeded: 1, failed: 1, cancelled: 0, active: 1, errorCodes: [[16, 1]],
     });
     expect(sub['responseTime']).toMatchObject({ count: 2, min: 0.004, max: 0.03 });
     expect(sets[1]).toMatchObject({ kind: 'publish', direction: 'outgoing', count: 1, succeeded: 1, active: 0 });
@@ -55,6 +55,51 @@ describe('RequestTally', () => {
     const sets = r.sets(1, 0);
     expect(sets.find((s) => s.id === 'requests:1:fetch:outgoing')).toMatchObject({ count: 1, succeeded: 1, active: 0 });
     expect(sets.find((s) => s.id === 'requests:1:subscribe:outgoing')).toMatchObject({ count: 1, failed: 1, errorCodes: [[16, 1]] });
+  });
+
+  it('counts a request its sender withdrew before the answer as cancelled, once, and ignores a late answer', () => {
+    const r = new RequestTally(() => 0);
+    r.sent('fetch', 2n);
+    r.sent('fetch', 4n);
+    r.sent('subscribe', 6n);
+    expect(r.responseTo(4n)).toBe(true);
+    expect(r.cancelled('outgoing', 2n)).toBe(true);
+    expect(r.cancelled('outgoing', 6n)).toBe(true);
+    // Answered or unknown: nothing to cancel.
+    expect(r.cancelled('outgoing', 4n)).toBe(false);
+    expect(r.cancelled('outgoing', 8n)).toBe(false);
+    expect(r.cancelled('outgoing', 2n)).toBe(false);
+    // The answers cross the cancellation.
+    expect(r.responseTo(2n)).toBe(true);
+    r.responded('subscribe', 6n, 0x10n);
+    const sets = r.sets(1, 0);
+    expect(sets.find((s) => s.id === 'requests:1:fetch:outgoing')).toMatchObject({ count: 2, succeeded: 1, failed: 0, cancelled: 1, active: 0 });
+    expect(sets.find((s) => s.id === 'requests:1:subscribe:outgoing')).toMatchObject({ count: 1, succeeded: 0, failed: 0, cancelled: 1, active: 0 });
+    expect(sets.find((s) => s.id === 'requests:1:subscribe:outgoing')).not.toHaveProperty('errorCodes');
+  });
+
+  it('counts an incoming request the peer withdrew before it was answered, apart from outgoing IDs', () => {
+    const r = new RequestTally(() => 0);
+    r.received('subscribe', 1n);
+    r.received('subscribe', 3n);
+    r.sent('subscribe', 1n);
+    expect(r.cancelled('incoming', 1n)).toBe(true);
+    r.answered('subscribe', 1n, 0x10n);
+    const sets = r.sets(1, 0);
+    expect(sets.find((s) => s.id === 'requests:1:subscribe:incoming')).toMatchObject({ count: 2, failed: 0, cancelled: 1, active: 1 });
+    expect(sets.find((s) => s.id === 'requests:1:subscribe:outgoing')).toMatchObject({ count: 1, cancelled: 0, active: 1 });
+  });
+
+  it('keeps count equal to its outcomes plus active', () => {
+    const r = new RequestTally(() => 0);
+    for (let id = 0n; id < 8n; id++) r.sent('fetch', id);
+    r.responseTo(0n);
+    r.responseTo(1n, 0x4n);
+    r.cancelled('outgoing', 2n);
+    r.cancelled('outgoing', 3n);
+    r.responseTo(3n);
+    const set = r.sets(1, 0)[0]!;
+    expect(set).toMatchObject({ count: 8, succeeded: 1, failed: 1, cancelled: 2, active: 4 });
   });
 
   it('counts a request known only by its outcome', () => {
