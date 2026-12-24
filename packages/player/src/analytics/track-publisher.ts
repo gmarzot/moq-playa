@@ -68,6 +68,7 @@ export class AnalyticsTrackPublisher {
   private paused = false;
   /** Serving a peer's SUBSCRIBE rather than our PUBLISH. */
   private accepted = false;
+  private refusedOf = false;
   /** The open group with `oneStream`: its stream, and the next Object ID. */
   private group: { readonly streamId: bigint; readonly groupId: bigint; nextObjectId: bigint } | null = null;
   /** Settles once every group close started so far has. */
@@ -91,6 +92,9 @@ export class AnalyticsTrackPublisher {
   /** The last report sent: its group and object payload; null before the first. */
   get lastGroup(): { readonly groupId: bigint; readonly objectId: bigint; readonly payload: Uint8Array } | null { return this.lastSent; }
 
+  /** Stopped because the peer refused the PUBLISH or it could not be sent, not because the peer ended the track. */
+  get refused(): boolean { return this.refusedOf; }
+
   /** The PUBLISH's request ID, or the served SUBSCRIBE's; null before it is known. */
   get requestId(): bigint | null { return this.requestIdOf; }
 
@@ -104,6 +108,7 @@ export class AnalyticsTrackPublisher {
         this.namespace[0] === '.session' ? { sessionLevel: true } : undefined);
     } catch (err) {
       this._state = 'stopped';
+      this.refusedOf = true;
       this.log?.warn('Analytics: PUBLISH %s failed: %s', this.label(), (err as Error)?.message ?? String(err));
     }
     const early = this.early;
@@ -138,6 +143,7 @@ export class AnalyticsTrackPublisher {
       case 'REQUEST_ERROR':
       case 'UNSUBSCRIBE':
         this._state = 'stopped';
+        this.refusedOf = msg.type === 'REQUEST_ERROR';
         void this.closeGroup();
         this.log?.warn('Analytics: %s ended by the peer (%s)', this.label(), msg.type);
         return true;
