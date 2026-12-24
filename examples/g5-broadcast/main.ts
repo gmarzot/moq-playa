@@ -2118,8 +2118,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
             tally?.sent('publish-namespace', BigInt(rid));
             // Stopped while it was in flight: withdraw it and leave a newer broadcast's state alone.
             if (nsRetired) {
-              tally?.cancelled('outgoing', BigInt(rid));
-              void nsConn.publishNamespaceDone(rid).catch(() => {});
+              // Counted once the withdrawal goes out; a still-pending namespace can't be withdrawn.
+              void nsConn.publishNamespaceDone(rid).then(() => { tally?.cancelled('outgoing', BigInt(rid)); }).catch(() => {});
               return;
             }
             liveNsRid = rid;
@@ -2137,9 +2137,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         if (retryRefusedNamespace === retryHere) retryRefusedNamespace = null;
         if (nsRetryTimer !== null) clearTimeout(nsRetryTimer);
         await session.endSubscriptions();
-        tally?.cancelled('outgoing', BigInt(liveNsRid));
         await Promise.race([
-          nsConn.publishNamespaceDone(liveNsRid).catch(() => {}),
+          nsConn.publishNamespaceDone(liveNsRid).then(() => { tally?.cancelled('outgoing', BigInt(liveNsRid)); }).catch(() => {}),
           new Promise<void>((resolve) => setTimeout(resolve, NS_WITHDRAW_MS)),
         ]);
       });

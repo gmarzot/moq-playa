@@ -38,7 +38,7 @@ export class RequestTally {
   private static readonly EARLY_MAX = 16;
   /** Cancelled requests as `<direction>:<id>`, at most WITHDRAWN_MAX; a late answer to one is not counted. */
   private readonly withdrawn = new Set<string>();
-  private static readonly WITHDRAWN_MAX = 64;
+  private static readonly WITHDRAWN_MAX = 1_024;
 
   constructor(private readonly nowMs: () => number = () => performance.now()) {}
 

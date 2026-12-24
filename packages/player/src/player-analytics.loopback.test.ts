@@ -266,12 +266,15 @@ describe('player analytics over the d18 loopback', () => {
     it('counts a FETCH cancelled before its answer as cancelled, not active', async () => {
         const { player, received, server, errors } = await startPlayer(catalog([{ ...ANALYTICS_ENTRY, metricSets: ['requests'] }]));
         server.onFetch = () => { /* never answered */ };
+        const playerErrors: unknown[] = [];
+        player.on('error', (e) => { playerErrors.push(e); });
         const id = await player.fetch('video', { startGroup: 1, startObject: 0, endGroup: 1, endObject: 1 });
         await player.fetchCancel(id);
         const fetches = () => reportsOf(received.objects).flatMap((r) => r.sets).filter((s) => s.id === 'requests:1:fetch:outgoing');
         await waitFor(() => fetches().some((s) => s['cancelled'] === 1), 3000);
         expect(fetches().at(-1)).toMatchObject({ count: 2, succeeded: 1, failed: 0, cancelled: 1, active: 0 });
         expect(errors).toEqual([]);
+        expect(playerErrors).toEqual([]);
         await player.destroy();
     });
 
