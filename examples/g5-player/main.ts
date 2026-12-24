@@ -2256,7 +2256,11 @@ async function main(): Promise<void> {
     const rtt = transport?.['smoothedRtt'];
     if (typeof rtt === 'number') relayRttChart.push(now, rtt * 1000);
     const subs = report.sets.filter((s) => s.type === 'subscription');
-    if (subs.length === 0) return;
+    if (subs.length === 0) {
+      relayCatalogKb = Number.NaN;
+      relayQueueTip = '';
+      return;
+    }
     const queued = (name: string | undefined) => {
       const q = subs.find((s) => s['trackName'] === name)?.['queuedBytes'];
       return typeof q === 'number' ? q / 1024 : Number.NaN;
