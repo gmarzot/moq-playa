@@ -300,7 +300,6 @@ const CELL_TIPS: Record<string, string> = {
 
 /** Tooltips for the Transport Metrics cells. */
 const TRANSPORT_TIPS: Record<string, string> = {
-  'conn stats': 'RTT, loss and rates of this connection from WebTransport getStats(). n/a: this browser does not offer them.',
   'protocol': 'MoQT version agreed for this WebTransport session.',
   'congestion': 'Congestion control the browser reports for this connection.',
   'datagrams': 'Whether this connection can carry datagrams.',
@@ -2100,30 +2099,52 @@ async function main(): Promise<void> {
   /** A counter that should stay at zero: amber once it is not. */
   const count = (label: string, v: number | undefined) =>
     (v !== undefined ? tcell(label, String(v), '', v > 0 ? 'fault' : '') : tcell(label, 'n/a', '', 'na'));
-  /** A heading on a row of its own: who measured the cells after it. */
-  const section = (title: string) => `<div class="sec">${title}</div>`;
+  /** Browser or relay: a heading of facts over its own cells. */
+  interface MetricGroup { head: string; cells: string[] }
+  /** A fact in a group heading. */
+  const fact = (v: string, tip?: string) => `<b${tip ? ` title="${esc(tip)}"` : ''}>${v}</b>`;
+  /** The groups in one grid: on one line each heading spans its own cells (see fitRow). */
+  const metricsRow = (groups: MetricGroup[]): string => {
+    let col = 1;
+    const html = groups.map((g, i) => {
+      const start = col;
+      col += Math.max(1, g.cells.length);
+      return `<div class="sec" style="--span:${col - start}">${g.head}</div>` + g.cells.map((c, j) =>
+        (i > 0 && j === 0 ? c.replace('class="cell"', `class="cell row-start" style="--start:${start}"`) : c)).join('');
+    }).join('');
+    advGrid.style.setProperty('--cols', String(col - 1));
+    return html;
+  };
+  /** One line while it fits the panel, aligned columns otherwise. */
+  const fitRow = (): void => {
+    advGrid.classList.add('one-line');
+    if (advGrid.scrollWidth > advGrid.clientWidth + 1) advGrid.classList.remove('one-line');
+  };
+  addEventListener('resize', () => { if (advPanel.open) fitRow(); });
   const serverReport = (): ServerSessionReport | null | undefined => (player as any).engine?.serverSessionReport;
   const isRelay = (report: ServerSessionReport | null | undefined): boolean =>
     report?.reporter['relay'] === true || report?.reporter['role'] === 'relay';
-  /** The server's `.session/analytics` report about this session, from the other end of it. */
-  const serverReportCells = (): string => {
+  const num = (set: MetricSet | undefined, k: string): number | undefined =>
+    (typeof set?.[k] === 'number' ? set[k] as number : undefined);
+  /** The server's `.session/analytics` report about this session. Smoothed RTT and the queues are on the charts below. */
+  const relayGroup = (): MetricGroup | null => {
     const report = serverReport();
     if (!report) {
       return serverOffersReport === false
-        ? section('Server Metrics') + tcell('session report', 'n/a', '', 'na', 'The server does not offer a report on this session.') : '';
+        ? { head: `Server · ${fact('no report', 'The server does not offer a report on this session.')}`, cells: [] } : null;
     }
-    const who = isRelay(report) ? 'Relay' : 'Server';
     const ageS = Math.max(0, (Date.now() - report.receivedAt) / 1000);
-    const num = (set: MetricSet | undefined, k: string): number | undefined =>
-      (typeof set?.[k] === 'number' ? set[k] as number : undefined);
     const session = report.sets.find((s) => s.type === 'session');
     const transport = report.sets.find((s) => s.type === 'transport' && s.id === session?.['transportId'])
       ?? report.sets.find((s) => s.type === 'transport');
-    const cells = [section(`${who} Metrics · ${ageS < 10 ? ageS.toFixed(1) : Math.round(ageS)} s ago`)];
-    if (session?.['state'] !== undefined) cells.push(tcell('session', esc(session['state'])));
-    if (transport) {
-      cells.push(
-        fig('rtt smoothed', num(transport, 'smoothedRtt'), 1, 'ms', 1e-3),
+    const head = [
+      isRelay(report) ? 'Relay' : 'Server',
+      ...(session?.['state'] !== undefined ? [fact(esc(session['state']), TRANSPORT_TIPS['session'])] : []),
+      `${ageS < 10 ? ageS.toFixed(1) : Math.round(ageS)} s ago`,
+    ].join(' · ');
+    return {
+      head,
+      cells: transport ? [
         fig('rtt min', num(transport, 'minRtt'), 1, 'ms', 1e-3),
         fig('rtt latest', num(transport, 'latestRtt'), 1, 'ms', 1e-3),
         fig('rtt var', num(transport, 'rttVar'), 1, 'ms', 1e-3),
@@ -2132,38 +2153,60 @@ async function main(): Promise<void> {
         fig('cwnd', num(transport, 'congestionWindow') ?? num(transport, 'cwnd'), 0, 'KB', 1024),
         fig('in flight', num(transport, 'bytesInFlight'), 0, 'KB', 1024),
         fig('send rate', num(transport, 'availableBitrate'), 2, 'Mbps', 1e6),
-      );
-    }
-    let first = true;
-    for (const sub of report.sets.filter((s) => s.type === 'subscription')) {
-      const queuedKb = num(sub, 'queuedBytes');
-      const dropped = num(sub, 'objectsDropped') ?? 0;
-      const paused = sub['paused'] === true || sub['forward'] === false;
-      const state = sub['state'] !== undefined ? String(sub['state']) : undefined;
-      const flags = [
-        ...(state !== undefined && state !== 'active' ? [esc(state)] : []),
-        ...(paused ? ['paused'] : []),
-        ...(dropped > 0 ? [`${dropped} dropped`] : []),
-      ];
-      const tip = [
-        state ?? 'state not reported',
-        ...(paused ? ['paused'] : []),
-        ...(num(sub, 'priority') !== undefined ? [`priority ${num(sub, 'priority')}`] : []),
-        `queue ${num(sub, 'queuedObjects') ?? '—'} objects / ${queuedKb !== undefined ? (queuedKb / 1024).toFixed(0) : '—'} KB`,
-        `dropped ${dropped}`,
-      ].join(' · ');
-      const cell = tcell(esc(sub['trackName'] ?? sub.id), queuedKb !== undefined ? (queuedKb / 1024).toFixed(0) : '—',
-        unit('KB queued') + (flags.length ? unit(`· ${flags.join(' · ')}`, 'fault') : ''), queuedKb !== undefined ? 'num' : 'na', tip);
-      cells.push(first ? cell.replace('class="cell"', 'class="cell row-start"') : cell);
-      first = false;
-    }
-    return cells.join('');
+      ] : [],
+    };
   };
-  /** What the browser gives without connection stats: the connection's attributes and its open streams' own stats. */
-  const browserCells = (info: TransportInfo | undefined, streams: StreamStatsTotals | null | undefined): string => {
+  /** WebTransport getStats() figures, for a browser that gives them. */
+  const connStatsCells = (st: Record<string, number>): string[] => {
+    const lost = st['packetsLost'] ?? 0;
+    const rcvd = st['packetsReceived'] ?? 0;
+    const lossPct = rcvd + lost > 0 ? (lost / (rcvd + lost)) * 100 : 0;
+    const bytes = st['bytesReceived'] ?? 0;
+    const nowMs = performance.now();
+    // Wire goodput, which includes every stream and MOQT overhead — not the
+    // media bitrate the catalog advertises.
+    const goodputMbps = prevWtAtMs && bytes > prevWtBytes
+      ? ((bytes - prevWtBytes) * 8) / ((nowMs - prevWtAtMs) * 1000)
+      : 0;
+    prevWtBytes = bytes; prevWtAtMs = nowMs;
+    const cells = [
+      fig('rtt smoothed', st['smoothedRtt'], 1, 'ms'),
+      fig('rtt min', st['minRtt'], 1, 'ms'),
+      fig('rtt var', st['rttVariation'], 1, 'ms'),
+      tcell('pkts lost', String(lost), unit(`${lossPct.toFixed(2)}%`), lost > 0 ? 'fault' : ''),
+      tcell('pkts rx/tx', `${rcvd}/${st['packetsSent'] ?? 0}`),
+      fig('bytes rx', bytes, 1, 'MB', 1e6),
+      fig('goodput', goodputMbps, 2, 'Mbps'),
+      fig('send rate', st['estimatedSendRate'], 2, 'Mbps', 1e6),
+      tcell('streams made', `${st['numIncomingStreamsCreated'] ?? 0}/${st['numOutgoingStreamsCreated'] ?? 0}`),
+    ];
+    // Datagram counters only exist once a datagram has moved.
+    for (const k of Object.keys(st)) {
+      if (k.startsWith('datagrams.')) cells.push(tcell(esc(k.slice(10)), String(st[k]), '', '', 'WebTransport datagram counter.'));
+    }
+    return cells;
+  };
+  /** Audio recovered with FETCH, when this session uses it. */
+  const repairCells = (): string[] => {
+    const r = repairStats();
+    if (!r) return [];
+    return [
+      tcell('audio repair', `${r.fetches}/${r.fetchesFilled}/${r.fetchesFailed}`, '', r.fetchesFailed > 0 ? 'fault' : ''),
+      r.fillP50Ms === null ? tcell('repair fill', 'n/a', '', 'na')
+        : tcell('repair fill', `${Math.round(r.fillP50Ms)}/${Math.round(r.fillMaxMs!)}`, unit('ms'), 'num'),
+    ];
+  };
+  /** This browser's side: the connection's attributes in the heading, then its figures and open streams. */
+  const browserGroup = (conn: any, st: Record<string, number> | null | undefined,
+                        streams: StreamStatsTotals | null | undefined): MetricGroup => {
+    const info: TransportInfo | undefined = conn?.transportInfo;
+    const head = [
+      'Browser',
+      ...(conn ? [] : ['not connected']),
+      ...(info?.protocol ? [fact(esc(info.protocol), TRANSPORT_TIPS['protocol'])] : []),
+      ...(info?.congestionControl ? [`cc ${fact(esc(info.congestionControl), TRANSPORT_TIPS['congestion'])}`] : []),
+    ].join(' · ');
     const cells: string[] = [];
-    if (info?.protocol) cells.push(tcell('protocol', esc(info.protocol)));
-    if (info?.congestionControl) cells.push(tcell('congestion', esc(info.congestionControl)));
     if (info?.reliability) cells.push(tcell('datagrams', info.reliability === 'supports-unreliable' ? 'yes' : 'no'));
     if (info?.maxDatagramSize !== undefined) cells.push(fig('max datagram', info.maxDatagramSize, 0, 'B'));
     if (streams) {
@@ -2173,55 +2216,17 @@ async function main(): Promise<void> {
         fig('unacked', streams.bytesSent - streams.bytesAcknowledged, 0, 'KB', 1024),
       );
     }
-    return cells.join('');
-  };
-  /** Audio recovered with FETCH, when this session uses it. */
-  const repairCells = (): string => {
-    const r = repairStats();
-    if (!r) return '';
-    return tcell('audio repair', `${r.fetches}/${r.fetchesFilled}/${r.fetchesFailed}`, '', r.fetchesFailed > 0 ? 'fault' : '')
-      + (r.fillP50Ms === null ? tcell('repair fill', 'n/a', '', 'na')
-        : tcell('repair fill', `${Math.round(r.fillP50Ms)}/${Math.round(r.fillMaxMs!)}`, unit('ms'), 'num'));
+    if (st && Object.keys(st).length > 0) cells.push(...connStatsCells(st));
+    return { head, cells: [...cells, ...repairCells()] };
   };
   const renderTransport = async (): Promise<void> => {
     if (!advPanel.open) return;
     const conn = (player as any).engine?.connection;
     const [st, streams] = await Promise.all([conn?.getTransportStats?.(), conn?.getStreamStats?.()]);
-    const own = browserCells(conn?.transportInfo, streams);
-    if (!st) {
-      advGrid.innerHTML = section('Browser Metrics')
-        + tcell('conn stats', 'n/a', '', 'na', conn ? TRANSPORT_TIPS['conn stats'] : 'Not connected.')
-        + own + repairCells() + serverReportCells();
-      return;
-    }
-    const num = (k: string): number | undefined => st[k];
-    const lost = num('packetsLost') ?? 0;
-    const rcvd = num('packetsReceived') ?? 0;
-    const lossPct = rcvd + lost > 0 ? (lost / (rcvd + lost)) * 100 : 0;
-    const bytes = num('bytesReceived') ?? 0;
-    const nowMs = performance.now();
-    // Wire goodput, which includes every stream and MOQT overhead — not the
-    // media bitrate the catalog advertises.
-    const goodputMbps = prevWtAtMs && bytes > prevWtBytes
-      ? ((bytes - prevWtBytes) * 8) / ((nowMs - prevWtAtMs) * 1000)
-      : 0;
-    prevWtBytes = bytes; prevWtAtMs = nowMs;
-    const cells = [
-      fig('rtt smoothed', num('smoothedRtt'), 1, 'ms'),
-      fig('rtt min', num('minRtt'), 1, 'ms'),
-      fig('rtt var', num('rttVariation'), 1, 'ms'),
-      tcell('pkts lost', String(lost), unit(`${lossPct.toFixed(2)}%`), lost > 0 ? 'fault' : ''),
-      tcell('pkts rx/tx', `${rcvd}/${num('packetsSent') ?? 0}`),
-      fig('bytes rx', bytes, 1, 'MB', 1e6),
-      fig('goodput', goodputMbps, 2, 'Mbps'),
-      fig('send rate', num('estimatedSendRate'), 2, 'Mbps', 1e6),
-      tcell('streams made', `${num('numIncomingStreamsCreated') ?? 0}/${num('numOutgoingStreamsCreated') ?? 0}`),
-    ];
-    // Datagram counters only exist once a datagram has moved.
-    for (const k of Object.keys(st)) {
-      if (k.startsWith('datagrams.')) cells.push(tcell(esc(k.slice(10)), String(st[k]), '', '', 'WebTransport datagram counter.'));
-    }
-    advGrid.innerHTML = section('Browser Metrics') + cells.join('') + own + repairCells() + serverReportCells();
+    if (!advPanel.open) return;
+    const relay = relayGroup();
+    advGrid.innerHTML = metricsRow([browserGroup(conn, st, streams), ...(relay ? [relay] : [])]);
+    fitRow();
   };
   // Transport charts: bitrate sampled each second from the start, so it is full when the panel opens;
   // the relay's figures from each of its reports, which carry transport and subscriptions only while the panel is open.
@@ -2233,6 +2238,9 @@ async function main(): Promise<void> {
   const relayQueueChart = new SparkSeries(2, TRANSPORT_SPAN_MS);
   let relayReportAt = 0;
   let relayDroppedSeen = 0;
+  /** The catalog's queue at the relay, KB, and each subscription's state and queue, for the relay queue label. */
+  let relayCatalogKb = Number.NaN;
+  let relayQueueTip = '';
   const catalogVideoKbps = (): number => {
     const name = (player as any).engine?.currentVideoTrack as string | undefined;
     const track = (parsedCatalog as { tracks?: Array<{ name?: string; bitrate?: number }> } | null)?.tracks?.find((t) => t.name === name);
@@ -2248,13 +2256,28 @@ async function main(): Promise<void> {
     const rtt = transport?.['smoothedRtt'];
     if (typeof rtt === 'number') relayRttChart.push(now, rtt * 1000);
     const subs = report.sets.filter((s) => s.type === 'subscription');
-    if (subs.length === 0) return;
+    if (subs.length === 0) {
+      relayCatalogKb = Number.NaN;
+      relayQueueTip = '';
+      return;
+    }
     const queued = (name: string | undefined) => {
       const q = subs.find((s) => s['trackName'] === name)?.['queuedBytes'];
       return typeof q === 'number' ? q / 1024 : Number.NaN;
     };
     const engine = (player as any).engine;
     relayQueueChart.push(now, queued(engine?.currentAudioTrack), queued(engine?.currentVideoTrack));
+    relayCatalogKb = queued(player.subscriptions.find((s) => s.kind === 'catalog')?.trackName);
+    relayQueueTip = subs.map((sub) => {
+      const kb = num(sub, 'queuedBytes');
+      return [
+        `${sub['trackName'] ?? sub.id}: ${sub['state'] ?? 'state not reported'}`,
+        ...(sub['paused'] === true || sub['forward'] === false ? ['paused'] : []),
+        ...(num(sub, 'priority') !== undefined ? [`priority ${num(sub, 'priority')}`] : []),
+        `queue ${num(sub, 'queuedObjects') ?? '—'} objects / ${kb !== undefined ? (kb / 1024).toFixed(0) : '—'} KB`,
+        `dropped ${num(sub, 'objectsDropped') ?? 0}`,
+      ].join(' · ');
+    }).join('\n');
     const dropped = subs.reduce((n, s) => n + (typeof s['objectsDropped'] === 'number' ? s['objectsDropped'] as number : 0), 0);
     if (dropped > relayDroppedSeen) relayQueueChart.mark(now);
     relayDroppedSeen = dropped;
@@ -2274,9 +2297,12 @@ async function main(): Promise<void> {
     drawSparkline(document.getElementById('tc-rtt') as HTMLCanvasElement, relayRttChart, now,
       [{ index: 0, color: chartColors.value }], { ...opts, floor: 20 });
     tcLabel('tc-queue-label', offered
-      ? `relay queue: a:<b class="ser-a">${tcFixed(relayQueueChart.last(0), 0)}</b>/v:<b class="ser-v">${tcFixed(relayQueueChart.last(1), 0)}</b> KB`
+      ? `relay queue: a:<b class="ser-a">${tcFixed(relayQueueChart.last(0), 0)}</b>/v:<b class="ser-v">${tcFixed(relayQueueChart.last(1), 0)}</b>`
+        + (relayCatalogKb >= 0.5 ? `/catalog:<b>${relayCatalogKb.toFixed(0)}</b>` : '') + ' KB'
         + (relayDroppedSeen > 0 ? ` · dropped <b class="warn">${relayDroppedSeen}</b>` : '')
       : 'relay queue: <b class="na">n/a</b>');
+    const queueLabel = document.getElementById('tc-queue-label')!;
+    if (offered && relayQueueTip) queueLabel.title = relayQueueTip; else queueLabel.removeAttribute('title');
     drawSparkline(document.getElementById('tc-queue') as HTMLCanvasElement, relayQueueChart, now,
       [{ index: 0, color: chartColors.audio }, { index: 1, color: chartColors.video }], { ...opts, floor: 4 });
   };

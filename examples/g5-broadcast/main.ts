@@ -824,7 +824,6 @@ const CELL_TIPS: Record<string, string> = {
   'unsent a/v': 'Bytes written to the streams that the browser has not sent yet, audio/video: the upload backlog.',
   'in flight a/v': 'Bytes sent and not yet acknowledged by the relay, audio/video.',
   'uptime': 'Time since going live.',
-  'conn stats': 'This browser gives no connection statistics (WebTransport getStats()); the relay\'s figures follow.',
   'protocol': 'The MoQT version agreed for this session.',
   'congestion': 'Congestion control: as requested, and as the browser applied it.',
   'streams opened': 'Streams this session opened or accepted.',
@@ -958,10 +957,30 @@ function renderDiagGrid(): void {
   ].join('');
 }
 
-/** A heading on a row of its own: who measured the cells after it. */
-const section = (title: string): string => `<div class="sec">${title}</div>`;
 /** Text from a peer, safe inside the panel's markup. */
 const esc = (text: unknown): string => String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+/** Browser or relay: a heading of facts over its own cells. */
+interface MetricGroup { head: string; cells: string[] }
+/** A fact in a group heading. */
+const fact = (v: string, tip?: string): string => `<b${tip ? ` title="${esc(tip)}"` : ''}>${v}</b>`;
+/** The groups in one grid: on one line each heading spans its own cells (see fitRow). */
+function metricsRow(groups: MetricGroup[]): string {
+  let col = 1;
+  const html = groups.map((g, i) => {
+    const start = col;
+    col += Math.max(1, g.cells.length);
+    return `<div class="sec" style="--span:${col - start}">${g.head}</div>` + g.cells.map((c, j) =>
+      (i > 0 && j === 0 ? c.replace('class="cell"', `class="cell row-start" style="--start:${start}"`) : c)).join('');
+  }).join('');
+  advGrid.style.setProperty('--cols', String(col - 1));
+  return html;
+}
+/** One line while it fits the panel, aligned columns otherwise. */
+function fitRow(): void {
+  advGrid.classList.add('one-line');
+  if (advGrid.scrollWidth > advGrid.clientWidth + 1) advGrid.classList.remove('one-line');
+}
+addEventListener('resize', () => { if (advPanel.open) fitRow(); });
 /** A figure with its unit, n/a when absent. */
 const fig = (label: string, v: number | undefined, digits: number, unit: string, scale = 1): string =>
   (v !== undefined ? cell(label, `${(v / scale).toFixed(digits)}${u(unit)}`, 'num') : cell(label, 'n/a', 'idle'));
@@ -997,27 +1016,27 @@ function sampleRelay(): { rttMs?: number; rxBps?: number } {
   return { ...(rtt !== undefined ? { rttMs: rtt * 1000 } : {}), ...(rx !== undefined ? { rxBps: rx } : {}) };
 }
 
-/** The relay's report on this session: what it measures of the upload. */
-function relayCells(): string {
+/** The relay's report on this session: what it measures of the upload. Smoothed RTT is on the relay rtt chart. */
+function relayGroup(): MetricGroup | null {
   const report = currentSessionTrack?.serverReport;
-  if (!report) return '';
+  if (!report) return null;
   const { session, transport } = relaySets();
   const ageS = Math.max(0, (Date.now() - report.receivedAt) / 1000);
-  const who = report.reporter['relay'] === true || report.reporter['role'] === 'relay' ? 'Relay' : 'Server';
-  const cells = [section(`${who} Metrics · ${ageS < 10 ? ageS.toFixed(1) : Math.round(ageS)} s ago`)];
-  if (session?.['state'] !== undefined) cells.push(cell('session', esc(session['state']), 'str'));
-  if (transport) {
-    const bytes = num(transport, 'bytesReceived');
-    cells.push(
-      fig('rtt smoothed', num(transport, 'smoothedRtt'), 1, 'ms', 1e-3),
+  const head = [
+    report.reporter['relay'] === true || report.reporter['role'] === 'relay' ? 'Relay' : 'Server',
+    ...(session?.['state'] !== undefined ? [fact(esc(session['state']), CELL_TIPS['session'])] : []),
+    `${ageS < 10 ? ageS.toFixed(1) : Math.round(ageS)} s ago`,
+  ].join(' · ');
+  return {
+    head,
+    cells: transport ? [
       fig('rtt min', num(transport, 'minRtt'), 1, 'ms', 1e-3),
       fig('rtt latest', num(transport, 'latestRtt'), 1, 'ms', 1e-3),
       fig('rtt var', num(transport, 'rttVar'), 1, 'ms', 1e-3),
-      fig('bytes rx', bytes, 1, 'MB', 1e6),
+      fig('bytes rx', num(transport, 'bytesReceived'), 1, 'MB', 1e6),
       fig('rx rate', relayRx?.id === transport.id ? relayRx.rateBps : undefined, 2, 'Mbps', 1e6),
-    );
-  }
-  return cells.join('');
+    ] : [],
+  };
 }
 
 const rawPanes = mountSessionTrackPanes(advPanel, 'this broadcaster', () => renderRaw());
@@ -1033,7 +1052,19 @@ async function renderTransport(): Promise<void> {
   if (!advPanel.open) return;
   const conn = currentConnection;
   const stats = conn ? await conn.getTransportStats() : null;
+  if (!advPanel.open) return;
+  const head = ['Browser'];
   const browser: string[] = [];
+  if (conn) {
+    head.push(fact(`moqt-${conn.draftVersion}`, CELL_TIPS['protocol']));
+    const asked = congestionControl ?? 'default';
+    const applied = conn.transportInfo?.congestionControl;
+    head.push(`cc ${fact(`${asked}${applied && applied !== asked ? ` → ${applied}` : ''}`, CELL_TIPS['congestion'])}`);
+    const counts = conn.transportCounts;
+    browser.push(cell('streams opened', String(counts.streamsOpened), 'num'), cell('datagrams out', String(counts.datagramsSent), 'num'));
+  } else {
+    head.push('not connected');
+  }
   if (stats && Object.keys(stats).length > 0) {
     const pick = (k: string): number | undefined => stats[k];
     browser.push(
@@ -1043,18 +1074,10 @@ async function renderTransport(): Promise<void> {
       fig('est send rate', pick('estimatedSendRate'), 2, 'Mbps', 1e6),
       cell('packets lost', String(pick('packetsLost') ?? 0), Number(pick('packetsLost') ?? 0) > 0 ? 'fault' : ''),
     );
-  } else {
-    browser.push(cell('conn stats', 'n/a', 'idle'));
   }
-  if (conn) {
-    browser.push(cell('protocol', `moqt-${conn.draftVersion}`, 'str'));
-    const asked = congestionControl ?? 'default';
-    const applied = conn.transportInfo?.congestionControl;
-    browser.push(cell('congestion', `${asked}${applied && applied !== asked ? ` → ${applied}` : ''}`, 'str'));
-    const counts = conn.transportCounts;
-    browser.push(cell('streams opened', String(counts.streamsOpened), 'num'), cell('datagrams out', String(counts.datagramsSent), 'num'));
-  }
-  advGrid.innerHTML = section('Browser Metrics') + browser.join('') + relayCells();
+  const relay = relayGroup();
+  advGrid.innerHTML = metricsRow([{ head: head.join(' · '), cells: browser }, ...(relay ? [relay] : [])]);
+  fitRow();
   renderRaw();
 }
 

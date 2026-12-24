@@ -212,7 +212,7 @@
     .adv[open] > summary { color: #b8c2d0; }
     .adv .diag-grid { padding: 6px 0 2px; }
     .adv .diag > .diag-grid { padding: 2px 0 0; }
-    /* Transport metrics: columns by panel width; a sub-section heading takes a row of its own. */
+    /* Browser and relay metrics: columns by panel width; a heading takes a row of its own. */
     #adv-panel { container-type: inline-size; }
     #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; }
     @container (min-width: 350px) { #adv-grid { grid-template-columns: repeat(3, auto); } }
@@ -225,6 +225,12 @@
       border-bottom: 1px dotted #3a3a52; padding-bottom: 2px;
     }
     #adv-grid .sec:not(:first-child) { margin-top: 4px; }
+    #adv-grid .row-start { grid-column-start: 1; }
+    /* One line while it fits (main.ts measures): the headings share the first row, each over its own cells. */
+    #adv-grid.one-line { grid-template-columns: repeat(var(--cols), auto); }
+    #adv-grid.one-line .sec { grid-row: 1; grid-column: span var(--span); white-space: nowrap; margin-top: 0; }
+    #adv-grid.one-line .row-start { grid-column-start: var(--start); }
+    #adv-grid .sec b { color: #6cf; font-weight: 600; }
 
     /* Catalog panel — exactly the bytes published on the catalog track. */
     .catalog-panel {
