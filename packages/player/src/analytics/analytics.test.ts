@@ -203,6 +203,131 @@ describe('AnalyticsTrackPublisher', () => {
     await p2.stop();
     expect(pending.calls.some((c) => c.op === 'publishDone')).toBe(false);
   });
+
+  const ops = (conn: ReturnType<typeof fakeConnection>, op: string) => conn.calls.filter((c) => c.op === op).map((c) => c.args);
+  async function oneStream(conn = fakeConnection()) {
+    const pub = new AnalyticsTrackPublisher(conn, ['.session'], 'analytics', 4n, undefined, { oneStream: true });
+    await pub.start();
+    pub.onControlMessage(ok(7n));
+    return pub;
+  }
+
+  it('with oneStream, sends reports as the objects of one group on one stream, closed before PUBLISH_DONE', async () => {
+    const conn = fakeConnection();
+    const pub = await oneStream(conn);
+    for (const t of [1000, 3000, 5000]) expect(await pub.send(report(t))).toBe(true);
+    expect(ops(conn, 'openSubgroup')).toEqual([
+      [4n, 1000n, 0n, { publisherPriority: ANALYTICS_PUBLISHER_PRIORITY, endOfGroup: true, firstObject: true }],
+    ]);
+    expect(ops(conn, 'sendObject').map((a) => [a[0], a[1], decode(a[2]).generatedAt])).toEqual([
+      [100n, 0n, 1000], [100n, 1n, 3000], [100n, 2n, 5000],
+    ]);
+    expect(ops(conn, 'closeSubgroup')).toHaveLength(0);
+    expect(pub.lastGroup).toMatchObject({ groupId: 1000n, objectId: 2n });
+    expect(pub.largestLocation(7n)).toEqual({ group: 1000n, object: 2n });
+    await pub.stop();
+    expect(conn.calls.slice(-2).map((c) => [c.op, c.args[0]])).toEqual([['closeSubgroup', 100n], ['publishDone', 7n]]);
+  });
+
+  it('with oneStream, ends the group when the peer pauses the track and starts a new one on resume', async () => {
+    const conn = fakeConnection();
+    let forward = true;
+    conn.getPublishForwardState = () => forward;
+    const pub = await oneStream(conn);
+    await pub.send(report(1000));
+    await pub.send(report(2000));
+    forward = false;
+    expect(await pub.send(report(3000))).toBe(false);
+    expect(ops(conn, 'closeSubgroup')).toEqual([[100n]]);
+    forward = true;
+    expect(await pub.send(report(4000))).toBe(true);
+    expect(ops(conn, 'openSubgroup').map((a) => a[1])).toEqual([1000n, 4000n]);
+    expect(ops(conn, 'sendObject').at(-1)!.slice(0, 2)).toEqual([101n, 0n]);
+    expect(pub.lastGroup).toMatchObject({ groupId: 4000n, objectId: 0n });
+  });
+
+  it('with oneStream, a paused write ends the group and the track stays up', async () => {
+    const conn = fakeConnection();
+    let forward = true;
+    conn.getPublishForwardState = () => forward;
+    const pub = await oneStream(conn);
+    await pub.send(report(1000));
+    const send = conn.sendObject.bind(conn);
+    conn.sendObject = async (...args) => { forward = false; await send(...args); throw new Error('Forward State 0'); };
+    expect(await pub.send(report(2000))).toBe(false);
+    expect(pub.state).toBe('active');
+    expect(ops(conn, 'closeSubgroup')).toEqual([[100n]]);
+    expect(ops(conn, 'openSubgroup')).toHaveLength(1);
+  });
+
+  it('with oneStream, carries the report in a new group when the stream was reset, and stops when that fails too', async () => {
+    const conn = fakeConnection();
+    const pub = await oneStream(conn);
+    await pub.send(report(1000));
+    const send = conn.sendObject.bind(conn);
+    conn.sendObject = async (sid, ...rest) => {
+      await send(sid, ...rest);
+      if (sid === 100n) throw new Error('stream reset');
+    };
+    expect(await pub.send(report(1500))).toBe(true);
+    expect(ops(conn, 'closeSubgroup')).toEqual([[100n]]);
+    expect(ops(conn, 'openSubgroup').map((a) => a[1])).toEqual([1000n, 1500n]);
+    expect(ops(conn, 'sendObject').slice(1).map((a) => a.slice(0, 2))).toEqual([[100n, 1n], [101n, 0n]]);
+    expect(pub.lastGroup).toMatchObject({ groupId: 1500n, objectId: 0n });
+    expect(pub.state).toBe('active');
+
+    conn.failSend = true;
+    expect(await pub.send(report(2000))).toBe(false);
+    expect(pub.state).toBe('stopped');
+    expect(ops(conn, 'closeSubgroup').map((a) => a[0])).toEqual([100n, 101n, 102n]);
+    expect(ops(conn, 'openSubgroup').map((a) => a[1])).toEqual([1000n, 1500n, 2000n]);
+  });
+
+  it('with oneStream, reports as Largest Location only an object whose write completed', async () => {
+    const conn = fakeConnection();
+    const pub = await oneStream(conn);
+    await pub.send(report(1000));
+    const send = conn.sendObject.bind(conn);
+    let release!: () => void;
+    conn.sendObject = async (sid, ...rest) => {
+      if (sid === 100n) throw new Error('stream reset');
+      await new Promise<void>((r) => { release = r; });
+      await send(sid, ...rest);
+    };
+    const sending = pub.send(report(2000));
+    await vi.waitFor(() => expect(ops(conn, 'openSubgroup')).toHaveLength(2));
+    expect(pub.largestLocation(7n)).toEqual({ group: 1000n, object: 0n });
+    release();
+    expect(await sending).toBe(true);
+    expect(pub.largestLocation(7n)).toEqual({ group: 2000n, object: 0n });
+  });
+
+  it('with oneStream, stop() does not wait forever for a FIN the peer never takes', async () => {
+    vi.useFakeTimers();
+    try {
+      const conn = fakeConnection();
+      const pub = await oneStream(conn);
+      await pub.send(report(1000));
+      conn.closeSubgroup = () => new Promise<void>(() => {});
+      let stopped = false;
+      void pub.stop().then(() => { stopped = true; });
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(stopped).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stopped).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('with oneStream, closes the group when the peer ends the track', async () => {
+    const conn = fakeConnection();
+    const pub = await oneStream(conn);
+    await pub.send(report(1000));
+    expect(pub.onControlMessage(ok(7n, 'UNSUBSCRIBE'))).toBe(true);
+    expect(ops(conn, 'closeSubgroup')).toEqual([[100n]]);
+    expect(await pub.send(report(2000))).toBe(false);
+  });
 });
 
 describe('AnalyticsSession', () => {
@@ -231,6 +356,21 @@ describe('AnalyticsSession', () => {
     await session.stop();
     await vi.advanceTimersByTimeAsync(5000);
     expect(conn.calls.filter((c) => c.op === 'sendObject')).toHaveLength(2);
+  });
+
+  it('sends each report as a group of its own', async () => {
+    vi.useFakeTimers();
+    const conn = fakeConnection();
+    let now = 1_700_000_000_000;
+    const session = new AnalyticsSession(conn, findAnalyticsRequest([entry])!, { trackAlias: 3n, now: () => now, collect: () => [] });
+    await session.start();
+    session.onControlMessage(ok(7n));
+    for (let i = 0; i < 3; i++) { now += 1000; await vi.advanceTimersByTimeAsync(1000); }
+    await session.stop();
+    const groups = conn.calls.filter((c) => c.op === 'openSubgroup').map((c) => c.args[1] as bigint);
+    expect(new Set(groups).size).toBe(3);
+    expect(conn.calls.filter((c) => c.op === 'sendObject').map((c) => [c.args[0], c.args[1]])).toEqual([[100n, 0n], [101n, 0n], [102n, 0n]]);
+    expect(conn.calls.filter((c) => c.op === 'closeSubgroup').map((c) => c.args[0])).toEqual([100n, 101n, 102n]);
   });
 
   it('continues a shared sequence in the reporter that replaces it', async () => {

@@ -18,7 +18,7 @@ export {
 } from './catalog.js';
 export type { AnalyticsRequest } from './catalog.js';
 export { AnalyticsTrackPublisher, ANALYTICS_PUBLISHER_PRIORITY } from './track-publisher.js';
-export type { AnalyticsPublishConnection, AnalyticsLog, AnalyticsTrackState } from './track-publisher.js';
+export type { AnalyticsPublishConnection, AnalyticsLog, AnalyticsTrackOptions, AnalyticsTrackState } from './track-publisher.js';
 export { AnalyticsSession } from './reporter.js';
 export type { AnalyticsSessionOptions } from './reporter.js';
 export {
