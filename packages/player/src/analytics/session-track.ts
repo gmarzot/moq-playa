@@ -65,6 +65,9 @@ function sameRequest(a: ReportRequest | null, b: ReportRequest): boolean {
   return a !== null && JSON.stringify(a) === JSON.stringify(b);
 }
 
+/** The client's reports are the objects of one open group on one stream. */
+const ONE_STREAM = { oneStream: true } as const;
+
 /** How often a track that carries only the client's own request repeats it. */
 const OWN_REQUEST_REFRESH_MS = 30_000;
 /**
@@ -344,7 +347,7 @@ export class SessionAnalytics {
 
   private publish(): void {
     const publisher = new AnalyticsTrackPublisher(
-      this.conn, [SESSION_TRACK_NAMESPACE], SESSION_ANALYTICS_TRACK, this.opts.nextAlias(), this.opts.log);
+      this.conn, [SESSION_TRACK_NAMESPACE], SESSION_ANALYTICS_TRACK, this.opts.nextAlias(), this.opts.log, ONE_STREAM);
     this.out = { mode: 'published', publisher };
     void publisher.start().then(() => {
       if (this.out?.publisher !== publisher) return;
@@ -371,7 +374,7 @@ export class SessionAnalytics {
     if (this.stopped) return;
     // A served track replaces one the client published (only one of the two).
     const previous = this.out;
-    const publisher = new AnalyticsTrackPublisher(this.conn, [SESSION_TRACK_NAMESPACE], SESSION_ANALYTICS_TRACK, alias, this.opts.log);
+    const publisher = new AnalyticsTrackPublisher(this.conn, [SESSION_TRACK_NAMESPACE], SESSION_ANALYTICS_TRACK, alias, this.opts.log, ONE_STREAM);
     publisher.serveAccepted(requestId);
     this.out = { mode: 'served', publisher };
     void previous?.publisher.stop();

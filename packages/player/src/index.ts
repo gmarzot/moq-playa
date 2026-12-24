@@ -206,7 +206,7 @@ export {
 /** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */
 export type {
   MetricSet, MetricReport, ReportedLocation, AnalyticsRequest, AnalyticsPublishConnection,
-  AnalyticsLog, AnalyticsTrackState, AnalyticsSessionOptions, InboundTrackSnapshot, FlatTransportStats, SessionSetInput, TransportCountsLike,
+  AnalyticsLog, AnalyticsTrackOptions, AnalyticsTrackState, AnalyticsSessionOptions, InboundTrackSnapshot, FlatTransportStats, SessionSetInput, TransportCountsLike,
   ReporterInfo, ReporterClient, ReporterLocation, DeviceType, NavigatorLike,
   ReportRequest, ServerSessionReport, SessionAnalyticsOptions, SessionTrackConnection, SessionTrackGroup, SessionTrackGroups,
   RequestKind, RequestDirection,
