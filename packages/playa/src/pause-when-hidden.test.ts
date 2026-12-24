@@ -122,6 +122,52 @@ describe('Player — pauseWhenHidden', () => {
     } finally { await s.player.destroy(); }
   });
 
+  describe('with a freeze, one pause', () => {
+    /** Engine pause and play that keep the engine's pause stats. */
+    function withStats(s: ReturnType<typeof setup>) {
+      const engine = (s.player as any).engine;
+      const stats = engine._stats;
+      engine.stateMachine._state = 'playing';
+      s.enginePause.mockImplementation(() => { engine.stateMachine._state = 'paused'; stats.recordPause(); });
+      s.enginePlay.mockImplementation(() => { engine.stateMachine._state = 'playing'; stats.recordResume(); });
+      stats.recordFirstFrameRendered();
+      return () => engine.stats;
+    }
+
+    it('a freeze while paused for being hidden adds nothing', async () => {
+      const s = setup();
+      const snapshot = withStats(s);
+      try {
+        s.hide();
+        vi.advanceTimersByTime(61_000);
+        expect(s.enginePause).toHaveBeenCalledTimes(1);
+        (s.player as any).onFreeze();
+        vi.advanceTimersByTime(30_000);
+        (s.player as any).onResume();
+        vi.advanceTimersByTime(9_000);
+        s.show();
+        expect(snapshot()).toMatchObject({ pauseCount: 1, totalPauseDurationMs: 40_000 });
+      } finally { await s.player.destroy(); }
+    });
+
+    it('a pause for timers a freeze held back carries the freeze on', async () => {
+      const s = setup({ muted: false });
+      const snapshot = withStats(s);
+      try {
+        s.hide();
+        vi.advanceTimersByTime(5_000);
+        (s.player as any).onFreeze();
+        vi.setSystemTime(Date.now() + 30_000);
+        vi.advanceTimersByTime(1_000);
+        expect(s.lifecycle.at(-1)).toMatchObject({ state: 'hidden', paused: 'throttled' });
+        (s.player as any).onResume();
+        vi.advanceTimersByTime(9_000);
+        s.show();
+        expect(snapshot()).toMatchObject({ pauseCount: 1, totalPauseDurationMs: 40_000 });
+      } finally { await s.player.destroy(); }
+    });
+  });
+
   it("a reconnect's catalog leaves a hidden-paused page paused; it still rejoins when shown", async () => {
     const s = setup({ autoplay: true });
     try {

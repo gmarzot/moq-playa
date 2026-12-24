@@ -137,7 +137,7 @@ export interface PlayerStats {
    * once.
    */
   readonly totalStallDurationMs: number;
-  /** Times playback was paused after the first frame. */
+  /** Times playback was paused after the first frame, by the user, the application or a platform suspension. */
   readonly pauseCount: number;
   /** Time paused after the first frame (ms), the current pause included; never stall time. */
   readonly totalPauseDurationMs: number;
@@ -309,6 +309,12 @@ export class StatsAccumulator {
   private _accumulatedPauseMs = 0;
   /** When the current pause began (Date.now()); null when not paused or paused before the first frame. */
   private _pausedAtMs: number | null = null;
+  /** The current pause was opened by a platform suspension and ends with it. */
+  private _pauseIsSuspension = false;
+  /** When the current platform suspension began (Date.now()); null when not suspended. */
+  private _suspendedAtMs: number | null = null;
+  /** When the last platform suspension ended (Date.now()); no stall reaches back before it. */
+  private _suspensionEndedMs = 0;
 
   // ── TTFF recording (idempotent — first write wins) ─────────
 
@@ -445,7 +451,12 @@ export class StatsAccumulator {
   /** Record a playback stall detected `durationMs` after its onset. */
   recordStall(durationMs: number): void {
     this._stallCount++;
-    this._stallOnsetMs ??= Date.now() - Math.max(0, durationMs);
+    this._stallOnsetMs ??= Date.now() - Math.max(0, this.sinceSuspension(durationMs));
+  }
+
+  /** A stall's length, cut at the end of the last platform suspension, which is pause time. */
+  private sinceSuspension(durationMs: number): number {
+    return Math.min(durationMs, Math.max(0, Date.now() - this._suspensionEndedMs));
   }
 
   /**
@@ -458,6 +469,7 @@ export class StatsAccumulator {
    * contribute nothing.
    */
   recordStallRecovered(durationMs: number): void {
+    durationMs = this.sinceSuspension(durationMs);
     this._totalStallDurationMs += durationMs;
     this._endedStallMs += this.stalledAfterFirstFrame(Date.now() - durationMs, Date.now());
     this._stallOnsetMs = null;
@@ -488,6 +500,7 @@ export class StatsAccumulator {
    * deliberately unmodelled here, so no completion event is published.
    */
   recordResolvedStall(durationMs: number): void {
+    durationMs = this.sinceSuspension(durationMs);
     if (this._stallOnsetMs === null) this._stallCount++;
     this._stallOnsetMs = null;
     this._totalStallDurationMs += durationMs;
@@ -568,8 +581,12 @@ export class StatsAccumulator {
     }
   }
 
-  /** Playback paused. Counted only after the first frame; a repeat while paused is ignored. */
+  /**
+   * Playback paused. Counted only after the first frame; a repeat while paused is ignored.
+   * A pause opened by a platform suspension carries on as this one.
+   */
   recordPause(): void {
+    this._pauseIsSuspension = false;
     if (this._firstFrameRenderedMs === null || this._pausedAtMs !== null) return;
     this._pauseCount++;
     this._pausedAtMs = Date.now();
@@ -577,9 +594,32 @@ export class StatsAccumulator {
 
   /** Playback resumed or torn down: the current pause, if any, ends. */
   recordResume(): void {
+    this._pauseIsSuspension = false;
     if (this._pausedAtMs === null) return;
-    this._accumulatedPauseMs += Date.now() - this._pausedAtMs;
+    this._accumulatedPauseMs += Math.max(0, Date.now() - this._pausedAtMs);
     this._pausedAtMs = null;
+  }
+
+  /**
+   * The platform suspended the page: frozen, or kept in the back/forward cache.
+   * Ends a stall in progress, and is a pause unless already paused or before the first frame.
+   */
+  recordSuspend(): void {
+    if (this._suspendedAtMs !== null) return;
+    this._suspendedAtMs = Date.now();
+    this.cancelStall();
+    if (this._firstFrameRenderedMs === null || this._pausedAtMs !== null) return;
+    this._pauseCount++;
+    this._pausedAtMs = this._suspendedAtMs;
+    this._pauseIsSuspension = true;
+  }
+
+  /** The suspended page runs again: the pause the suspension opened, if any, ends. */
+  recordSuspendEnd(): void {
+    if (this._suspendedAtMs === null) return;
+    this._suspendedAtMs = null;
+    this._suspensionEndedMs = Date.now();
+    if (this._pauseIsSuspension) this.recordResume();
   }
 
   // ─── Snapshot ──────────────────────────────────────────────

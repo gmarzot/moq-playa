@@ -124,6 +124,8 @@ export class Player {
   private awaySinceMs: number | null = null;
   /** When the page was frozen. Only a frozen page stops draining; a hidden one keeps up. */
   private frozenSinceMs: number | null = null;
+  /** Frozen or in the back/forward cache, and not yet running again. */
+  private suspended = false;
   /** Frozen at least this long and the buffer is stale: re-join live rather than play it out. */
   private static readonly RESUME_JUMP_TO_LIVE_MS = 3_000;
   /** pauseWhenHidden: why delivery is paused, until the page is visible again. */
@@ -640,15 +642,26 @@ export class Player {
 
   // ─── Cleanup ─────────────────────────────────────────────────────
 
-  /** Report page-lifecycle transitions; re-join live after RESUME_JUMP_TO_LIVE_MS frozen. */
+  /**
+   * Report page-lifecycle transitions; re-join live after RESUME_JUMP_TO_LIVE_MS frozen.
+   * The engine counts the time frozen or in the back/forward cache as a pause.
+   */
   private readonly onLifecycle = (kind: 'hidden' | 'visible' | 'frozen' | 'resumed'): void => {
     if (kind === 'hidden' || kind === 'frozen') {
+      if (kind === 'frozen' && this.suspended) return;
       this.awaySinceMs ??= Date.now();
-      if (kind === 'frozen') this.frozenSinceMs ??= Date.now();
+      if (kind === 'frozen') {
+        this.frozenSinceMs ??= Date.now();
+        this.suspended = true;
+        this.engine.setSuspended(true);
+      }
       this.emitter.emit('lifecycle', { state: kind });
       if (kind === 'hidden') this.startHiddenProbe();
       return;
     }
+    // Visible or resumed, the page runs again.
+    this.suspended = false;
+    this.engine.setSuspended(false);
     this.stopHiddenProbe();
     // A frozen page can resume while still hidden: it stays paused and is watched again.
     if (typeof document !== 'undefined' && document.hidden) {
@@ -725,7 +738,16 @@ export class Player {
   private readonly onVisibilityChange = (): void =>
     this.onLifecycle(document.hidden ? 'hidden' : 'visible');
   private readonly onFreeze = (): void => this.onLifecycle('frozen');
-  private readonly onResume = (): void => this.onLifecycle('resumed');
+  private readonly onResume = (): void => {
+    if (this.suspended) this.onLifecycle('resumed');
+  };
+  /** Back/forward cache. Chromium also fires freeze after pagehide and resume before pageshow. */
+  private readonly onPageHide = (e: PageTransitionEvent): void => {
+    if (e.persisted) this.onLifecycle('frozen');
+  };
+  private readonly onPageShow = (e: PageTransitionEvent): void => {
+    if (e.persisted && this.suspended) this.onLifecycle('resumed');
+  };
 
   /** No-op without a DOM (tests, Node). */
   private installLifecycleListeners(): void {
@@ -733,6 +755,9 @@ export class Player {
     document.addEventListener('visibilitychange', this.onVisibilityChange);
     document.addEventListener('freeze', this.onFreeze);
     document.addEventListener('resume', this.onResume);
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    window.addEventListener('pagehide', this.onPageHide);
+    window.addEventListener('pageshow', this.onPageShow);
   }
 
   private removeLifecycleListeners(): void {
@@ -741,6 +766,9 @@ export class Player {
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
     document.removeEventListener('freeze', this.onFreeze);
     document.removeEventListener('resume', this.onResume);
+    if (typeof window === 'undefined' || typeof window.removeEventListener !== 'function') return;
+    window.removeEventListener('pagehide', this.onPageHide);
+    window.removeEventListener('pageshow', this.onPageShow);
   }
 
   /** Destroy the player and release all resources. */

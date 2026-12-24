@@ -12145,6 +12145,15 @@ export class MoqtPlayer {
     this.mediaSource?.resumePlayback?.();
   }
 
+  /**
+   * The platform suspended the page (frozen, or kept in the back/forward cache) or runs it again.
+   * A suspension while playing is counted as a pause, never as a stall; a repeat is ignored.
+   */
+  setSuspended(suspended: boolean): void {
+    if (!suspended) this._stats.recordSuspendEnd();
+    else if (this.stateMachine.state === PlayerState.PLAYING) this._stats.recordSuspend();
+  }
+
   /** Whether a closed session would be reconnected now. */
   private canReconnect(): boolean {
     if (this._destroyed || this.currentMigration) return false;
