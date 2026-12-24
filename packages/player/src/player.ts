@@ -4836,6 +4836,25 @@ export class MoqtPlayer {
     });
   }
 
+  /**
+   * Back in view, video decoding waits for a keyframe: ask dynamic-group video for a new group, so it need not wait
+   * out the current one (draft-22 §9.20.19, §10.6).
+   */
+  private askVideoNewGroup(): void {
+    this.log.info('[VIDEO] page visible again: decoding resumes at the next keyframe');
+    if (!this.connection) return;
+    for (const [requestId, sub] of this.activeSubscriptions) {
+      if (sub.mediaType !== 'video' || !sub.dynamicGroups || sub.trackAlias === null) continue;
+      if (!this.isSubscriptionEstablished(requestId)) continue;
+      const value = (sub.largestGroup ?? -1n) + 1n;
+      this.resumeAsks.set(sub.trackAlias, { requestId, value });
+      this.connection.requestUpdate(varint(requestId), { newGroupRequest: value }).catch((err: unknown) => {
+        this.log.warn('REQUEST_UPDATE for a new group failed for reqId=%s: %s', requestId,
+          err instanceof Error ? err.message : String(err));
+      });
+    }
+  }
+
   /** A relay skips a subscriber ahead by resetting a group's stream and resuming at a newer group. */
   private noteGroupSequence(mediaType: 'video' | 'audio', trackName: string, alias: bigint, groupId: bigint): void {
     const abandoned = this.abandonedMediaGroup.get(alias);
@@ -10780,6 +10799,8 @@ export class MoqtPlayer {
       onFeedback: (fb) => this.handleFeedback(fb),
       onCommand: (cmd) => this.handlePipelineCommand(cmd),
       onEvent: (mediaType, evt) => this.handlePipelineEvent(mediaType, evt),
+      onVideoKeyframeWanted: () => this.askVideoNewGroup(),
+      onVideoDecoded: (key) => this._stats.recordFrameDecoded(key),
       // A/V skew observability (LOC): record every sample, emit ~1/s.
       onAvSkew: (skewUs) => {
         const skewMs = skewUs / 1000;
@@ -11803,7 +11824,8 @@ export class MoqtPlayer {
       // Stats: record decoder milestones
       if (event.command && (event.command as DecoderCommand).type === 'configure') {
         this._stats.recordDecoderConfigured();
-      } else if (event.command && (event.command as DecoderCommand).type === 'decode_video') {
+      } else if (!this.commandDispatcher && event.command && (event.command as DecoderCommand).type === 'decode_video') {
+        // With a dispatcher, frames count as they reach the decoder (onVideoDecoded).
         this._stats.recordFrameDecoded((event.command as { chunk?: { type?: string } }).chunk?.type === 'key');
       }
       this.emitter.emit(event.type as any, event as any);

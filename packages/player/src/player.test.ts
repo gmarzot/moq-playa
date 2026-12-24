@@ -2203,6 +2203,20 @@ describe('MoqtPlayer', () => {
         await player.destroy();
       });
 
+      it('back in view after a hidden page, asks dynamic-group video alone for the group after the largest one', async () => {
+        const adapter = createMockAdapter();
+        const player = await loadCatalogAndSubscribe(adapter, { ack: false });
+        const ids = await ackWithProps(adapter, (name) => (name === 'video' ? dynamic() : undefined));
+        const video = ids.get('video')!;
+        openSubgroup(adapter, 4n, video, 7);
+        openSubgroup(adapter, 8n, video, 9);
+        (adapter.requestUpdate as any).mockClear();
+        (player as any).askVideoNewGroup();
+        expect(vi.mocked(adapter.requestUpdate).mock.calls.map((c: any[]) => [BigInt(c[0]), c[1]]))
+          .toEqual([[video, { newGroupRequest: 10n }]]);
+        await player.destroy();
+      });
+
       function sendVideo(adapter: ReturnType<typeof createMockAdapter>, streamId: bigint, alias: bigint, groupId: number, objectId: number) {
         openSubgroup(adapter, streamId, alias, groupId);
         adapter._triggerObject(streamId, {
