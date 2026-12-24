@@ -5,7 +5,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { connectedPair } from '../../packages/webtransport/src/testkit/pair.js';
-import { RequestTally } from '@openmoq/player';
+import { EnvironmentMonitor, RequestTally } from '@openmoq/player';
 import type { MetricReport, SessionAnalytics } from '@openmoq/player';
 import type { MoqtConnection } from '@openmoq/webtransport';
 import type { MoqtObject } from '@openmoq/transport';
@@ -94,6 +94,58 @@ describe.each([18, 22] as const)('broadcaster .session/analytics over the d%i lo
       const subs = requests.sets(1, 0).filter((s) => s['kind'] === 'subscribe');
       expect(subs.find((s) => s['direction'] === 'incoming')).toMatchObject({ count: 1, succeeded: 1 });
       expect(subs.find((s) => s['direction'] === 'outgoing')).toMatchObject({ succeeded: 1 });
+    } finally {
+      await track.stop();
+      await conn.close();
+      await relay.close();
+    }
+  }, 15_000);
+
+  it('adds the environment set only while the relay\'s request asks for it', async () => {
+    const pair = await connectedPair(draft);
+    const conn = pair.client as unknown as MoqtConnection;
+    const relay = pair.server as unknown as MoqtConnection;
+    admitSessionTrack(conn);
+    let environment: EnvironmentMonitor | null = null;
+    const track = newSessionTrack(conn, {
+      reporterId: 'bc-1', reporter: {}, log: () => {},
+      collect: (now, withEnvironment) => {
+        if (withEnvironment) environment ??= new EnvironmentMonitor(500, { document: { visibilityState: 'visible' } });
+        const session = { type: 'session', id: 'session:1', timestamp: now };
+        return withEnvironment && environment ? [session, environment.sample('environment:1', now)] : [session];
+      },
+    }) as SessionAnalytics;
+    conn.onSubscribe = (requestId, ns, trackName) => { track.onSubscribe(requestId, ns, trackName); };
+    conn.onMessage = (msg) => { track.onControlMessage(msg); };
+    let relayAlias: bigint | null = null;
+    relay.serveSessionTrack('analytics');
+    relay.onSubscribe = (requestId) => { relayAlias = 77n; void relay.acceptSubscribe(requestId, relayAlias); };
+    const relayRequest = async (groupId: bigint, metricSets: string[]): Promise<void> => {
+      const sid = await relay.openSubgroup(relayAlias!, groupId, 0n, { publisherPriority: 255, endOfGroup: true, firstObject: true });
+      await relay.sendObject(sid, 0n, te.encode(JSON.stringify({
+        version: 'draft-00', reporter: { id: 'relay-1' }, generatedAt: Number(groupId), sets: [],
+        reportRequest: { metricSets, reportInterval: 500 },
+      })));
+      await relay.closeSubgroup(sid);
+    };
+    const types = (r: Report) => r.sets.map((s) => s.type);
+    try {
+      void track.readServerTrack();
+      const reports: Report[] = [];
+      await relay.subscribeTrack([te.encode('.session')], te.encode('analytics'), {
+        onObject: (obj) => { if (obj.kind === 'data') reports.push(JSON.parse(td.decode(obj.payload)) as Report); },
+      });
+      await waitFor(() => reports.length >= 1 && relayAlias !== null, 4000);
+      expect(types(reports[0]!)).toEqual(['session']);
+
+      await relayRequest(5n, ['session', 'environment']);
+      await waitFor(() => reports.some((r) => types(r).includes('environment')), 3000);
+      expect(reports.find((r) => types(r).includes('environment'))!.sets[1]).toMatchObject({ id: 'environment:1', visible: true });
+
+      await relayRequest(6n, ['session']);
+      const asked = reports.length;
+      await waitFor(() => reports.length >= asked + 2, 3000);
+      expect(types(reports.at(-1)!)).toEqual(['session']);
     } finally {
       await track.stop();
       await conn.close();
