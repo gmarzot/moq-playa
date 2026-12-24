@@ -141,7 +141,7 @@ describe('AnalyticsTrackPublisher', () => {
     });
   });
 
-  it('stops on rejection and on a failed send', async () => {
+  it('stops on rejection, and after three failed sends in a row', async () => {
     const refused = fakeConnection();
     const a = new AnalyticsTrackPublisher(refused, ['a'], 'analytics', 1n);
     await a.start();
@@ -154,9 +154,39 @@ describe('AnalyticsTrackPublisher', () => {
     const b = new AnalyticsTrackPublisher(broken, ['a'], 'analytics', 1n);
     await b.start();
     b.onControlMessage(ok(7n));
-    expect(await b.send(report(1))).toBe(false);
+    for (const at of [1, 2]) {
+      expect(await b.send(report(at))).toBe(false);
+      expect(b.state).toBe('active');
+    }
+    expect(await b.send(report(3))).toBe(false);
     expect(b.state).toBe('stopped');
-    expect(broken.calls.filter((c) => c.op === 'closeSubgroup')).toHaveLength(1);
+    expect(broken.calls.filter((c) => c.op === 'openSubgroup').map((c) => c.args[1])).toEqual([1n, 2n, 3n]);
+    expect(broken.calls.filter((c) => c.op === 'closeSubgroup')).toHaveLength(3);
+    expect(b.refused).toBe(false);
+  });
+
+  it('a failed open does not end the track: the next report goes out in a new group, and a success resets the count', async () => {
+    const conn = fakeConnection();
+    const open = conn.openSubgroup.bind(conn);
+    let failOpens = 0;
+    conn.openSubgroup = async (...args) => {
+      if (failOpens > 0) { failOpens--; throw new Error('subscription cancelled while opening the stream'); }
+      return open(...args);
+    };
+    const pub = new AnalyticsTrackPublisher(conn, ['a'], 'analytics', 1n);
+    await pub.start();
+    pub.onControlMessage(ok(7n));
+    failOpens = 2;
+    expect(await pub.send(report(1000))).toBe(false);
+    expect(await pub.send(report(2000))).toBe(false);
+    expect(await pub.send(report(3000))).toBe(true);
+    expect(pub.largestLocation(7n)).toEqual({ group: 3000n, object: 0n });
+    failOpens = 2;
+    expect(await pub.send(report(4000))).toBe(false);
+    expect(await pub.send(report(5000))).toBe(false);
+    expect(pub.state).toBe('active');
+    expect(await pub.send(report(6000))).toBe(true);
+    expect(conn.calls.filter((c) => c.op === 'sendObject').map((c) => decode(c.args[2]).generatedAt)).toEqual([3000, 6000]);
   });
 
   it('keeps the last group only once its stream closed, and closes the stream when encoding fails', async () => {
@@ -281,7 +311,7 @@ describe('AnalyticsTrackPublisher', () => {
     expect(ops(conn, 'openSubgroup')).toHaveLength(1);
   });
 
-  it('with oneStream, carries the report in a new group when the stream was reset, and stops when that fails too', async () => {
+  it('with oneStream, carries the report in a new group when the stream was reset, and stops after three failed reports', async () => {
     const conn = fakeConnection();
     const pub = await oneStream(conn);
     await pub.send(report(1000));
@@ -298,10 +328,14 @@ describe('AnalyticsTrackPublisher', () => {
     expect(pub.state).toBe('active');
 
     conn.failSend = true;
-    expect(await pub.send(report(2000))).toBe(false);
+    for (const at of [2000, 2500]) {
+      expect(await pub.send(report(at))).toBe(false);
+      expect(pub.state).toBe('active');
+    }
+    expect(await pub.send(report(3000))).toBe(false);
     expect(pub.state).toBe('stopped');
-    expect(ops(conn, 'closeSubgroup').map((a) => a[0])).toEqual([100n, 101n, 102n]);
-    expect(ops(conn, 'openSubgroup').map((a) => a[1])).toEqual([1000n, 1500n, 2000n]);
+    expect(ops(conn, 'closeSubgroup').map((a) => a[0])).toEqual([100n, 101n, 102n, 103n, 104n]);
+    expect(ops(conn, 'openSubgroup').map((a) => a[1])).toEqual([1000n, 1500n, 2000n, 2500n, 3000n]);
   });
 
   it('with oneStream, reports as Largest Location only an object whose write completed', async () => {

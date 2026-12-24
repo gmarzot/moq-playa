@@ -258,10 +258,10 @@ describe('SessionAnalytics', () => {
 
   it.each([
     ['UNSUBSCRIBE', (track: SessionAnalytics) => track.onControlMessage({ type: 'UNSUBSCRIBE', requestId: 0n } as unknown as ControlMessage)],
-    ['a send that fails', (_track: SessionAnalytics, conn: ReturnType<typeof fakeConn>['conn']) => {
-      // The open group's stream fails, and so does the new group's.
+    ['three reports that fail', (_track: SessionAnalytics, conn: ReturnType<typeof fakeConn>['conn']) => {
+      // The open group's stream fails, then the new group of each of three reports.
       conn.sendObject.mockRejectedValueOnce(new Error('stream reset'));
-      conn.openSubgroup.mockRejectedValueOnce(new Error('stream reset'));
+      for (let i = 0; i < 3; i++) conn.openSubgroup.mockRejectedValueOnce(new Error('stream reset'));
     }],
   ])('publishes again after the server ended its track (%s), only for a changed request of the server\'s', async (_how, end) => {
     vi.useFakeTimers();
@@ -276,7 +276,7 @@ describe('SessionAnalytics', () => {
     track.onControlMessage(publishOk);
     await vi.advanceTimersByTimeAsync(1000);
     end(track, conn);
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(3000);
     expect(reporting.at(-1)).toBeNull();
     // Neither the same request nor the client's own publishes again.
     deliver({ sets: [], reportRequest: { metricSets: ['session'], reportInterval: 1000 } });
