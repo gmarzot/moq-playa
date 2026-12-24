@@ -426,3 +426,47 @@ describe('draft-22 parameter contracts', () => {
     expect(session.state).toBe(SessionState.ESTABLISHED);
   });
 });
+
+describe('draft-22 updates to an outbound PUBLISH without a Largest Location provider', () => {
+  const answer = (session: Session, requestId: bigint, parameters: Parameters) =>
+    session.handleControlMessage({ type: 'REQUEST_UPDATE', requestId, existingRequestId: 0n, parameters });
+  const priority: Parameters = new Map([[0x20n, [200n]]]);
+
+  it('answers an update of a forwarding subscription with the Largest Object communicated or sent', () => {
+    const session = established();
+    const { requestId } = session.publish(namespace, name, 4n, { parameters: new Map([[0x09n, [{ group: 3n, object: 1n }]]]) });
+    session.handleControlMessage({ type: 'REQUEST_OK', requestId, parameters: new Map() });
+    const pub = session.getOutgoingPublish(requestId)!;
+    expect(answer(session, 1n, priority)).toContainEqual(expect.objectContaining({ type: 'send_control', message: expect.objectContaining({
+      type: 'REQUEST_OK', requestId: 1n, parameters: new Map([[0x09n, [{ group: 3n, object: 1n }]]]),
+    }) }));
+    pub.noteObjectSent(5n, 2n);
+    pub.noteObjectSent(5n, 0n);
+    expect(answer(session, 3n, new Map([[0x10n, [0n]]]))).toContainEqual(expect.objectContaining({ type: 'send_control', message: expect.objectContaining({
+      type: 'REQUEST_OK', requestId: 3n, parameters: new Map([[0x09n, [{ group: 5n, object: 2n }]]]),
+    }) }));
+    expect(pub.forwardState).toBe(0);
+    expect(session.state).toBe(SessionState.ESTABLISHED);
+  });
+
+  it('answers without LARGEST_OBJECT before any Object', () => {
+    const session = established();
+    const { requestId } = session.publish(namespace, name, 4n);
+    session.handleControlMessage({ type: 'REQUEST_OK', requestId, parameters: new Map() });
+    expect(answer(session, 1n, priority)).toContainEqual(expect.objectContaining({ type: 'send_control', message: expect.objectContaining({
+      type: 'REQUEST_OK', requestId: 1n, parameters: new Map(),
+    }) }));
+    expect(session.getOutgoingPublish(requestId)!.forwardState).toBe(1);
+  });
+
+  it.each(['paused', 'resumed'] as const)('still refuses an update to a %s subscription', (shape) => {
+    const session = established();
+    const { requestId } = session.publish(namespace, name, 4n, { parameters: new Map([[0x10n, [0n]]]) });
+    session.handleControlMessage({ type: 'REQUEST_OK', requestId, parameters: new Map() });
+    const actions = answer(session, 1n, shape === 'paused' ? priority : new Map([[0x10n, [1n]]]));
+    expect(actions).toContainEqual(expect.objectContaining({ type: 'send_control', message: expect.objectContaining({
+      type: 'REQUEST_ERROR', requestId: 1n, errorReason: expect.stringMatching(/no Largest Location provider/),
+    }) }));
+    expect(session.getOutgoingPublish(requestId)!.forwardState).toBe(0);
+  });
+});

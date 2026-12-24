@@ -5828,8 +5828,9 @@ export class MoqtConnection {
         { errorSource: 'data' },
       );
     }
+    let sub: SubscriptionStateMachine | undefined;
     if (state.subscriptionRequestId !== undefined) {
-      const sub = this.publisherSubscriptionForRequest(state.subscriptionRequestId);
+      sub = this.publisherSubscriptionForRequest(state.subscriptionRequestId);
       if (!sub || sub.state === SubscriptionState.TERMINATED) {
         throw new MoqtConnectionError(
           `sendObject: stream ${streamId} belongs to a terminated subscription — no further Objects (§10.11)`,
@@ -5854,6 +5855,7 @@ export class MoqtConnection {
 
     state.previousObjectId = objectId as bigint;
     state.isFirstObject = false;
+    sub?.noteObjectSent(state.groupId, objectId);
   }
 
   /** Release the datagram writer's lock on teardown. */
@@ -5915,6 +5917,7 @@ export class MoqtConnection {
       }
       await this.datagramWriter.write(bytes);
       this.counter.datagramsSent++;
+      assoc.sub.noteObjectSent(groupId, objectId);
     } finally {
       this.endPublishOp(assoc?.requestId);
     }
