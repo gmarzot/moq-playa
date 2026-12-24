@@ -245,7 +245,7 @@
     /* Catalog size, de-emphasized. */
     .cat-head .chart-label .aside { color: #8a94a6; font-weight: 400; }
     .cat-tracks {
-      display: grid; gap: 6px; margin-top: 10px; flex-shrink: 0;
+      display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 10px; flex-shrink: 0;
       font-size: 1rem; font-variant-numeric: tabular-nums;
     }
     /* One line per track: the summary ellipsises rather than wrapping under
@@ -254,7 +254,7 @@
       display: flex; flex-wrap: nowrap; gap: 8px; align-items: baseline;
       color: #aab; padding: 3px 0;
     }
-    .cat-track .nm { color: #eee; font-weight: 700; min-width: 44px; white-space: nowrap; }
+    .cat-track .nm { color: #eee; font-weight: 700; min-width: 44px; white-space: nowrap; flex-shrink: 0; }
     /* Track values use the player's queued-chart colours. */
     .cat-track .dt {
       color: #8a94a6; font-weight: 600; font-size: .9rem;
