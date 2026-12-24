@@ -2626,6 +2626,14 @@ export class Session {
     this.largestLocationProvider = provider;
   }
 
+  /** The larger of the Location saved as communicated for `requestId` and the largest sent on `sub`. */
+  private largestCommunicatedOrSent(requestId: bigint, sub: SubscriptionStateMachine): { group: bigint; object: bigint } | null {
+    const saved = this.incomingJoiningLocations.get(requestId) ?? null;
+    const sent = sub.largestSent;
+    if (saved === null || sent === null) return sent ?? saved;
+    return sent.group > saved.group || (sent.group === saved.group && sent.object > saved.object) ? sent : saved;
+  }
+
   /** Parse a LARGEST_OBJECT parameter value: d14/16 Location byte blob, or a
    *  d18 typed {group, object}. Null when absent/malformed. */
   private extractLargestObjectParam(parameters: Parameters | undefined): { group: bigint; object: bigint } | null {
@@ -2776,7 +2784,8 @@ export class Session {
     // communicate (and this publisher save) the CURRENT Largest Location.
     // The lookup completes BEFORE any Forward mutation, and every
     // can't-comply shape fails CLOSED (REQUEST_ERROR, Forward unchanged):
-    //   - no provider installed  → the publisher cannot meet the MUST;
+    //   - no provider installed  → the publisher cannot meet the MUST (draft 22
+    //     answers an update to a forwarding subscription from what it sent);
     //   - provider throws        → likewise;
     //   - invalid result shape   → likewise;
     //   - provider returns null  → compliant: the track has no objects, the
@@ -2819,23 +2828,29 @@ export class Session {
         } as RequestErrorMsg), ...(validated.replenish ?? [])];
       };
       if (!this.largestLocationProvider) {
-        return failClosed('no Largest Location provider is installed');
-      }
-      let provided: { group: bigint; object: bigint } | null;
-      try {
-        provided = this.largestLocationProvider(msg.existingRequestId as bigint);
-      } catch (err) {
-        return failClosed(`the Largest Location provider threw (${err instanceof Error ? err.message : String(err)})`);
-      }
-      if (provided === null) {
-        resumeClearsStale = true;
-      } else if (typeof provided === 'object' && provided !== null
-          && typeof provided.group === 'bigint' && typeof provided.object === 'bigint'
-          && provided.group >= 0n && provided.object >= 0n
-          && provided.group <= MAX_VI64 && provided.object <= MAX_VI64) {
-        resumeLocation = { group: provided.group, object: provided.object };
+        // Draft 22: an established subscription that kept forwarding has sent every Object
+        // published since the Largest Location it communicated.
+        if (wantsResume || sub!.state !== 'established' || prevForwardState !== ForwardState.ACTIVE) {
+          return failClosed('no Largest Location provider is installed');
+        }
+        resumeLocation = this.largestCommunicatedOrSent(msg.existingRequestId as bigint, sub!);
       } else {
-        return failClosed('the Largest Location provider returned an invalid value');
+        let provided: { group: bigint; object: bigint } | null;
+        try {
+          provided = this.largestLocationProvider(msg.existingRequestId as bigint);
+        } catch (err) {
+          return failClosed(`the Largest Location provider threw (${err instanceof Error ? err.message : String(err)})`);
+        }
+        if (provided === null) {
+          resumeClearsStale = true;
+        } else if (typeof provided === 'object' && provided !== null
+            && typeof provided.group === 'bigint' && typeof provided.object === 'bigint'
+            && provided.group >= 0n && provided.object >= 0n
+            && provided.group <= MAX_VI64 && provided.object <= MAX_VI64) {
+          resumeLocation = { group: provided.group, object: provided.object };
+        } else {
+          return failClosed('the Largest Location provider returned an invalid value');
+        }
       }
     }
     // Apply FORWARD parameter if present

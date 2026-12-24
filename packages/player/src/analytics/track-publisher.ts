@@ -7,15 +7,17 @@
  * @module
  */
 
-import { isRequestStreamDraft, PublishDoneCode, PublishDoneCode18 } from '@openmoq/transport';
-import type { ControlMessage, DraftVersion, Varint } from '@openmoq/transport';
+import { isDraft22, isRequestStreamDraft, MessageParam, PublishDoneCode, PublishDoneCode18, varint } from '@openmoq/transport';
+import type { ControlMessage, DraftVersion, Parameters, Varint } from '@openmoq/transport';
 import { encodeReportJson } from './report.js';
 import type { MetricReport } from './report.js';
 
 /** The subset of MoqtConnection an analytics track uses. */
 export interface AnalyticsPublishConnection {
   readonly draftVersion: DraftVersion;
-  publish(namespace: Uint8Array[], name: Uint8Array, trackAlias: bigint, options?: { sessionLevel?: boolean }): Promise<bigint>;
+  publish(
+    namespace: Uint8Array[], name: Uint8Array, trackAlias: bigint, options?: { sessionLevel?: boolean; parameters?: Parameters },
+  ): Promise<bigint>;
   openSubgroup(
     trackAlias: bigint, groupId: bigint, subgroupId: bigint,
     opts?: { publisherPriority?: number; endOfGroup?: boolean; firstObject?: boolean },
@@ -42,10 +44,14 @@ export interface AnalyticsTrackOptions {
    * stream cannot take the next object.
    */
   readonly oneStream?: boolean;
+  /** Draft 22: the Subscriber Priority the PUBLISH sets, so the peer need not update it. */
+  readonly subscriberPriority?: number;
 }
 
 /** Longest wait for the open group's FIN before PUBLISH_DONE, ms. */
 const FIN_WAIT_MS = 2_000;
+/** Failed reports in a row that end the track. */
+const MAX_FAILED_SENDS = 3;
 
 function settledWithin(p: Promise<void>, ms: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -77,6 +83,8 @@ export class AnalyticsTrackPublisher {
   private finsPending = 0;
   /** The last object written: the track's Largest Location. */
   private written: { group: bigint; object: bigint } | null = null;
+  /** Reports that failed in a row. */
+  private failedSends = 0;
 
   constructor(
     private readonly conn: AnalyticsPublishConnection,
@@ -103,9 +111,15 @@ export class AnalyticsTrackPublisher {
     if (this._state !== 'idle') return;
     this._state = 'pending';
     const te = new TextEncoder();
+    const priority = this.opts.subscriberPriority;
+    const options = {
+      ...(this.namespace[0] === '.session' ? { sessionLevel: true } : {}),
+      ...(priority !== undefined && isDraft22(this.conn.draftVersion)
+        ? { parameters: new Map([[MessageParam.SUBSCRIBER_PRIORITY as bigint, [varint(priority)]]]) } : {}),
+    };
     try {
       this.requestIdOf = await this.conn.publish(this.namespace.map((p) => te.encode(p)), te.encode(this.trackName), this.trackAlias,
-        this.namespace[0] === '.session' ? { sessionLevel: true } : undefined);
+        Object.keys(options).length > 0 ? options : undefined);
     } catch (err) {
       this._state = 'stopped';
       this.refusedOf = true;
@@ -157,17 +171,25 @@ export class AnalyticsTrackPublisher {
     return this._state === 'active' && !this.sending && !this.forwardPaused();
   }
 
-  /** Send one report. False when not active, paused by the peer, or a send is in flight. */
+  /** Send one report. False when not active, paused by the peer, a send is in flight, or the send failed. */
   async send(report: MetricReport): Promise<boolean> {
     if (!this.ready) return false;
     this.sending = true;
     try {
-      return this.opts.oneStream ? await this.sendInGroup(report) : await this.sendGroup(report);
+      const sent = this.opts.oneStream ? await this.sendInGroup(report) : await this.sendGroup(report);
+      this.failedSends = 0;
+      return sent;
     } catch (err) {
       void this.closeGroup();
-      if (this.forwardPaused()) return false;
+      if (this.forwardPaused() || this._state !== 'active') return false;
+      const why = (err as Error)?.message ?? String(err);
+      // The next report tries a new group; the track ends only after several failures in a row.
+      if (++this.failedSends < MAX_FAILED_SENDS) {
+        this.log?.info('Analytics: sending on %s failed (%d of %d): %s', this.label(), this.failedSends, MAX_FAILED_SENDS, why);
+        return false;
+      }
       this._state = 'stopped';
-      this.log?.warn('Analytics: sending on %s failed: %s', this.label(), (err as Error)?.message ?? String(err));
+      this.log?.warn('Analytics: sending on %s failed %d times: %s', this.label(), this.failedSends, why);
       return false;
     } finally {
       this.sending = false;
