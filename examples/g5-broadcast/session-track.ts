@@ -11,8 +11,8 @@ import { ANALYTICS_TRACK_ALIAS, analyticsLog } from './analytics.js';
 export interface BroadcastSessionTrackOptions {
   readonly reporterId: string;
   readonly reporter: ReporterInfo | Promise<ReporterInfo>;
-  /** The broadcaster's sets for a report at `now`. */
-  readonly collect: (now: number) => MetricSet[] | Promise<MetricSet[]>;
+  /** The broadcaster's sets for a report at `now`; `environment` when the relay's request asks for that set. */
+  readonly collect: (now: number, environment: boolean) => MetricSet[] | Promise<MetricSet[]>;
   readonly log: (line: string) => void;
   /** Reporting to the relay started or changed interval (ms), or ended (null). */
   readonly onReporting?: (intervalMs: number | null) => void;
@@ -33,7 +33,7 @@ export function newSessionTrack(conn: SessionTrackConnection, opts: BroadcastSes
     reporterId: opts.reporterId,
     reporter: opts.reporter,
     log: analyticsLog(log),
-    collect: (now) => opts.collect(now),
+    collect: (now, environment) => opts.collect(now, environment),
     onServerTrack: (served) => log(served ? 'Analytics: the relay serves session analytics' : 'Analytics: the relay has no session analytics'),
     onReportRequest: (r) => log(`Analytics: the relay's report request${r.metricSets ? `: sets ${r.metricSets.join(', ')}` : ''}`
       + `${r.intervalMs ? `, every ${r.intervalMs / 1000} s` : ''}`),

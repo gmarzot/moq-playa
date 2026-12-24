@@ -200,7 +200,7 @@ export {
   AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, RequestTally,
   findAnalyticsRequest, analyticsNamespace, metricSet, encodeReportJson, newReporterId, bitrateSince,
   sessionSet, transportSet, LostPackets, sameHostCollector, tokenBytes, collectorTokens,
-  reporterInfo, reporterLocationProblem, detectClient, DEVICE_TYPES,
+  reporterInfo, reporterLocationProblem, detectClient, DEVICE_TYPES, EnvironmentMonitor,
   SessionAnalytics, parseReportRequest, isSessionAnalyticsTrack, SESSION_TRACK_NAMESPACE, SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS,
 } from './analytics/index.js';
 /** @experimental Prototype of draft-marzot-moq-analytics — may change between minor versions. */

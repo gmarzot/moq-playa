@@ -22,7 +22,9 @@ import type { BroadcastSessionConnection, CarriedCatalog, TrackStatus } from './
 import { BroadcastAttempt } from './broadcast-attempt.js';
 import type { AttemptResources } from './broadcast-attempt.js';
 import { buildCatalogPayload } from './catalog-publisher.js';
-import { AnalyticsSession, RequestTally, detectClient, invalidGoawayUriReason, webTransportUri } from '@openmoq/player';
+import {
+  AnalyticsSession, DEFAULT_SESSION_REPORT_INTERVAL_MS, EnvironmentMonitor, RequestTally, detectClient, invalidGoawayUriReason, webTransportUri,
+} from '@openmoq/player';
 import type { MetricSet, ReportRequest, SessionAnalytics } from '@openmoq/player';
 import {
   ANALYTICS_TRACK_ALIAS, ANALYTICS_TRACK_NAME, BroadcastMetrics, BroadcastReporting, analyticsLog, analyticsNamespaceFor, analyticsOptionsFromParams,
@@ -1945,17 +1947,32 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // Its own metrics instance, so the catalog-track reporter's rates are not sampled twice.
       const sessionTrackMetrics = new BroadcastMetrics(sessionNumber);
       let sessionTrack: SessionAnalytics | null = null;
+      /** The environment set's monitor: made when the relay first asks for the set, stopped with the session track. */
+      let environment: EnvironmentMonitor | null = null;
       const newTrack = newSessionTrack(conn, {
         reporterId: reporting.reporterId, reporter: reporterInfo, log,
-        collect: async (now) => sessionTrackMetrics.sets(await sample(now)),
+        collect: async (now, withEnvironment) => {
+          // Made before the wait, so none is made once the track has stopped.
+          if (withEnvironment) {
+            environment ??= new EnvironmentMonitor(newTrack?.reportRequest?.intervalMs ?? DEFAULT_SESSION_REPORT_INTERVAL_MS);
+          }
+          const sets = sessionTrackMetrics.sets(await sample(now));
+          return withEnvironment && environment ? [...sets, environment.sample('environment:1', now)] : sets;
+        },
         // The request rides the track the relay subscribed to: a track published only to carry it is refused.
         onReporting: (ms) => { if (ms !== null) sessionTrack?.setOwnRequest(SERVER_REQUEST); },
       });
-      sessionTrack = newTrack ? ctx.adopt(newTrack, (t) => t.stop()) : null;
+      const stopSessionTrack = (track: SessionAnalytics): Promise<void> => {
+        const stopped = track.stop();
+        environment?.stop();
+        environment = null;
+        return stopped;
+      };
+      sessionTrack = newTrack ? ctx.adopt(newTrack, stopSessionTrack) : null;
       conn.onClose = (error, reason) => {
         endReport?.({ errorCode: error, reason });
         endReport = null;
-        void sessionTrack?.stop();
+        if (sessionTrack) void stopSessionTrack(sessionTrack);
         if (currentSessionTrack === sessionTrack) currentSessionTrack = null;
         if (connection !== conn) {
           log(`Previous session closed: ${reason ?? 'clean'}`);
