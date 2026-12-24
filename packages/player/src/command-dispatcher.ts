@@ -96,7 +96,15 @@ export interface CommandDispatcherOptions {
    * @see Chromium VideoRendererAlgorithm (OnTimeProgressing gate)
    */
   readonly hasSyncReference?: () => boolean;
+
+  /** The page is hidden: video is not decoded. Default: `document.visibilityState === 'hidden'`. */
+  readonly isHidden?: () => boolean;
+  /** Back in view after a hidden page, video decoding waits for a keyframe; called once per return. */
+  readonly onVideoKeyframeWanted?: () => void;
 }
+
+const documentHidden = (): boolean =>
+  (globalThis as { document?: { visibilityState?: string } }).document?.visibilityState === 'hidden';
 
 // ─── CommandDispatcher ────────────────────────────────────────────────
 
@@ -134,6 +142,11 @@ export class CommandDispatcher {
   private readonly _hasSyncReference: (() => boolean) | undefined;
   private readonly _recomputeVideoRenderTime: ((captureTimestampUs: bigint, fromHoldQueue?: boolean) => number) | undefined;
   private readonly _getPlaybackDelayUs: ((renderTimeUs?: number) => number) | undefined;
+  private readonly isHidden: () => boolean;
+  private readonly onVideoKeyframeWanted: (() => void) | undefined;
+  /** Video decoding is off: the page is hidden, or was and no keyframe has come since. */
+  private videoOff = false;
+  private keyframeAsked = false;
 
   constructor(opts: CommandDispatcherOptions) {
     this.videoDecoder = opts.videoDecoder;
@@ -152,6 +165,8 @@ export class CommandDispatcher {
     this._hasSyncReference = opts.hasSyncReference;
     this._recomputeVideoRenderTime = opts.recomputeVideoRenderTime;
     this._getPlaybackDelayUs = opts.getPlaybackDelayUs;
+    this.isHidden = opts.isHidden ?? documentHidden;
+    this.onVideoKeyframeWanted = opts.onVideoKeyframeWanted;
 
     // Wire video decoder → renderer
     // Also check queue pressure on output — this is the un-throttle path.
@@ -342,6 +357,7 @@ export class CommandDispatcher {
         break;
 
       case 'decode_video':
+        if (this.skipVideo(cmd.chunk.type)) break;
         try {
           this.videoDecoder?.decode(cmd.chunk, cmd.renderTimeUs);
         } catch (err) {
@@ -393,6 +409,25 @@ export class CommandDispatcher {
         this.audioOutput?.setPlaybackRate?.(cmd.rate);
         break;
     }
+  }
+
+  /** No video decoding while the page is hidden; back in view, it resumes at a keyframe. */
+  private skipVideo(chunkType: 'key' | 'delta'): boolean {
+    if (this.isHidden()) {
+      this.videoOff = true;
+      this.keyframeAsked = false;
+      return true;
+    }
+    if (!this.videoOff) return false;
+    if (chunkType === 'key') {
+      this.videoOff = false;
+      return false;
+    }
+    if (!this.keyframeAsked) {
+      this.keyframeAsked = true;
+      this.onVideoKeyframeWanted?.();
+    }
+    return true;
   }
 
   /**

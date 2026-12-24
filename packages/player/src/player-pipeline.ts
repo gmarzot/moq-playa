@@ -100,6 +100,8 @@ export interface PipelineCallbacks {
   onEvent: (mediaType: 'video' | 'audio', evt: PlaybackEvent) => void;
   /** Measured A/V skew at video render (µs, positive = video ahead). Optional observability. */
   onAvSkew?: (skewUs: number) => void;
+  /** Back in view after a hidden page, video decoding waits for a keyframe. */
+  onVideoKeyframeWanted?: () => void;
 }
 
 /** Result of createPipelines — player stores these in its fields. */
@@ -480,6 +482,7 @@ export function createPipelines(
       onFrameRendered: (captureTimestampUs: bigint, actualRenderUs: number) => callbacks.onFrameRendered(captureTimestampUs, actualRenderUs),
       onFeedback: (fb: DecoderFeedback) => callbacks.onFeedback(fb),
       onAvSkew: callbacks.onAvSkew,
+      onVideoKeyframeWanted: callbacks.onVideoKeyframeWanted,
       // Recompute video render time at decode OUTPUT using the SyncController.
       // Eliminates startup stutter from async decode latency — render times
       // are fresh relative to the current clock, not stale from pipeline processing.

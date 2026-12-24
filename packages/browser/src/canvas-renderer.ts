@@ -9,9 +9,8 @@
  * closed — either by render+close, late drop+close, flush, or destroy.
  * VideoFrame holds GPU memory outside JavaScript GC (~200MB/sec for 1080p25).
  *
- * Uses requestAnimationFrame when the page is visible, and falls back to
- * setInterval (~16ms) when hidden. This ensures frames are still processed
- * even when the tab is backgrounded.
+ * Draws on requestAnimationFrame while the page is visible, and not at all while
+ * it is hidden; frames already due are then dropped as they arrive.
  *
  * @see draft-ietf-moq-loc-01 §2.3.1.1 (CaptureTimestamp for sync)
  * @module
@@ -32,9 +31,6 @@ const DEFAULT_STALL_THRESHOLD_MS = 500;
 
 /** Maximum acceptable lateness before a frame is dropped (500ms). */
 const LATE_THRESHOLD_US = 500_000;
-
-/** Fallback interval when page is hidden (~60fps). */
-const FALLBACK_INTERVAL_MS = 16;
 
 /**
  * Canvas2D video renderer behind VideoRendererLike.
@@ -70,7 +66,6 @@ export class CanvasRenderer implements VideoRendererLike {
   private renderDiagEnabled = typeof location !== 'undefined'
     && new URLSearchParams(location.search).get('debug') === 'render';
   private rafId: number | null = null;
-  private intervalId: ReturnType<typeof setInterval> | null = null;
   private running = false;
   private destroyed = false;
   private lastVideoPresentation: VideoPresentation | null = null;
@@ -151,6 +146,8 @@ export class CanvasRenderer implements VideoRendererLike {
     let at = this.queue.length;
     while (at > 0 && this.queue[at - 1]!.renderTimeUs > renderTimeUs) at--;
     this.queue.splice(at, 0, entry);
+    // Nothing is drawn while hidden: keep only what is still ahead, and the newest due frame.
+    if (typeof document !== 'undefined' && document.hidden) this.dropDueBacklog(this.clock.now());
   }
 
   /** Decoded video held for presentation: newest queued render time ahead of now, in ms. */
@@ -189,8 +186,7 @@ export class CanvasRenderer implements VideoRendererLike {
     // Process queue: drop late (keeping most recent), render on-time.
     // Late frames are only dropped when newer frames exist behind them.
     // The last late frame is always rendered rather than dropped — showing
-    // the latest available frame is better than a black screen. This also
-    // handles throttled ticks on hidden tabs where setInterval fires at ~1/sec.
+    // the latest available frame is better than a black screen.
     while (this.queue.length > 0) {
       const entry = this.queue[0]!;
 
@@ -302,17 +298,15 @@ export class CanvasRenderer implements VideoRendererLike {
   }
 
   /**
-   * Start automatic rendering.
-   *
-   * Uses requestAnimationFrame when the page is visible, falls back to
-   * setInterval when hidden (rAF is suspended for background tabs).
+   * Start automatic rendering, on requestAnimationFrame while the page is visible.
+   * Nothing is drawn while it is hidden.
    */
   start(): void {
     if (this.destroyed || this.running) return;
     this.running = true;
     this.scheduleLoop();
 
-    // Switch between rAF and setInterval when visibility changes
+    // Stop and restart the loop as the page hides and shows.
     document.addEventListener('visibilitychange', this.onVisibilityChange);
   }
 
@@ -412,43 +406,30 @@ export class CanvasRenderer implements VideoRendererLike {
   }
 
   private scheduleLoop(): void {
-    if (document.hidden) {
-      // Page is hidden — rAF won't fire. Use setInterval fallback.
-      this.intervalId = setInterval(() => {
-        // No guard needed: setInterval re-fires regardless of a thrown
-        // callback, so a listener exception cannot end this loop. Catching it
-        // would only diverge from the rAF path, which propagates by contract.
+    // Hidden: no loop; showing the page starts it again.
+    if (document.hidden) return;
+    const loop = (): void => {
+      if (!this.running || this.destroyed) return;
+      try {
         this.renderTick(this.clock.now());
-      }, FALLBACK_INTERVAL_MS);
-    } else {
-      // Page is visible — use rAF for smooth rendering.
-      const loop = (): void => {
-        if (!this.running || this.destroyed) return;
-        try {
-          this.renderTick(this.clock.now());
-        } finally {
-          // renderTick publishes to application listeners, and the emitter
-          // propagates their exceptions by design. Rescheduling in `finally`
-          // keeps one bad listener from silently ending playback — but only
-          // while still running, so stop()/destroy() from inside a listener
-          // still terminates the loop.
-          if (this.running && !this.destroyed) {
-            this.rafId = requestAnimationFrame(loop);
-          }
+      } finally {
+        // renderTick publishes to application listeners, and the emitter
+        // propagates their exceptions by design. Rescheduling in `finally`
+        // keeps one bad listener from silently ending playback — but only
+        // while still running, so stop()/destroy() from inside a listener
+        // still terminates the loop.
+        if (this.running && !this.destroyed) {
+          this.rafId = requestAnimationFrame(loop);
         }
-      };
-      this.rafId = requestAnimationFrame(loop);
-    }
+      }
+    };
+    this.rafId = requestAnimationFrame(loop);
   }
 
   private cancelLoop(): void {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
-    }
-    if (this.intervalId !== null) {
-      clearInterval(this.intervalId);
-      this.intervalId = null;
     }
   }
 }

@@ -254,6 +254,52 @@ describe('CommandDispatcher', () => {
     );
   });
 
+  it('decodes no video while the page is hidden, and resumes at a keyframe once it shows', () => {
+    const videoDecoder = createMockVideoDecoder();
+    const audioDecoder = createMockAudioDecoder();
+    let hidden = false;
+    const wanted = vi.fn();
+    const dispatcher = new CommandDispatcher({ videoDecoder, audioDecoder, isHidden: () => hidden, onVideoKeyframeWanted: wanted });
+    const video = (type: 'key' | 'delta', timestamp: number): DecoderCommand =>
+      ({ type: 'decode_video', chunk: { type, timestamp, data: new Uint8Array([1]) }, renderTimeUs: timestamp });
+    const decoded = () => (videoDecoder.decode as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0].timestamp);
+
+    dispatcher.dispatch(video('key', 0));
+    dispatcher.dispatch(video('delta', 1));
+    hidden = true;
+    dispatcher.dispatch(video('delta', 2));
+    dispatcher.dispatch(video('key', 3));
+    dispatcher.dispatch({ type: 'decode_audio', chunk: { type: 'key', timestamp: 3, data: new Uint8Array([2]) }, renderTimeUs: 3 });
+    expect(decoded()).toEqual([0, 1]);
+    expect(audioDecoder.decode).toHaveBeenCalledOnce();
+
+    hidden = false;
+    dispatcher.dispatch(video('delta', 4));
+    dispatcher.dispatch(video('delta', 5));
+    expect(decoded()).toEqual([0, 1]);
+    expect(wanted).toHaveBeenCalledOnce();
+    dispatcher.dispatch(video('key', 6));
+    dispatcher.dispatch(video('delta', 7));
+    expect(decoded()).toEqual([0, 1, 6, 7]);
+
+    hidden = true;
+    dispatcher.dispatch(video('delta', 8));
+    hidden = false;
+    dispatcher.dispatch(video('delta', 9));
+    expect(wanted).toHaveBeenCalledTimes(2);
+  });
+
+  it('decodes video straight on when the page shows before the next video object', () => {
+    const videoDecoder = createMockVideoDecoder();
+    let hidden = true;
+    const wanted = vi.fn();
+    const dispatcher = new CommandDispatcher({ videoDecoder, isHidden: () => hidden, onVideoKeyframeWanted: wanted });
+    hidden = false;
+    dispatcher.dispatch({ type: 'decode_video', chunk: { type: 'delta', timestamp: 1, data: new Uint8Array([1]) }, renderTimeUs: 1 });
+    expect(videoDecoder.decode).toHaveBeenCalledOnce();
+    expect(wanted).not.toHaveBeenCalled();
+  });
+
   it('dispatches decode_audio to audio decoder (LOC §4.1)', () => {
     const audioDecoder = createMockAudioDecoder();
     const dispatcher = new CommandDispatcher({ audioDecoder });
