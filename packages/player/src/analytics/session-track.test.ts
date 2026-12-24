@@ -256,6 +256,56 @@ describe('SessionAnalytics', () => {
     await track.stop();
   });
 
+  it.each([
+    ['UNSUBSCRIBE', (track: SessionAnalytics) => track.onControlMessage({ type: 'UNSUBSCRIBE', requestId: 0n } as unknown as ControlMessage)],
+    ['a send that fails', (_track: SessionAnalytics, conn: ReturnType<typeof fakeConn>['conn']) => {
+      conn.openSubgroup.mockRejectedValueOnce(new Error('stream reset'));
+    }],
+  ])('publishes again after the server ended its track (%s), only for a changed request of the server\'s', async (_how, end) => {
+    vi.useFakeTimers();
+    const { conn, deliver } = fakeConn();
+    const reporting: Array<number | null> = [];
+    const track = new SessionAnalytics(conn, {
+      collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 4n, onReporting: (ms) => reporting.push(ms),
+    });
+    await track.readServerTrack();
+    deliver({ sets: [], reportRequest: { metricSets: ['session'], reportInterval: 1000 } });
+    await vi.advanceTimersByTimeAsync(0);
+    track.onControlMessage(publishOk);
+    await vi.advanceTimersByTimeAsync(1000);
+    end(track, conn);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(reporting.at(-1)).toBeNull();
+    // Neither the same request nor the client's own publishes again.
+    deliver({ sets: [], reportRequest: { metricSets: ['session'], reportInterval: 1000 } });
+    track.setOwnRequest({ metricSets: ['transport'] });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(conn.publish).toHaveBeenCalledOnce();
+
+    deliver({ sets: [], reportRequest: { metricSets: ['session', 'transport'], reportInterval: 1000 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(conn.publish).toHaveBeenCalledTimes(2);
+    track.onControlMessage(publishOk);
+    const sent = conn.sendObject.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(conn.sendObject.mock.calls.length).toBeGreaterThan(sent);
+    await track.stop();
+  });
+
+  it('does not publish again on a changed request of the server\'s after it refused the PUBLISH', async () => {
+    vi.useFakeTimers();
+    const { conn, deliver } = fakeConn();
+    const track = new SessionAnalytics(conn, { collect: () => [], nextAlias: () => 4n });
+    await track.readServerTrack();
+    deliver({ sets: [], reportRequest: { metricSets: ['session'] } });
+    await vi.advanceTimersByTimeAsync(0);
+    track.onControlMessage({ type: 'REQUEST_ERROR', requestId: 0n, errorCode: 4n, errorReason: 'no' } as unknown as ControlMessage);
+    deliver({ sets: [], reportRequest: { metricSets: ['session', 'transport'] } });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(conn.publish).toHaveBeenCalledOnce();
+    await track.stop();
+  });
+
   it('after a refused PUBLISH, serves the server\'s SUBSCRIBE and carries its own request there', async () => {
     vi.useFakeTimers();
     const { conn } = fakeConn();

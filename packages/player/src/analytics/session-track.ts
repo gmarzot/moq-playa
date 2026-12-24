@@ -134,8 +134,10 @@ export class SessionAnalytics {
   private ownRequest: ReportRequest | null = null;
   /** A withdrawn own request still to be sent as an empty one. */
   private withdrawPending = false;
-  /** The server refused or ended the track the client published: not published again on this session. */
+  /** The server refused the track the client published: not published again on this session. */
   private publishRefused = false;
+  /** The server ended the track the client published: published again only for a changed request of the server's. */
+  private publishEnded = false;
   private serverRequest: bigint | null = null;
   private serverSub: { unsubscribe(): Promise<void> } | null = null;
   private reading = false;
@@ -330,7 +332,7 @@ export class SessionAnalytics {
   private reconcile(): void {
     if (this.stopped || !isRequestStreamDraft(this.conn.draftVersion)) return;
     const needed = this.serverAsks() || this.ownRequest !== null || this.withdrawPending;
-    if (!this.out && needed && !this.publishRefused) {
+    if (!this.out && needed && !this.publishRefused && !this.publishEnded) {
       if ((this.holdTimer !== null || this.accepting > 0) && !this.serverAsks()) return;
       this.publish();
     } else if (this.out?.mode === 'published' && !needed) {
@@ -378,10 +380,11 @@ export class SessionAnalytics {
     this.schedule();
   }
 
-  /** The client's track ended; `refused` when the server refused or ended one the client published. */
-  private endOut(refused = false): void {
+  /** The client's track ended; `byServer` when the server refused or ended one the client published. */
+  private endOut(byServer = false): void {
     if (!this.out) return;
-    if (refused) this.publishRefused = true;
+    if (byServer && this.out.publisher.refused) this.publishRefused = true;
+    else if (byServer) this.publishEnded = true;
     this.out = null;
     this.clearTimer();
     this.noteReporting(null);
@@ -427,6 +430,7 @@ export class SessionAnalytics {
     const request = parseReportRequest((report as { reportRequest?: unknown } | null)?.reportRequest);
     if (request === null || sameRequest(this.serverRequestInEffect, request)) return;
     this.serverRequestInEffect = request;
+    if (this.serverAsks()) this.publishEnded = false;
     this.opts.onReportRequest?.(request);
     if (request.connectionURI !== undefined) {
       this.opts.log?.warn('Analytics: the server asks for reports at a collection point, which this client does not support');
