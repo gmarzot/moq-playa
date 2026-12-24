@@ -303,6 +303,52 @@ describe('SessionAnalytics', () => {
     await track.stop();
   });
 
+  const streamIds = (conn: { openSubgroup: { mockImplementation(f: () => Promise<bigint>): unknown } }) => {
+    let next = 100n;
+    conn.openSubgroup.mockImplementation(async () => next++);
+  };
+
+  it('sends its reports as the objects of one group on one stream; the latest group names the object', async () => {
+    vi.useFakeTimers();
+    const { conn } = fakeConn();
+    streamIds(conn);
+    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 9n });
+    track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(conn.openSubgroup).toHaveBeenCalledOnce();
+    expect(conn.sendObject.mock.calls.map((c) => (c as unknown[]).slice(0, 2))).toEqual([[100n, 0n], [100n, 1n], [100n, 2n]]);
+    const group = (conn.openSubgroup.mock.calls[0] as unknown as [bigint, bigint])[1];
+    expect(track.latestGroups.sent).toMatchObject({ groupId: group, objectId: 2n });
+    expect(conn.closeSubgroup).not.toHaveBeenCalled();
+    await track.stop();
+    expect(conn.closeSubgroup).toHaveBeenCalledWith(100n);
+    expect(conn.closeSubgroup.mock.invocationCallOrder[0]).toBeLessThan(conn.publishDone.mock.invocationCallOrder[0]!);
+  });
+
+  it('a served track that replaces a published one starts its own group', async () => {
+    vi.useFakeTimers();
+    const { conn } = fakeConn();
+    streamIds(conn);
+    let alias = 3n;
+    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => ++alias });
+    track.setOwnRequest({ metricSets: ['transport'], intervalMs: 2000 });
+    await vi.advanceTimersByTimeAsync(2000);
+    track.onControlMessage(publishOk);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(conn.openSubgroup).toHaveBeenLastCalledWith(4n, expect.any(BigInt), 0n, expect.anything());
+    expect(conn.sendObject).toHaveBeenLastCalledWith(100n, 0n, expect.any(Uint8Array));
+
+    track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(conn.closeSubgroup).toHaveBeenCalledWith(100n);
+    expect(conn.publishDone).toHaveBeenCalledWith(0n, expect.anything(), 'analytics stopped');
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(conn.openSubgroup).toHaveBeenCalledTimes(2);
+    expect(conn.openSubgroup).toHaveBeenLastCalledWith(5n, expect.any(BigInt), 0n, expect.anything());
+    expect(conn.sendObject.mock.calls.slice(1).map((c) => (c as unknown[]).slice(0, 2))).toEqual([[101n, 0n], [101n, 1n]]);
+    await track.stop();
+  });
+
   it('holds reports while the server keeps its subscription at Forward State 0', async () => {
     vi.useFakeTimers();
     const { conn } = fakeConn();
