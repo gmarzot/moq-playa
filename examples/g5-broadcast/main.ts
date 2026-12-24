@@ -1991,6 +1991,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         session.handleSubscribe(requestId, new TextDecoder().decode(trackName), parameters, ns);
       };
       conn.onSubscribeClosed = (requestId) => {
+        requests.cancelled('incoming', BigInt(requestId));
         sessionTrack?.onSubscribeClosed(requestId);
         session.handleSubscribeClosed(requestId);
       };
@@ -2117,6 +2118,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
             tally?.sent('publish-namespace', BigInt(rid));
             // Stopped while it was in flight: withdraw it and leave a newer broadcast's state alone.
             if (nsRetired) {
+              tally?.cancelled('outgoing', BigInt(rid));
               void nsConn.publishNamespaceDone(rid).catch(() => {});
               return;
             }
@@ -2135,6 +2137,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         if (retryRefusedNamespace === retryHere) retryRefusedNamespace = null;
         if (nsRetryTimer !== null) clearTimeout(nsRetryTimer);
         await session.endSubscriptions();
+        tally?.cancelled('outgoing', BigInt(liveNsRid));
         await Promise.race([
           nsConn.publishNamespaceDone(liveNsRid).catch(() => {}),
           new Promise<void>((resolve) => setTimeout(resolve, NS_WITHDRAW_MS)),

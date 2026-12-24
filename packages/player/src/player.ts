@@ -2244,7 +2244,7 @@ export class MoqtPlayer {
     clearTimeout(sw.noDataTimer);
     if (sw.newRequestId !== null && this.connection) {
       this.retireMediaSubscription(sw.newRequestId, this.connection);
-      void this.connection.unsubscribe(varint(sw.newRequestId)).catch(() => { /* gone */ });
+      void this.unsubscribeOn(this.connection, sw.newRequestId).catch(() => { /* gone */ });
     }
     // A liveness / TOO_FAR_BEHIND renewal of the old track was held back for
     // the switch; with the switch gone, bring the old track back if it lapsed.
@@ -2282,7 +2282,7 @@ export class MoqtPlayer {
     for (const [requestId, sub] of [...this.activeSubscriptions.entries()]) {
       if (sub.mediaType !== 'audio' || sub.trackName !== sw.oldTrackName || sub.trackName === sw.newTrackName) continue;
       this.retireMediaSubscription(requestId, this.connection);
-      void this.connection.unsubscribe(varint(requestId)).catch(() => { /* gone */ });
+      void this.unsubscribeOn(this.connection, requestId).catch(() => { /* gone */ });
     }
   }
 
@@ -3202,7 +3202,7 @@ export class MoqtPlayer {
       if (initReqId !== undefined) {
         this.initTrackRequestIds.delete(initTrackName);
         if (this.connection) this.retireMediaSubscription(initReqId, this.connection);
-        this.connection?.unsubscribe(varint(initReqId)).catch(() => {});
+        if (this.connection) this.unsubscribeOn(this.connection, initReqId).catch(() => {});
       }
       failInitTrack(new Error(`init track "${initTrackName}" delivered nothing within ${SWITCH_NO_DATA_TIMEOUT_MS} ms`));
     }, SWITCH_NO_DATA_TIMEOUT_MS);
@@ -3751,7 +3751,7 @@ export class MoqtPlayer {
     this.stopRecoveringTrack('video', sw.oldTrackName);
     if (!this.connection || !this.subscriptionManager) return;
     this.retireMediaSubscription(sw.oldRequestId, this.connection);
-    void this.connection.unsubscribe(varint(sw.oldRequestId)).catch(() => { /* already gone */ });
+    void this.unsubscribeOn(this.connection, sw.oldRequestId).catch(() => { /* already gone */ });
   }
 
   /**
@@ -3839,7 +3839,7 @@ export class MoqtPlayer {
       this.retireMediaSubscription(sw.newRequestId, this.connection);
       // Async: a sync try/catch would let the rejection escape (the relay may
       // already have dropped a refused or ended subscription).
-      void this.connection.unsubscribe(varint(sw.newRequestId)).catch(() => { /* gone */ });
+      void this.unsubscribeOn(this.connection, sw.newRequestId).catch(() => { /* gone */ });
     }
     this.cmafSwitchStagingBuffer = [];
     this.switchStagingBuffer = [];
@@ -4384,7 +4384,7 @@ export class MoqtPlayer {
       if (initReqId !== undefined) {
         this.initTrackRequestIds.delete(trackName);
         if (this.connection) this.retireMediaSubscription(initReqId, this.connection);
-        this.connection?.unsubscribe(varint(initReqId)).catch(() => {});
+        if (this.connection) this.unsubscribeOn(this.connection, initReqId).catch(() => {});
       }
 
       // Already initialized → this delivery is cache-warming for a future
@@ -4591,7 +4591,7 @@ export class MoqtPlayer {
               this.counted(conn, 'subscribe', this.enc.encode(track.name), { ...knownTrackOptions, onRequestId: (id: bigint) => { knownRegisteredId = id; registerKnownSub(id); } } as never),
             );
             if (this._destroyed || this.isTerminalState() || this.connection !== conn) {
-              if (knownRegisteredId === null) void conn.unsubscribe(varint(BigInt(reqId))).catch(() => { /* best effort */ });
+              if (knownRegisteredId === null) void this.unsubscribeOn(conn, BigInt(reqId)).catch(() => { /* best effort */ });
               return;
             }
             registerKnownSub(BigInt(reqId));
@@ -4665,7 +4665,7 @@ export class MoqtPlayer {
       throw err;
     }
     if (!live()) {
-      if (allocatedId === null) void conn.unsubscribe(varint(BigInt(reqId))).catch(() => { /* best effort */ });
+      if (allocatedId === null) void this.unsubscribeOn(conn, BigInt(reqId)).catch(() => { /* best effort */ });
       return;
     }
     // A response can precede send completion. Only callback-less adapters
@@ -5645,7 +5645,7 @@ export class MoqtPlayer {
     this.bridge = null;
     for (const t of b.media.tracks) {
       this.subscriptionManager?.unregisterTrack(t.routeAlias);
-      void b.conn.unsubscribe(varint(t.requestId)).catch(() => { /* already gone */ });
+      void this.unsubscribeOn(b.conn, t.requestId).catch(() => { /* already gone */ });
     }
     this.log.info('Draining session retired');
     void this.retireMigratedSession(b.conn);
@@ -5886,7 +5886,7 @@ export class MoqtPlayer {
     // (fetchCancel would target the NEW connection). Best-effort cancel on
     // the captured old connection and reject loudly.
     if (!this.subscriptionManager || this.connection !== connAtCall) {
-      try { await connAtCall.fetchCancel(reqId); } catch { /* old session gone */ }
+      try { await this.fetchCancelOn(connAtCall, reqId); } catch { /* old session gone */ }
       throw new Error('fetch() aborted: player destroyed or session migrated while the FETCH was in flight');
     }
     registerPublicFetch(reqIdBigInt);
@@ -5987,7 +5987,7 @@ export class MoqtPlayer {
   async fetchCancel(requestId: bigint): Promise<void> {
     if (!this.connection) throw new Error('Player not loaded');
     this.quarantineFetchRequest(BigInt(requestId));
-    await this.connection.fetchCancel(varint(requestId));
+    await this.fetchCancelOn(this.connection, requestId);
   }
 
   /**
@@ -6070,7 +6070,7 @@ export class MoqtPlayer {
           if (!pending) return; // already resolved between expiration and fire
           this.cleanupCatalogFetch(id);
           // Best-effort cancel — server may have already finished.
-          this.connection?.fetchCancel(varint(id)).catch(() => { /* ignore */ });
+          if (this.connection) this.fetchCancelOn(this.connection, id).catch(() => { /* ignore */ });
           pending.reject(new Error(`fetchCatalog timed out after ${timeoutMs}ms`));
         }, timeoutMs);
         this.pendingCatalogFetches.set(id, {
@@ -6397,7 +6397,7 @@ export class MoqtPlayer {
             // Cancellation settles like a response: the dead request stops
             // owning parked data and stops enabling parking.
             this.settleParkedOwnership(oldReqId, null, conn);
-            await conn.unsubscribe(varint(oldReqId)).catch(() => { /* best effort */ });
+            await this.unsubscribeOn(conn, oldReqId).catch(() => { /* best effort */ });
           }
           if (!live()) return;
           // Distinguishes a genuinely callback-less adapter from one whose
@@ -6676,6 +6676,18 @@ export class MoqtPlayer {
     let tally = this.sessionRequests.get(conn);
     if (!tally) this.sessionRequests.set(conn, tally = new RequestTally());
     return tally;
+  }
+
+  /** UNSUBSCRIBE on `conn`; a SUBSCRIBE not yet answered counts as cancelled. */
+  private unsubscribeOn(conn: MoqtConnection, requestId: bigint): Promise<void> {
+    this.requestsFor(conn).cancelled('outgoing', BigInt(requestId));
+    return conn.unsubscribe(varint(requestId));
+  }
+
+  /** FETCH_CANCEL on `conn`; a FETCH not yet answered counts as cancelled. */
+  private fetchCancelOn(conn: MoqtConnection, requestId: bigint): Promise<void> {
+    this.requestsFor(conn).cancelled('outgoing', BigInt(requestId));
+    return conn.fetchCancel(varint(requestId));
   }
 
   private factsFor(conn: MoqtConnection): { setupTimeMs?: number; startedAt?: number; goaways: number } {
@@ -7110,7 +7122,7 @@ export class MoqtPlayer {
     if (this.catalogFillRequests.delete(reqId)) {
       void conn.cancelFill(reqId).catch(() => { /* gone */ });
     } else {
-      void conn.fetchCancel(varint(reqId)).catch(() => { /* gone */ });
+      void this.fetchCancelOn(conn, reqId).catch(() => { /* gone */ });
     }
     this.quarantineFetchRequest(reqId);
     for (const [sid, entry] of this.bootstrapFetchStreams) {
@@ -7415,7 +7427,7 @@ export class MoqtPlayer {
         const r = this.catalogRecovery;
         if (!ownedAsCandidate() || !r) {
           if (allocatedId === null && !ownedAsMain()) {
-            void conn.unsubscribe(varint(BigInt(reqId))).catch(() => { /* best effort */ });
+            void this.unsubscribeOn(conn, BigInt(reqId)).catch(() => { /* best effort */ });
           }
           return;
         }
@@ -7460,7 +7472,7 @@ export class MoqtPlayer {
       for (const sid of recovery.fetchStreams.keys()) this.droppedFetchStreams.add(sid);
     }
     if (recovery.reqId !== null) {
-      void recovery.conn.unsubscribe(varint(recovery.reqId)).catch(() => { /* best effort */ });
+      void this.unsubscribeOn(recovery.conn, recovery.reqId).catch(() => { /* best effort */ });
     }
     return true;
   }
@@ -7692,7 +7704,7 @@ export class MoqtPlayer {
     }
     if (terminatingReqId !== null) {
       this.settleParkedOwnership(terminatingReqId, null, conn);
-      void conn.unsubscribe(varint(terminatingReqId)).catch(() => { /* best effort */ });
+      void this.unsubscribeOn(conn, terminatingReqId).catch(() => { /* best effort */ });
     }
     if (fatalReason !== null) {
       this.failCatalogPlayback(createPlayerError(
@@ -7731,7 +7743,7 @@ export class MoqtPlayer {
       attempt(() => this.terminateCatalogRetrieval(conn, requestId, null));
       for (const id of new Set([...this.activeSubscriptions.keys(), ...this.pendingMediaSubs.keys()])) {
         attempt(() => this.retireMediaSubscription(id, conn));
-        attempt(() => { void conn.unsubscribe(varint(id)).catch(() => { /* best effort */ }); });
+        attempt(() => { void this.unsubscribeOn(conn, id).catch(() => { /* best effort */ }); });
       }
     }
     attempt(() => this.mediaSource?.setPlaybackIntent?.(false));
@@ -7819,7 +7831,7 @@ export class MoqtPlayer {
     const pending = this.pendingCatalogFetches.get(reqId);
     if (!pending) return;
     this.cleanupCatalogFetch(reqId);
-    if (pending.cancelOnSettle) this.connection?.fetchCancel(varint(reqId)).catch(() => { /* already done */ });
+    if (pending.cancelOnSettle && this.connection) this.fetchCancelOn(this.connection, reqId).catch(() => { /* already done */ });
     if (result.ok) pending.resolve(result.state);
     else pending.reject(result.error);
   }
@@ -8599,11 +8611,11 @@ export class MoqtPlayer {
         // Externally owned: explicitly unsubscribe player's tracks, then detach.
         // Don't close — the caller owns the adapter's lifecycle.
         for (const [requestId] of this.activeSubscriptions) {
-          try { await this.connection.unsubscribe(varint(requestId)); } catch { /* ignore */ }
+          try { await this.unsubscribeOn(this.connection, requestId); } catch { /* ignore */ }
         }
         // Catalog subscription tracked separately
         if (this.catalogRequestId !== null) {
-          try { await this.connection.unsubscribe(varint(this.catalogRequestId)); } catch { /* ignore */ }
+          try { await this.unsubscribeOn(this.connection, this.catalogRequestId); } catch { /* ignore */ }
         }
         this.detachConnectionCallbacks(this.connection);
       }
@@ -9773,7 +9785,7 @@ export class MoqtPlayer {
     if (!this.config.createConnection) {
       // The application replaces the session; it does not overlap the two.
       for (const [requestId] of this.activeSubscriptions) {
-        this.connection?.unsubscribe(varint(requestId));
+        if (this.connection) this.unsubscribeOn(this.connection, requestId);
       }
       this.activeSubscriptions.clear();
       this.emitter.emit('session_goaway', { type: 'session_goaway', newSessionUri });
@@ -11534,7 +11546,7 @@ export class MoqtPlayer {
           this.counted(conn, 'subscribe', nameBytes, { ...mediaOptions, onRequestId: (id: bigint) => { registeredId = id; registerMediaSub(id); } } as never));
         reqIdBigInt = BigInt(reqId);
         if (!live()) {
-          if (registeredId === null) void conn.unsubscribe(varint(reqIdBigInt)).catch(() => { /* best effort */ });
+          if (registeredId === null) void this.unsubscribeOn(conn, reqIdBigInt).catch(() => { /* best effort */ });
           return;
         }
         registerMediaSub(reqIdBigInt);
@@ -11774,7 +11786,7 @@ export class MoqtPlayer {
       const reqId = await conn.subscribe(nsBytes, nameBytes,
         this.counted(conn, 'subscribe', nameBytes, { ...((options as object | undefined) ?? {}), onRequestId: (id: bigint) => register(BigInt(id)) } as never));
       if (!live()) {
-        if (registered === null) void conn.unsubscribe(varint(BigInt(reqId))).catch(() => { /* best effort */ });
+        if (registered === null) void this.unsubscribeOn(conn, BigInt(reqId)).catch(() => { /* best effort */ });
         throw new Error('Auxiliary subscription retired during emission');
       }
       register(BigInt(reqId));
@@ -12609,7 +12621,7 @@ export class MoqtPlayer {
       this.retireMediaSubscription(requestId, this.connection);
       // Async — a sync try/catch would let the rejection escape. Best-effort:
       // the request stream may have died with the delivery path.
-      void this.connection.unsubscribe(varint(requestId)).catch(() => { /* gone */ });
+      void this.unsubscribeOn(this.connection, requestId).catch(() => { /* gone */ });
     }
     this.replaceSubscription(track.trackName, 'liveness',
       () => this.scheduleResubscribe(track.trackName, 'liveness'));
@@ -12941,7 +12953,7 @@ export class MoqtPlayer {
     if (matchedRequestId !== undefined) {
       // §2.4.2 MUST: UNSUBSCRIBE
       if (this.connection) this.retireMediaSubscription(matchedRequestId, this.connection);
-      this.connection?.unsubscribe(varint(matchedRequestId));
+      if (this.connection) this.unsubscribeOn(this.connection, matchedRequestId);
 
       // §2.4.2 SHOULD: deliver error to application
       this.emitter.emit('track_unsubscribed', {

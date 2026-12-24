@@ -21,6 +21,7 @@ interface RequestCounts {
   count: number;
   succeeded: number;
   failed: number;
+  cancelled: number;
   /** Start times (ms) of requests not yet answered, by request ID. */
   readonly pending: Map<bigint, number>;
   /** Start times (ms) of requests sent before their ID was known. */
@@ -35,6 +36,9 @@ export class RequestTally {
   /** Responses to IDs not yet known while some request was sent without its ID, at most EARLY_MAX. */
   private readonly early = new Map<bigint, { atMs: number; errorCode: bigint | undefined }>();
   private static readonly EARLY_MAX = 16;
+  /** Cancelled requests as `<direction>:<id>`, at most WITHDRAWN_MAX; a late answer to one is not counted. */
+  private readonly withdrawn = new Set<string>();
+  private static readonly WITHDRAWN_MAX = 64;
 
   constructor(private readonly nowMs: () => number = () => performance.now()) {}
 
@@ -63,8 +67,9 @@ export class RequestTally {
     c[result]++;
   }
 
-  /** A response to an outgoing request of any kind, by its ID; false when no such request is pending. */
+  /** A response to an outgoing request of any kind, by its ID; false when the ID is neither pending nor recently cancelled. */
   responseTo(requestId: bigint, errorCode?: bigint): boolean {
+    if (this.withdrawn.delete(`outgoing:${requestId}`)) return true;
     for (const c of this.byKey.values()) {
       if (c.direction === 'outgoing' && c.pending.has(requestId)) {
         this.close(c.kind, 'outgoing', requestId, errorCode);
@@ -74,6 +79,21 @@ export class RequestTally {
     if ([...this.byKey.values()].some((c) => c.unnamed.length > 0)) {
       this.early.set(requestId, { atMs: this.nowMs(), errorCode });
       if (this.early.size > RequestTally.EARLY_MAX) this.early.delete(this.early.keys().next().value as bigint);
+    }
+    return false;
+  }
+
+  /**
+   * The sender withdrew request `requestId` of any kind before its answer: this endpoint for `outgoing`, the peer for
+   * `incoming`. False when no such request awaits its answer.
+   */
+  cancelled(direction: RequestDirection, requestId: bigint): boolean {
+    for (const c of this.byKey.values()) {
+      if (c.direction !== direction || !c.pending.delete(requestId)) continue;
+      c.cancelled++;
+      this.withdrawn.add(`${direction}:${requestId}`);
+      if (this.withdrawn.size > RequestTally.WITHDRAWN_MAX) this.withdrawn.delete(this.withdrawn.values().next().value as string);
+      return true;
     }
     return false;
   }
@@ -102,6 +122,7 @@ export class RequestTally {
       count: c.count,
       succeeded: c.succeeded,
       failed: c.failed,
+      cancelled: c.cancelled,
       active: c.pending.size + c.unnamed.length,
       responseTime: c.times.snapshot(),
       errorCodes: c.errorCodes.size > 0 ? [...c.errorCodes].sort(([a], [b]) => a - b) : undefined,
@@ -113,7 +134,7 @@ export class RequestTally {
     let c = this.byKey.get(key);
     if (!c) {
       c = {
-        kind, direction, count: 0, succeeded: 0, failed: 0, pending: new Map(), unnamed: [],
+        kind, direction, count: 0, succeeded: 0, failed: 0, cancelled: 0, pending: new Map(), unnamed: [],
         times: new Histogram(RESPONSE_TIME_BOUNDS), errorCodes: new Map(),
       };
       this.byKey.set(key, c);
@@ -131,6 +152,7 @@ export class RequestTally {
   private close(
     kind: RequestKind, direction: RequestDirection, requestId: bigint, errorCode: bigint | undefined, atMs = this.nowMs(),
   ): void {
+    if (this.withdrawn.delete(`${direction}:${requestId}`)) return;
     const c = this.counts(kind, direction);
     let startMs = c.pending.get(requestId);
     if (startMs !== undefined) c.pending.delete(requestId);
