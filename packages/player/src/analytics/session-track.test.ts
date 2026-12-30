@@ -413,6 +413,73 @@ describe('SessionAnalytics', () => {
     await track.stop();
   });
 
+  const endAll = (sets: readonly { type: string; id: string; timestamp: number }[]) => sets.map((s) => ({ ...s, ended: true }));
+
+  it('finish sends one final report on the published track, sequence going on, then PUBLISH_DONE and nothing after', async () => {
+    vi.useFakeTimers();
+    const { conn, deliver } = fakeConn();
+    const track = new SessionAnalytics(conn, {
+      collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 4n,
+    });
+    await track.readServerTrack();
+    deliver({ sets: [], reportRequest: { metricSets: ['session'], reportInterval: 1000 } });
+    await vi.advanceTimersByTimeAsync(0);
+    track.onControlMessage(publishOk);
+    await vi.advanceTimersByTimeAsync(1000);
+    const before = sentReports(conn).length;
+    await track.finish(endAll);
+    await track.finish(endAll);
+    await vi.advanceTimersByTimeAsync(5000);
+    const reports = sentReports(conn);
+    expect(reports).toHaveLength(before + 1);
+    expect(reports.at(-1).sequence).toBe(before);
+    expect(reports.at(-1).sets).toEqual([expect.objectContaining({ id: 'session:1', ended: true })]);
+    const lastSend = conn.sendObject.mock.invocationCallOrder.at(-1)!;
+    expect(conn.publishDone.mock.invocationCallOrder[0]).toBeGreaterThan(lastSend);
+    expect(conn.publishDone).toHaveBeenCalledOnce();
+    deliver({ sets: [], reportRequest: { metricSets: ['session', 'transport'] } });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(conn.publish).toHaveBeenCalledOnce();
+  });
+
+  it('finish lets a report being made go first without sending it, and collects the final at once', async () => {
+    const { conn } = fakeConn();
+    let release = (): void => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    let calls = 0;
+    const track = new SessionAnalytics(conn, {
+      collect: async (now) => {
+        if (calls++ === 0) await gate;
+        return [{ type: 'session', id: 'session:1', timestamp: now }];
+      },
+      nextAlias: () => 1n,
+    });
+    track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
+    await Promise.resolve();
+    await Promise.resolve();
+    const tick = track.tick();
+    const finished = track.finish(endAll);
+    expect(calls).toBe(2);
+    release();
+    expect(await tick).toBe(false);
+    await finished;
+    const reports = sentReports(conn);
+    expect(reports).toHaveLength(1);
+    expect(reports[0].sets[0]).toMatchObject({ ended: true });
+    expect(conn.publishDone).toHaveBeenCalledWith(3n, expect.anything(), 'analytics stopped');
+  });
+
+  it('finish without a track that carries sets only ends: no report, and no SUBSCRIBE served after', async () => {
+    const { conn } = fakeConn();
+    const collect = vi.fn(() => []);
+    const track = new SessionAnalytics(conn, { collect, nextAlias: () => 1n });
+    await track.readServerTrack();
+    await track.finish(endAll);
+    expect(collect).not.toHaveBeenCalled();
+    expect(conn.sendObject).not.toHaveBeenCalled();
+    expect(track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'))).toBe(false);
+  });
+
   it('holds reports while the server keeps its subscription at Forward State 0', async () => {
     vi.useFakeTimers();
     const { conn } = fakeConn();

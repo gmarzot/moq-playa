@@ -3,14 +3,16 @@
  * broadcaster's reports and serves its own; other SUBSCRIBEs still reach the broadcast.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { connectedPair } from '../../packages/webtransport/src/testkit/pair.js';
-import { EnvironmentMonitor, RequestTally } from '@openmoq/player';
+import { EnvironmentMonitor, RequestTally, endedSets } from '@openmoq/player';
 import type { MetricReport, SessionAnalytics } from '@openmoq/player';
 import type { MoqtConnection } from '@openmoq/webtransport';
 import type { MoqtObject } from '@openmoq/transport';
-import { ANALYTICS_TRACK_ALIAS } from './analytics.js';
-import { admitSessionTrack, answerSessionTrackSubscribe, newSessionTrack, readRelaySessionTrack } from './session-track.js';
+import { ANALYTICS_TRACK_ALIAS, BroadcastMetrics } from './analytics.js';
+import {
+  FINAL_REPORT_MS, admitSessionTrack, answerSessionTrackSubscribe, newSessionTrack, readRelaySessionTrack, withinFinalWait,
+} from './session-track.js';
 
 type Report = MetricReport & { readonly reportRequest?: unknown };
 const te = new TextEncoder();
@@ -101,6 +103,43 @@ describe.each([18, 22] as const)('broadcaster .session/analytics over the d%i lo
     }
   }, 15_000);
 
+  it('before the session closes, sends one final report: the session closed, every set ended but environment', async () => {
+    const pair = await connectedPair(draft);
+    const conn = pair.client as unknown as MoqtConnection;
+    const relay = pair.server as unknown as MoqtConnection;
+    admitSessionTrack(conn);
+    const metrics = new BroadcastMetrics(1);
+    const track = newSessionTrack(conn, {
+      reporterId: 'bc-1', reporter: {}, log: () => {},
+      collect: (now) => [
+        ...metrics.sets({
+          now, draftVersion: draft, namespace: 'live/bc', transport: null, counters: null,
+          video: { codec: 'avc1.42001f', width: 1280, height: 720 }, encodeMsTotal: null,
+        }),
+        { type: 'environment', id: 'environment:1', timestamp: now },
+      ],
+    }) as SessionAnalytics;
+    conn.onSubscribe = (requestId, ns, trackName) => { answerSessionTrackSubscribe(track, new RequestTally(), requestId, ns, trackName); };
+    conn.onMessage = (msg) => { track.onControlMessage(msg); };
+    try {
+      const reports: Report[] = [];
+      await relay.subscribeTrack([te.encode('.session')], te.encode('analytics'), {
+        onObject: (obj) => { if (obj.kind === 'data') reports.push(JSON.parse(td.decode(obj.payload)) as Report); },
+      });
+      await waitFor(() => reports.length >= 1, 4000);
+      await withinFinalWait(track.finish((sets) => endedSets(sets, metrics.finalSets(Date.now()))));
+      await waitFor(() => reports.at(-1)!.sets.some((s) => s['ended'] === true), 2000);
+      const final = reports.at(-1)!;
+      expect(final.sets.find((s) => s.type === 'session')).toMatchObject({ state: 'closed', ended: true });
+      expect(final.sets.filter((s) => s['ended'] === true).length).toBe(final.sets.length - (final.sets.some((s) => s.type === 'environment') ? 1 : 0));
+      expect(reports.filter((r) => r.sets.some((s) => s['ended'] === true))).toHaveLength(1);
+    } finally {
+      await track.stop();
+      await conn.close();
+      await relay.close();
+    }
+  }, 15_000);
+
   it('adds the environment set only while the relay\'s request asks for it', async () => {
     const pair = await connectedPair(draft);
     const conn = pair.client as unknown as MoqtConnection;
@@ -152,4 +191,21 @@ describe.each([18, 22] as const)('broadcaster .session/analytics over the d%i lo
       await relay.close();
     }
   }, 15_000);
+});
+
+describe('withinFinalWait', () => {
+  it('settles with its promise, or after FINAL_REPORT_MS, and never rejects', async () => {
+    vi.useFakeTimers();
+    try {
+      let done = false;
+      void withinFinalWait(new Promise(() => {})).then(() => { done = true; });
+      await vi.advanceTimersByTimeAsync(FINAL_REPORT_MS - 1);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(done).toBe(true);
+      await expect(withinFinalWait(Promise.reject(new Error('gone')))).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

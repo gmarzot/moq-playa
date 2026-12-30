@@ -119,6 +119,8 @@ async function waitFor(cond: () => boolean, ms: number): Promise<void> {
   while (!cond() && Date.now() < end) await sleep(20);
 }
 
+const endedSession = (r: MetricReport): boolean => r.sets.some((s) => s.id === 'session:1' && s['ended'] === true);
+
 /** The relay subscribes to the player's `.session/analytics`, collecting its reports. */
 async function readPlayerTrack(server: MoqtConnection) {
   const reports: MetricReport[] = [];
@@ -286,6 +288,20 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
     expect((player as any).sessionTracks.size).toBe(0);
   });
 
+  it('on destroy, sends one final report with every set ended before the session closes', async () => {
+    const { player, relay } = await start(draft);
+    const { reports } = await readPlayerTrack(relay.server);
+    await waitFor(() => reports.length >= 1, 2500);
+    await player.destroy();
+    await waitFor(() => reports.some(endedSession), 1000);
+    const finals = reports.filter(endedSession);
+    expect(finals).toHaveLength(1);
+    expect(reports.at(-1)).toBe(finals[0]);
+    expect(finals[0]!.sets.find((s) => s.id === 'session:1')).toMatchObject({ state: 'closed' });
+    expect(finals[0]!.sets.filter((s) => s.type !== 'playback' && s.type !== 'environment')
+      .every((s) => s['ended'] === true)).toBe(true);
+  });
+
   it('refuses the relay\'s SUBSCRIBE when analytics is off, and any other track', async () => {
     const off = await start(draft, { extra: { analytics: false } });
     await expect(readPlayerTrack(off.relay.server)).rejects.toThrow(/Subscribe failed/);
@@ -336,6 +352,10 @@ describe('player session analytics across a migration (d18)', () => {
     await player.migrate(new Connection(18) as unknown as MoqtConnection);
     const second = await readPlayerTrack(relays[1]!.relay.server);
     await waitFor(() => second.reports.length >= 1, 3500);
+    // The old session's final report goes on its own track, not the new session's.
+    await waitFor(() => first.reports.some(endedSession), 3000);
+    expect(first.reports.filter(endedSession)).toHaveLength(1);
+    expect(first.reports.at(-1)!.sets.find((s) => s.id === 'session:1')).toMatchObject({ state: 'closed', ended: true });
     const n = first.reports.length;
     await sleep(2200);
     expect(first.reports.length).toBe(n);
@@ -344,6 +364,7 @@ describe('player session analytics across a migration (d18)', () => {
     const sessionId = (r: MetricReport) => r.sets.find((s) => s.type === 'session')?.id;
     expect(new Set(first.reports.map(sessionId))).toEqual(new Set(['session:1']));
     expect(new Set(second.reports.map(sessionId))).toEqual(new Set(['session:2']));
+    expect(second.reports.flatMap((r) => r.sets).some((s) => s.id === 'session:1')).toBe(false);
     expect((player as any).sessionTracks.size).toBe(1);
     await player.destroy();
   }, 12_000);

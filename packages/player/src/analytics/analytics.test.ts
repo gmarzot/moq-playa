@@ -5,6 +5,7 @@ import {
   AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, CountsSince, analyticsNamespace, findAnalyticsRequest,
   metricSet, bitrateSince, sessionSet, transportSet, LostPackets, ANALYTICS_PUBLISHER_PRIORITY, encodeReportJson,
   collectorTokens, sameHostCollector, tokenBytes, reporterInfo, framesPerSecondSince, inboundMediaSet, ArrivalJitter,
+  endedSets,
 } from './index.js';
 import type { AnalyticsPublishConnection, MetricReport } from './index.js';
 
@@ -478,6 +479,82 @@ describe('AnalyticsSession', () => {
     expect(seqs.sort()).toEqual([0, 1]);
     expect(sequence.next).toBe(2);
     for (const s of sessions) await s.stop();
+  });
+});
+
+describe('AnalyticsSession finish', () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const ended = (sets: readonly { type: string; id: string; timestamp: number }[]) => sets.map((s) => ({ ...s, ended: true }));
+
+  it('sends one final report, its sets ended, then PUBLISH_DONE, and nothing after', async () => {
+    vi.useFakeTimers();
+    const conn = fakeConnection();
+    const session = new AnalyticsSession(conn, findAnalyticsRequest([entry])!, {
+      trackAlias: 3n, collect: (t) => [metricSet('playback', 'playback:1', t, {})],
+    });
+    await session.start();
+    session.onControlMessage(ok(7n));
+    await vi.advanceTimersByTimeAsync(1000);
+    await session.finish(ended);
+    await session.finish(ended);
+    await vi.advanceTimersByTimeAsync(5000);
+    const ops = conn.calls.map((c) => c.op).filter((op) => op === 'sendObject' || op === 'publishDone');
+    expect(ops).toEqual(['sendObject', 'sendObject', 'publishDone']);
+    const reports = conn.calls.filter((c) => c.op === 'sendObject').map((c) => decode(c.args[2]));
+    expect(reports.map((r) => r.sequence)).toEqual([0, 1]);
+    expect(reports[1]!.sets).toEqual([expect.objectContaining({ id: 'playback:1', ended: true })]);
+  });
+
+  it('lets a report being made go first, without a second one, and collects the final at once', async () => {
+    const conn = fakeConnection();
+    let release = (): void => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    let calls = 0;
+    const session = new AnalyticsSession(conn, findAnalyticsRequest([entry])!, {
+      trackAlias: 3n,
+      collect: async (t) => {
+        if (calls++ === 0) await gate;
+        return [metricSet('playback', 'playback:1', t, {})];
+      },
+    });
+    await session.start();
+    session.onControlMessage(ok(7n));
+    const tick = session.tick();
+    const finished = session.finish(ended);
+    expect(calls).toBe(2);
+    release();
+    expect(await tick).toBe(false);
+    await finished;
+    const reports = conn.calls.filter((c) => c.op === 'sendObject').map((c) => decode(c.args[2]));
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.sets[0]).toMatchObject({ ended: true });
+  });
+
+  it('only ends a track the peer has not accepted', async () => {
+    const conn = fakeConnection();
+    const collect = vi.fn(() => []);
+    const session = new AnalyticsSession(conn, findAnalyticsRequest([entry])!, { trackAlias: 3n, collect });
+    await session.start();
+    await session.finish(ended);
+    expect(collect).not.toHaveBeenCalled();
+    expect(conn.calls.filter((c) => c.op === 'sendObject')).toHaveLength(0);
+  });
+});
+
+describe('endedSets', () => {
+  it('ends each set but the run\'s playback and environment, and puts final sets in place of their IDs', () => {
+    const t = 1_000;
+    const sets = endedSets([
+      metricSet('session', 'session:1', t, { state: 'established' }),
+      metricSet('transport', 'transport:1', t, { bytesSent: 5 }),
+      metricSet('playback', 'playback:1', t, {}),
+      metricSet('environment', 'environment:1', t, {}),
+      { ...metricSet('subscription', 'subscription:1:2', t, {}), ended: true },
+    ], [{ ...metricSet('session', 'session:1', t, { state: 'closed' }), ended: true }]);
+    expect(sets.map((s) => [s.id, s['ended'] ?? false, s['state']])).toEqual([
+      ['transport:1', true, undefined], ['playback:1', false, undefined], ['environment:1', false, undefined],
+      ['subscription:1:2', true, undefined], ['session:1', true, 'closed'],
+    ]);
   });
 });
 
