@@ -1681,6 +1681,8 @@ async function main(): Promise<void> {
   let traceVideoInit: { timescale: number; trex?: TrexDefaults } | null = null;
   let tracePrev: { start: bigint; end: bigint; group: bigint; track: string } | null = null;
   let traceMaxEnd: bigint | null = null;
+  /** When playback last resumed from a pause; arrivals before it measure no gap. */
+  let lastResumeMs = -Infinity;
   /** The last video group starting 5 s or more past the previous fragment, and when it arrived. */
   let traceTimelineJump: { group: bigint; atMs: number } | null = null;
   let traceWindowMs = 0;
@@ -1778,7 +1780,7 @@ async function main(): Promise<void> {
     const kind = e.mediaType as 'video' | 'audio';
     const prevArrival = lastArrivalMs[kind];
     const throttled = document.hidden || nowMs - traceShownAtMs < 1000;
-    if (!throttled && prevArrival !== undefined && nowMs - prevArrival > 150) {
+    if (!throttled && prevArrival !== undefined && prevArrival >= lastResumeMs && nowMs - prevArrival > 150) {
       traceLog(`trace ${kind}: arrival gap ${Math.round(nowMs - prevArrival)}ms before group ${e.groupId}/${e.objectId}`);
     }
   };
@@ -2938,8 +2940,23 @@ async function main(): Promise<void> {
   phoneBar.addEventListener('change', labelSpeaker);
 
   playBtn.addEventListener('click', () => {
+    log(player.state === 'playing' ? 'Pause: play/pause button' : 'Play: play/pause button');
     if (player.state === 'playing') player.pause();
     else player.play();
+  });
+
+  // Paused time is neither an arrival gap, a timeline jump nor a frozen picture.
+  let pausedAtMs: number | null = null;
+  player.on('pause', () => { pausedAtMs = performance.now(); });
+  player.on('play', () => {
+    if (pausedAtMs === null) return;
+    const nowMs = performance.now();
+    log(`Resumed after ${((nowMs - pausedAtMs) / 1000).toFixed(1)} s paused`);
+    pausedAtMs = null;
+    lastResumeMs = nowMs;
+    tracePrev = null;
+    traceMaxEnd = null;
+    if (lastFrameShownMs !== null) lastFrameShownMs = frameRunSinceMs = nowMs;
   });
 
   let pausedByUser = false;
