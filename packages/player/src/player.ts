@@ -9735,6 +9735,11 @@ export class MoqtPlayer {
         ...(request.intervalMs !== undefined ? { intervalMs: request.intervalMs } : {}),
       }),
       onReporting: (intervalMs) => emit({ intervalMs }),
+      // Its response reaches noteResponse() before the track claims it.
+      onPublish: {
+        sent: () => this.requestsFor(conn).sent('publish'),
+        named: (requestId) => this.requestsFor(conn).named('publish', requestId),
+      },
     });
     this.sessionTracks.set(conn, { track, marks });
     return track;

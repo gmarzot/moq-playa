@@ -16,6 +16,8 @@ export interface BroadcastSessionTrackOptions {
   readonly log: (line: string) => void;
   /** Reporting to the relay started or changed interval (ms), or ended (null). */
   readonly onReporting?: (intervalMs: number | null) => void;
+  /** The session's requests, which count the broadcaster's PUBLISH of its track. */
+  readonly requests?: RequestTally;
 }
 
 /** Longest wait for a session's final reports before it closes, ms. */
@@ -39,7 +41,7 @@ export function admitSessionTrack(conn: { serveSessionTrack(trackName: string): 
 export function newSessionTrack(conn: SessionTrackConnection, opts: BroadcastSessionTrackOptions): SessionAnalytics | null {
   if (!isRequestStreamDraft(conn.draftVersion)) return null;
   let alias = ANALYTICS_TRACK_ALIAS;
-  const { log } = opts;
+  const { log, requests } = opts;
   return new SessionAnalytics(conn, {
     nextAlias: () => ++alias,
     reporterId: opts.reporterId,
@@ -53,6 +55,12 @@ export function newSessionTrack(conn: SessionTrackConnection, opts: BroadcastSes
       log(ms === null ? 'Analytics: reports on this session stopped' : `Analytics: reports on this session every ${ms / 1000} s`);
       opts.onReporting?.(ms);
     },
+    ...(requests ? {
+      onPublish: {
+        sent: () => requests.sent('publish'),
+        answered: (requestId: bigint, errorCode?: bigint) => requests.responded('publish', requestId, errorCode),
+      },
+    } : {}),
   });
 }
 
