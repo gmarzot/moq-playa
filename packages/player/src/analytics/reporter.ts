@@ -89,7 +89,7 @@ export class AnalyticsSession {
   tick(): Promise<boolean> {
     if (this.finishing) return Promise.resolve(false);
     const run = this.report(this.now());
-    this.inFlight = Promise.all([this.inFlight, run.catch(() => false)]);
+    this.inFlight = Promise.all([this.inFlight, run.catch(() => false)]).then(() => {});
     return run;
   }
 

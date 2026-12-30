@@ -6843,12 +6843,13 @@ export class MoqtPlayer {
       finals.push(entry.track.finish((sets) => endedSets(sets, ended)));
     }
     const analytics = this.analytics;
+    let collector: MoqtConnection | null = null;
     if (last && analytics && this.analyticsConn === conn) {
-      const collector = this.analyticsCollector;
+      collector = this.analyticsCollector;
       this.analytics = null;
       this.analyticsConn = null;
       this.analyticsCollector = null;
-      finals.push(analytics.finish((sets) => endedSets(sets, ended)).finally(() => { void collector?.close(); }));
+      finals.push(analytics.finish((sets) => endedSets(sets, ended)));
     } else if (!last && ended.length > 0) {
       this.queueEnded(ended, true);
     }
@@ -6857,7 +6858,10 @@ export class MoqtPlayer {
     return Promise.race([
       Promise.all(finals).then(() => {}, () => {}),
       new Promise<void>((resolve) => { timer = setTimeout(resolve, MoqtPlayer.FINAL_REPORT_MS); }),
-    ]).finally(() => clearTimeout(timer));
+    ]).finally(() => {
+      clearTimeout(timer);
+      void collector?.close().catch(() => {});
+    });
   }
 
   /** The `session` set of `conn`, number `n`; with `end`, its final set. */
@@ -6947,18 +6951,23 @@ export class MoqtPlayer {
     const n = this.sessionNumber(conn);
     const sessionId = setLabel('session', n);
     const transportId = setLabel('transport', n);
-    // Read at `now`, before the wait for transport stats.
     const stats = this.stats;
-    const transport = await conn.getTransportStats();
-    // Without getStats() (Chrome), the streams and datagrams the connection counted itself.
-    const counts = conn.transportCounts;
-    const sets: MetricSet[] = [this.sessionSetFor(conn, n, now, transport || counts ? transportId : undefined)];
-    if (transport || counts) {
-      let lost = measures.lost.get(conn);
-      if (!lost) measures.lost.set(conn, lost = new LostPackets());
-      sets.push(transportSet(transportId, sessionId, now, transport, lost, counts));
-    }
-    if (conn !== this.connection) return sets;
+    // Awaited last, so the other figures are read at `now`, before a teardown can clear them.
+    const pendingTransport = conn.getTransportStats();
+    const sets: MetricSet[] = [];
+    const withTransport = async (): Promise<MetricSet[]> => {
+      const transport = await pendingTransport;
+      // Without getStats() (Chrome), the streams and datagrams the connection counted itself.
+      const counts = conn.transportCounts;
+      const head = [this.sessionSetFor(conn, n, now, transport || counts ? transportId : undefined)];
+      if (transport || counts) {
+        let lost = measures.lost.get(conn);
+        if (!lost) measures.lost.set(conn, lost = new LostPackets());
+        head.push(transportSet(transportId, sessionId, now, transport, lost, counts));
+      }
+      return [...head, ...sets];
+    };
+    if (conn !== this.connection) return withTransport();
     sets.push(...this.requestsFor(conn).sets(n, now));
     sets.push(...this.subscriptionRecords.sets(n, now, (name) => this.inboundTrackId(n, name)));
     sets.push(...(consumer === 'catalog' ? this.endedForCatalog : this.endedForSessionTrack).splice(0));
@@ -7036,7 +7045,7 @@ export class MoqtPlayer {
     if (environmentIntervalMs !== null && measures.environment) {
       sets.push(measures.environment.sample(setLabel('environment', 1), now));
     }
-    return sets;
+    return withTransport();
   }
 
   /** The host's live latency in seconds; undefined when unmeasured or when the hook throws. */
@@ -8545,6 +8554,8 @@ export class MoqtPlayer {
       txn.committed = true;
       txn.events.length = 0;
       this.detachConnectionCallbacks(txn.conn);
+      // A committed candidate is the current session: its final reports go first.
+      if (txn.conn === this.connection) await finals;
       try { await txn.conn.close(); } catch { /* candidate transport already gone */ }
     }
     this._stats.recordPlayStop();

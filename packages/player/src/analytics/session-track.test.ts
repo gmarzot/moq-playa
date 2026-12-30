@@ -469,6 +469,25 @@ describe('SessionAnalytics', () => {
     expect(conn.publishDone).toHaveBeenCalledWith(3n, expect.anything(), 'analytics stopped');
   });
 
+  it('finish drops a report that waits on its reporter info', async () => {
+    const { conn } = fakeConn();
+    let release = (): void => {};
+    const reporter = new Promise<Record<string, never>>((r) => { release = () => r({}); });
+    const track = new SessionAnalytics(conn, {
+      collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => 1n, reporter,
+    });
+    track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
+    await Promise.resolve();
+    await Promise.resolve();
+    const tick = track.tick();
+    await Promise.resolve();
+    const finished = track.finish(endAll);
+    release();
+    expect(await tick).toBe(false);
+    await finished;
+    expect(sentReports(conn).map((r) => r.sets[0].ended)).toEqual([true]);
+  });
+
   it('finish without a track that carries sets only ends: no report, and no SUBSCRIBE served after', async () => {
     const { conn } = fakeConn();
     const collect = vi.fn(() => []);

@@ -290,7 +290,7 @@ export class SessionAnalytics {
   tick(): Promise<boolean> {
     if (this.finishing) return Promise.resolve(false);
     const run = this.report(this.now());
-    this.inFlight = Promise.all([this.inFlight, run.catch(() => false)]);
+    this.inFlight = Promise.all([this.inFlight, run.catch(() => false)]).then(() => {});
     return run;
   }
 
@@ -333,12 +333,13 @@ export class SessionAnalytics {
       }
       sets = wanted ? sets.filter((s) => wanted.includes(s.type)) : sets.filter((s) => s.type !== 'environment');
     }
+    const info = await this.info;
     if (this.finishing && !final) return false;
     const withdrawing = this.ownRequest === null && this.withdrawPending;
     const request = this.ownRequest ? reportRequestMember(this.ownRequest) : withdrawing ? {} : undefined;
     const report: MetricReport = {
       version: ANALYTICS_REPORT_VERSION,
-      reporter: { id: this.reporterId, ...await this.info },
+      reporter: { id: this.reporterId, ...info },
       generatedAt: now,
       sequence: this.sequence,
       sets,

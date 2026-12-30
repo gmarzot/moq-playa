@@ -2030,7 +2030,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         sessionTrack?.finish((sets) => endedSets(sets, sessionTrackMetrics.finalSets(Date.now()))),
         ctx.cancelled ? analytics?.finish((sets) => endedSets(sets, catalogMetrics?.finalSets(Date.now()))) : analytics?.stop(),
       ]));
-      sessionTrack = newTrack ? ctx.adopt(newTrack, () => finishReports().finally(stopEnvironment)) : null;
+      sessionTrack = newTrack ? ctx.adopt(newTrack, (t) => finishReports().then(() => t.stop()).finally(stopEnvironment)) : null;
       conn.onClose = (error, reason) => {
         endReport?.({ errorCode: error, reason });
         endReport = null;
@@ -2102,7 +2102,11 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
             reporter: reporterInfo,
             log: analyticsLog(log),
             collect: async (now) => [...reporting.takeEnded(), ...metrics.sets(await sample(now))],
-          }), () => finishReports());
+          }), async (a) => {
+            await finishReports();
+            // One adopted after the session's finals began, a late collector's, still ends.
+            await a.stop();
+          });
           analytics = reporter;
           return reporter;
         };
