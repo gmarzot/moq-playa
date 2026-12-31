@@ -140,6 +140,45 @@ describe.each([18, 22] as const)('broadcaster .session/analytics over the d%i lo
     }
   }, 15_000);
 
+  it('counts its PUBLISH of the track, made on the relay\'s request, in the session\'s requests', async () => {
+    const pair = await connectedPair(draft);
+    const conn = pair.client as unknown as MoqtConnection;
+    const relay = pair.server as unknown as MoqtConnection;
+    const requests = new RequestTally();
+    admitSessionTrack(conn);
+    const track = newSessionTrack(conn, {
+      reporterId: 'bc-1', reporter: {}, log: () => {}, requests,
+      collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }],
+    }) as SessionAnalytics;
+    conn.onMessage = (msg) => { track.onControlMessage(msg); };
+    let relayAlias: bigint | null = null;
+    relay.serveSessionTrack('analytics');
+    relay.onSubscribe = (requestId) => { relayAlias = 77n; void relay.acceptSubscribe(requestId, relayAlias); };
+    const published: MoqtObject[] = [];
+    relay.onPublish = (publish) => {
+      publish.onObject = (obj) => { published.push(obj); };
+      void relay.acceptSubscribe(publish.requestId, publish.trackAlias);
+    };
+    try {
+      readRelaySessionTrack(track, requests);
+      await waitFor(() => relayAlias !== null, 2000);
+      const sid = await relay.openSubgroup(relayAlias!, 5n, 0n, { publisherPriority: 255, endOfGroup: true, firstObject: true });
+      await relay.sendObject(sid, 0n, te.encode(JSON.stringify({
+        version: 'draft-00', reporter: { id: 'relay-1', relay: true }, generatedAt: 5, sequence: 0,
+        reportRequest: { metricSets: ['session'], reportInterval: 500 }, sets: [],
+      })));
+      await relay.closeSubgroup(sid);
+      await waitFor(() => published.some((o) => o.kind === 'data'), 3000);
+      expect(requests.sets(1, 0).find((s) => s['kind'] === 'publish')).toMatchObject({
+        direction: 'outgoing', count: 1, succeeded: 1, active: 0,
+      });
+    } finally {
+      await track.stop();
+      await conn.close();
+      await relay.close();
+    }
+  }, 15_000);
+
   it('adds the environment set only while the relay\'s request asks for it', async () => {
     const pair = await connectedPair(draft);
     const conn = pair.client as unknown as MoqtConnection;

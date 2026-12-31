@@ -2004,7 +2004,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       /** The environment set's monitor: made when the relay first asks for the set, stopped with the session track. */
       let environment: EnvironmentMonitor | null = null;
       const newTrack = newSessionTrack(conn, {
-        reporterId: reporting.reporterId, reporter: reporterInfo, log,
+        reporterId: reporting.reporterId, reporter: reporterInfo, log, requests,
         collect: async (now, withEnvironment) => {
           // Made before the wait, so none is made once the track has stopped.
           if (withEnvironment) {

@@ -46,6 +46,8 @@ export interface AnalyticsTrackOptions {
   readonly oneStream?: boolean;
   /** Draft 22: the Subscriber Priority the PUBLISH sets, so the peer need not update it. */
   readonly subscriberPriority?: number;
+  /** The peer answered the PUBLISH: accepted, or refused with `errorCode`. */
+  readonly onAnswer?: (requestId: bigint, errorCode?: bigint) => void;
 }
 
 /** Longest wait for the open group's FIN before PUBLISH_DONE, ms. */
@@ -152,10 +154,12 @@ export class AnalyticsTrackPublisher {
         if (this._state === 'pending') {
           this._state = 'active';
           this.log?.info('Analytics: publishing %s', this.label());
+          this.opts.onAnswer?.(this.requestIdOf);
         }
         return true;
       case 'REQUEST_ERROR':
       case 'UNSUBSCRIBE':
+        if (msg.type === 'REQUEST_ERROR' && this._state === 'pending') this.opts.onAnswer?.(this.requestIdOf, BigInt(msg.errorCode));
         this._state = 'stopped';
         this.refusedOf = msg.type === 'REQUEST_ERROR';
         void this.closeGroup();

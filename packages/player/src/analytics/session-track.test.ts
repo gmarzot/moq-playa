@@ -23,8 +23,8 @@ function fakeConn(draftVersion: 16 | 18 | 22 = 18) {
     publish: vi.fn(async () => 0n),
     getSubscribeForwardState: vi.fn(() => true),
   };
-  const deliver = (report: unknown) => onObject?.({
-    kind: 'data', groupId: 1n, objectId: 0n, payload: te.encode(JSON.stringify(report)),
+  const deliver = (report: unknown, objectId = 0n) => onObject?.({
+    kind: 'data', groupId: 1n, objectId, payload: te.encode(JSON.stringify(report)),
   } as unknown as MoqtObject);
   return { conn: conn as typeof conn & SessionTrackConnection, deliver };
 }
@@ -51,7 +51,7 @@ describe('isSessionAnalyticsTrack', () => {
 });
 
 describe('SessionAnalytics', () => {
-  it('keeps the server\'s report: a complete one replaces the sets, a delta updates them by ID', async () => {
+  it('keeps the server\'s report: a complete sample replaces the sets, other reports update them by ID', async () => {
     const { conn, deliver } = fakeConn();
     const track = new SessionAnalytics(conn, { collect: () => [], nextAlias: () => 1n, now: () => 5_000 });
     expect(track.serverReport).toBeNull();
@@ -77,7 +77,18 @@ describe('SessionAnalytics', () => {
     expect(track.serverReport!.sets.find((s) => s.id === 'transport:1')).toMatchObject({ smoothedRtt: 0.02, bytesSent: 20, timestamp: 3_000 });
     expect(track.serverReport!.sets.map((s) => s.id)).toEqual(['session:1', 'transport:1']);
 
-    // A complete report replaces them all.
+    // A later object of the group without reportRequest may leave out unchanged sets: they stay.
+    deliver({ version: 'draft-00', reporter: { id: 'r', relay: true }, generatedAt: 5_000, sets: [
+      { type: 'transport', id: 'transport:1', timestamp: 5_000, bytesSent: 30 },
+    ] }, 3n);
+    expect(track.serverReport!.sets.map((s) => s.id)).toEqual(['session:1', 'transport:1']);
+    // One that carries reportRequest is a complete sample.
+    deliver({ version: 'draft-00', reporter: { id: 'r', relay: true }, generatedAt: 7_000, reportRequest: {}, sets: [
+      { type: 'transport', id: 'transport:1', timestamp: 7_000, bytesSent: 40 },
+    ] }, 4n);
+    expect(track.serverReport!.sets.map((s) => s.id)).toEqual(['transport:1']);
+
+    // So is the first report of a group.
     deliver({ version: 'draft-00', reporter: { id: 'r' }, generatedAt: 40_000, sets: [{ type: 'transport', id: 'transport:2', timestamp: 40_000 }] });
     expect(track.serverReport!.sets.map((s) => s.id)).toEqual(['transport:2']);
     expect(track.serverReport!.reporter).toEqual({ id: 'r' });
@@ -389,28 +400,103 @@ describe('SessionAnalytics', () => {
     expect(conn.closeSubgroup.mock.invocationCallOrder[0]).toBeLessThan(conn.publishDone.mock.invocationCallOrder[0]!);
   });
 
-  it('a served track that replaces a published one starts its own group', async () => {
+  it('keeps its PUBLISH when the server\'s SUBSCRIBE crosses it, and serves the SUBSCRIBE in its own group once the PUBLISH ends', async () => {
     vi.useFakeTimers();
-    const { conn } = fakeConn();
+    const { conn, deliver } = fakeConn();
     streamIds(conn);
     let alias = 3n;
     const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => ++alias });
-    track.setOwnRequest({ metricSets: ['transport'], intervalMs: 2000 });
-    await vi.advanceTimersByTimeAsync(2000);
+    await track.readServerTrack();
+    deliver({ sets: [], reportRequest: { metricSets: ['session'], reportInterval: 1000 } });
+    await vi.advanceTimersByTimeAsync(0);
     track.onControlMessage(publishOk);
     await vi.advanceTimersByTimeAsync(0);
     expect(conn.openSubgroup).toHaveBeenLastCalledWith(4n, expect.any(BigInt), 0n, expect.anything());
-    expect(conn.sendObject).toHaveBeenLastCalledWith(100n, 0n, expect.any(Uint8Array));
 
-    track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(conn.closeSubgroup).toHaveBeenCalledWith(100n);
-    expect(conn.publishDone).toHaveBeenCalledWith(0n, expect.anything(), 'analytics stopped');
-    await vi.advanceTimersByTimeAsync(4000);
+    // Crossed: the PUBLISH stays and carries the reports; the SUBSCRIBE is accepted, idle.
+    expect(track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'))).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(conn.acceptSubscribe).toHaveBeenCalledWith(3n, 5n);
+    expect(conn.publishDone).not.toHaveBeenCalled();
+    expect(conn.openSubgroup).toHaveBeenCalledOnce();
+    expect(conn.sendObject.mock.calls.every((c) => (c as unknown[])[0] === 100n)).toBe(true);
+    expect(track.onControlMessage({ type: 'REQUEST_UPDATE', requestId: 3n } as unknown as ControlMessage)).toBe(true);
+
+    // The server ends the PUBLISH instead: the SUBSCRIBE takes over, sequence going on.
+    const before = sentReports(conn).length;
+    track.onControlMessage({ type: 'UNSUBSCRIBE', requestId: 0n } as unknown as ControlMessage);
+    await vi.advanceTimersByTimeAsync(1000);
     expect(conn.openSubgroup).toHaveBeenCalledTimes(2);
     expect(conn.openSubgroup).toHaveBeenLastCalledWith(5n, expect.any(BigInt), 0n, expect.anything());
-    expect(conn.sendObject.mock.calls.slice(1).map((c) => (c as unknown[]).slice(0, 2))).toEqual([[101n, 0n], [101n, 1n]]);
+    const reports = sentReports(conn);
+    expect(reports.length).toBeGreaterThan(before);
+    expect(reports[before].sequence).toBe(before);
     await track.stop();
+    expect(conn.publishDone).toHaveBeenCalledWith(3n, expect.anything(), 'analytics stopped');
+  });
+
+  it('a crossed SUBSCRIBE the server ends leaves the PUBLISH alone, and stop() ends one still open', async () => {
+    vi.useFakeTimers();
+    const { conn, deliver } = fakeConn();
+    let alias = 3n;
+    const track = new SessionAnalytics(conn, { collect: (now) => [{ type: 'session', id: 'session:1', timestamp: now }], nextAlias: () => ++alias });
+    await track.readServerTrack();
+    deliver({ sets: [], reportRequest: { metricSets: ['session'], reportInterval: 1000 } });
+    await vi.advanceTimersByTimeAsync(0);
+    track.onControlMessage(publishOk);
+    track.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
+    await vi.advanceTimersByTimeAsync(0);
+    track.onSubscribeClosed(3n);
+    const before = conn.sendObject.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(conn.sendObject.mock.calls.length).toBeGreaterThan(before);
+    await track.stop();
+    expect(conn.publishDone.mock.calls.map((c) => (c as unknown[])[0])).toEqual([0n]);
+
+    const second = fakeConn();
+    const other = new SessionAnalytics(second.conn, { collect: () => [], nextAlias: () => ++alias });
+    await other.readServerTrack();
+    second.deliver({ sets: [], reportRequest: { metricSets: ['session'] } });
+    await vi.advanceTimersByTimeAsync(0);
+    other.onControlMessage(publishOk);
+    other.onSubscribe(3n, [te.encode('.session')], te.encode('analytics'));
+    await vi.advanceTimersByTimeAsync(0);
+    await other.stop();
+    expect(second.conn.publishDone.mock.calls.map((c) => (c as unknown[])[0]).sort()).toEqual([0n, 3n]);
+  });
+
+  it('tells onPublish when its PUBLISH is sent, its request ID, and the answer, an early one too', async () => {
+    vi.useFakeTimers();
+    const { conn, deliver } = fakeConn();
+    const calls: unknown[][] = [];
+    const onPublish = {
+      sent: () => calls.push(['sent']),
+      named: (id: bigint) => calls.push(['named', id]),
+      answered: (id: bigint, code?: bigint) => calls.push(['answered', id, code]),
+    };
+    // The answer comes before publish() returns.
+    let answer: (() => void) | null = null;
+    conn.publish.mockImplementation(async () => { answer?.(); return 0n; });
+    const track = new SessionAnalytics(conn, { collect: () => [], nextAlias: () => 1n, onPublish });
+    answer = () => { track.onControlMessage(publishOk); };
+    await track.readServerTrack();
+    deliver({ sets: [], reportRequest: { metricSets: ['session'] } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toEqual([['sent'], ['answered', 0n, undefined], ['named', 0n]]);
+    await track.stop();
+
+    const refused = fakeConn();
+    const seen: unknown[][] = [];
+    const t2 = new SessionAnalytics(refused.conn, {
+      collect: () => [], nextAlias: () => 1n,
+      onPublish: { sent: () => seen.push(['sent']), answered: (id, code) => seen.push(['answered', id, code]) },
+    });
+    await t2.readServerTrack();
+    refused.deliver({ sets: [], reportRequest: { metricSets: ['session'] } });
+    await vi.advanceTimersByTimeAsync(0);
+    t2.onControlMessage({ type: 'REQUEST_ERROR', requestId: 0n, errorCode: 4n } as unknown as ControlMessage);
+    expect(seen).toEqual([['sent'], ['answered', 0n, 4n]]);
+    await t2.stop();
   });
 
   const endAll = (sets: readonly { type: string; id: string; timestamp: number }[]) => sets.map((s) => ({ ...s, ended: true }));

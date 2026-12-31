@@ -199,6 +199,20 @@ describe.each([18, 22] as const)('player session analytics over the d%i loopback
     await player.destroy();
   });
 
+  it('counts its PUBLISH of the track in its requests sets', async () => {
+    const { player, relay } = await start(draft, { serves: true });
+    await relay.sendReport({
+      version: 'draft-00', reporter: { id: 'r1', relay: true }, generatedAt: Date.now(), sets: [],
+      reportRequest: { metricSets: ['requests'], reportInterval: 500 },
+    });
+    const sets = () => relay.published.filter((o) => o.kind === 'data')
+      .flatMap((o) => (JSON.parse(td.decode((o as { payload: Uint8Array }).payload)) as MetricReport).sets);
+    const publish = () => sets().filter((s) => s.id === 'requests:1:publish:outgoing').at(-1);
+    await waitFor(() => publish()?.['succeeded'] === 1, 3000);
+    expect(publish()).toMatchObject({ count: 1, succeeded: 1, failed: 0, active: 0 });
+    await player.destroy();
+  });
+
   it('keeps reporting when the relay updates the Subscriber Priority of the player\'s track', async () => {
     const { player, relay, errors } = await start(draft, { serves: true });
     const seen: ControlMessage[] = [];

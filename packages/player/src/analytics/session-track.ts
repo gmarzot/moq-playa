@@ -102,6 +102,15 @@ export interface SessionAnalyticsOptions {
   readonly onReportRequest?: (request: ReportRequest) => void;
   /** Reporting to the server started or changed (interval in ms), or ended (null). */
   readonly onReporting?: (intervalMs: number | null) => void;
+  /**
+   * The client's PUBLISH of its track, for request counts: sent, its request ID once known, and its response, for a
+   * host that does not see the responses this track claims.
+   */
+  readonly onPublish?: {
+    sent(): void;
+    named?(requestId: bigint): void;
+    answered?(requestId: bigint, errorCode?: bigint): void;
+  };
 }
 
 /** The server's latest report about the session: its reporter, and its sets merged by set ID. */
@@ -169,6 +178,8 @@ export class SessionAnalytics {
   private holdTimer: ReturnType<typeof setTimeout> | null;
   /** The server's SUBSCRIBEs being accepted. */
   private accepting = 0;
+  /** A SUBSCRIBE of the server's that crossed the client's PUBLISH: served only if the PUBLISH ends. */
+  private crossed: AnalyticsTrackPublisher | null = null;
 
   constructor(private readonly conn: SessionTrackConnection, private readonly opts: SessionAnalyticsOptions) {
     this.reporterId = opts.reporterId ?? newReporterId();
@@ -245,6 +256,7 @@ export class SessionAnalytics {
 
   /** The server ended its subscription to our track. */
   onSubscribeClosed(requestId: bigint): void {
+    if (this.crossed?.requestId === requestId) this.crossed = null;
     if (this.out?.mode !== 'served' || this.out.publisher.requestId !== requestId) return;
     this.endOut();
   }
@@ -256,6 +268,10 @@ export class SessionAnalytics {
     const out = this.out;
     if (out?.mode === 'served' && id === out.publisher.requestId) {
       if (msg.type === 'UNSUBSCRIBE') this.endOut();
+      return true;
+    }
+    if (this.crossed !== null && id === this.crossed.requestId) {
+      if (msg.type === 'UNSUBSCRIBE') this.crossed = null;
       return true;
     }
     if (out?.mode === 'published') {
@@ -278,13 +294,17 @@ export class SessionAnalytics {
     this.holdTimer = null;
     const out = this.out;
     this.out = null;
+    const crossed = this.crossed;
+    this.crossed = null;
     const sub = this.serverSub;
     this.serverSub = null;
     await Promise.all([
       out?.publisher.stop(),
+      crossed?.stop(),
       sub?.unsubscribe().catch(() => {}),
     ]);
   }
+
 
   /** Collect and send one report now: the metric sets the server asks for, and the client's own request. */
   tick(): Promise<boolean> {
@@ -387,10 +407,14 @@ export class SessionAnalytics {
   }
 
   private publish(): void {
-    const publisher = new AnalyticsTrackPublisher(
-      this.conn, [SESSION_TRACK_NAMESPACE], SESSION_ANALYTICS_TRACK, this.opts.nextAlias(), this.opts.log, PUBLISHED);
+    const hooks = this.opts.onPublish;
+    const publisher = new AnalyticsTrackPublisher(this.conn, [SESSION_TRACK_NAMESPACE], SESSION_ANALYTICS_TRACK,
+      this.opts.nextAlias(), this.opts.log,
+      hooks?.answered ? { ...PUBLISHED, onAnswer: (id, code) => hooks.answered?.(id, code) } : PUBLISHED);
     this.out = { mode: 'published', publisher };
+    hooks?.sent();
     void publisher.start().then(() => {
+      if (publisher.requestId !== null) hooks?.named?.(publisher.requestId);
       if (this.out?.publisher !== publisher) return;
       if (publisher.state === 'stopped') this.endOut(true);
       else if (publisher.state === 'active') void this.tick();
@@ -413,10 +437,15 @@ export class SessionAnalytics {
       return;
     }
     if (this.stopped) return;
-    // A served track replaces one the client published (only one of the two).
-    const previous = this.out;
     const publisher = new AnalyticsTrackPublisher(this.conn, [SESSION_TRACK_NAMESPACE], SESSION_ANALYTICS_TRACK, alias, this.opts.log, ONE_STREAM);
     publisher.serveAccepted(requestId);
+    // The server keeps a PUBLISH that crossed its SUBSCRIBE and ends the subscription.
+    if (this.out?.mode === 'published' || this.finishing) {
+      void this.crossed?.stop();
+      this.crossed = publisher;
+      return;
+    }
+    const previous = this.out;
     this.out = { mode: 'served', publisher };
     void previous?.publisher.stop();
     this.schedule();
@@ -429,6 +458,13 @@ export class SessionAnalytics {
     else if (byServer) this.publishEnded = true;
     this.out = null;
     this.clearTimer();
+    const crossed = this.crossed;
+    this.crossed = null;
+    if (crossed?.state === 'active' && !this.stopped && !this.finishing) {
+      this.out = { mode: 'served', publisher: crossed };
+      this.schedule();
+      return;
+    }
     this.noteReporting(null);
     this.reconcile();
   }
@@ -468,7 +504,7 @@ export class SessionAnalytics {
       this.serverSeen = true;
       this.opts.onServerTrack?.(true);
     }
-    this.noteServerReport(report);
+    this.noteServerReport(report, obj.objectId === 0n);
     const request = parseReportRequest((report as { reportRequest?: unknown } | null)?.reportRequest);
     if (request === null || sameRequest(this.serverRequestInEffect, request)) return;
     this.serverRequestInEffect = request;
@@ -481,19 +517,20 @@ export class SessionAnalytics {
   }
 
   /**
-   * Keep the server's reporter and sets. A complete report (no `base`) replaces the sets; a delta report (`base`)
-   * updates them by set ID, and removes a set marked ended.
+   * Keep the server's reporter and sets. A complete sample, a report without `base` that starts a group (`groupStart`)
+   * or carries `reportRequest`, replaces the sets; any other report updates them by set ID, since a reporter may leave
+   * out unchanged sets, and removes a set marked ended.
    */
-  private noteServerReport(report: unknown): void {
+  private noteServerReport(report: unknown, groupStart: boolean): void {
     if (typeof report !== 'object' || report === null) return;
-    const r = report as { reporter?: unknown; generatedAt?: unknown; sets?: unknown; base?: unknown };
+    const r = report as { reporter?: unknown; generatedAt?: unknown; sets?: unknown; base?: unknown; reportRequest?: unknown };
     if (typeof r.reporter === 'object' && r.reporter !== null && !Array.isArray(r.reporter)) {
       this.serverReporter = r.reporter as Record<string, unknown>;
     }
     if (typeof r.generatedAt === 'number' && Number.isFinite(r.generatedAt)) this.serverGeneratedAt = r.generatedAt;
     this.serverReceivedAt = this.now();
     if (!Array.isArray(r.sets)) return;
-    if (r.base === undefined) this.serverSets.clear();
+    if (r.base === undefined && (groupStart || r.reportRequest !== undefined)) this.serverSets.clear();
     for (const s of r.sets) {
       if (typeof s !== 'object' || s === null || Array.isArray(s)) continue;
       const set = s as MetricSet;
