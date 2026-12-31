@@ -39,6 +39,10 @@ export class AnalyticsSession {
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly sequence: { next: number };
   private stopped = false;
+  /** The final report is being made: no other report goes out. */
+  private finishing = false;
+  /** Settles once every report being made has gone out or been dropped. */
+  private inFlight: Promise<unknown> = Promise.resolve();
 
   constructor(
     conn: AnalyticsPublishConnection,
@@ -82,12 +86,35 @@ export class AnalyticsSession {
   }
 
   /** Collect and send one report now. */
-  async tick(): Promise<boolean> {
+  tick(): Promise<boolean> {
+    if (this.finishing) return Promise.resolve(false);
+    const run = this.report(this.now());
+    this.inFlight = Promise.all([this.inFlight, run.catch(() => false)]).then(() => {});
+    return run;
+  }
+
+  /** Send one last report, its sets those `final` makes of the collected ones, then end the track. */
+  async finish(final: (sets: MetricSet[]) => MetricSet[]): Promise<void> {
+    if (this.stopped || this.finishing) return;
+    this.finishing = true;
+    this.clearTimer();
+    if (this.publisher.state === 'active') {
+      const now = this.now();
+      // Collected at once: the host may be tearing down what it reads.
+      const collected = (async () => final(await this.opts.collect(now)))();
+      collected.catch(() => {});
+      await this.inFlight;
+      await this.report(now, collected);
+    }
+    await this.stop();
+  }
+
+  /** One report made at `now`: of the sets collected then, or with `final` the last report's. */
+  private async report(now: number, final?: Promise<MetricSet[]>): Promise<boolean> {
     if (this.stopped || !this.publisher.ready) return false;
-    const now = this.now();
     let sets: MetricSet[];
     try {
-      sets = await this.opts.collect(now);
+      sets = await (final ?? this.opts.collect(now));
     } catch (err) {
       this.opts.log?.warn('Analytics: collecting metric sets failed: %s', (err as Error)?.message ?? String(err));
       return false;
@@ -95,7 +122,7 @@ export class AnalyticsSession {
     const wanted = this.request.metricSets;
     const info = await this.info;
     // Only for a report that goes out now; taken before the send and never given back.
-    if (this.stopped || !this.publisher.ready) return false;
+    if (this.stopped || !this.publisher.ready || (this.finishing && !final)) return false;
     const sequence = this.sequence.next++;
     const report: MetricReport = {
       version: ANALYTICS_REPORT_VERSION,

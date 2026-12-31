@@ -18,6 +18,18 @@ export interface BroadcastSessionTrackOptions {
   readonly onReporting?: (intervalMs: number | null) => void;
 }
 
+/** Longest wait for a session's final reports before it closes, ms. */
+export const FINAL_REPORT_MS = 1_000;
+
+/** Settles when `finals` does, or after FINAL_REPORT_MS; never rejects. */
+export function withinFinalWait(finals: Promise<unknown>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    finals.then(() => {}, () => {}),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, FINAL_REPORT_MS); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 /** Admit the relay's SUBSCRIBE to `.session/analytics`, which the session otherwise refuses. Call before connect. */
 export function admitSessionTrack(conn: { serveSessionTrack(trackName: string): void }): void {
   conn.serveSessionTrack(SESSION_ANALYTICS_TRACK);

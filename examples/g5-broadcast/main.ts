@@ -23,7 +23,8 @@ import { BroadcastAttempt } from './broadcast-attempt.js';
 import type { AttemptResources } from './broadcast-attempt.js';
 import { buildCatalogPayload } from './catalog-publisher.js';
 import {
-  AnalyticsSession, DEFAULT_SESSION_REPORT_INTERVAL_MS, EnvironmentMonitor, RequestTally, detectClient, invalidGoawayUriReason, webTransportUri,
+  AnalyticsSession, DEFAULT_SESSION_REPORT_INTERVAL_MS, EnvironmentMonitor, RequestTally, detectClient, endedSets, invalidGoawayUriReason,
+  webTransportUri,
 } from '@openmoq/player';
 import type { MetricSet, ReportRequest, SessionAnalytics } from '@openmoq/player';
 import {
@@ -54,7 +55,7 @@ import '../shared/settings-popup.css';
 import { copyOnClick } from '../shared/copyable.js';
 import { mountSessionTrackPanes } from '../shared/session-track-panes.js';
 import { SparkSeries, drawSparkline } from '../shared/sparkline.js';
-import { admitSessionTrack, answerSessionTrackSubscribe, newSessionTrack, readRelaySessionTrack } from './session-track.js';
+import { admitSessionTrack, answerSessionTrackSubscribe, newSessionTrack, readRelaySessionTrack, withinFinalWait } from './session-track.js';
 import { setBadge } from '../shared/status-badge.js';
 import type { BadgeTone } from '../shared/status-badge.js';
 import { VOICE_AUDIO } from '../shared/browser/programme-audio.js';
@@ -1953,6 +1954,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // can be missed. Handlers reference only this attempt's session.
       /** Queues this session's final sets for the broadcast's next report; set when it reports. */
       let endReport: ((end: SessionEnd) => void) | null = null;
+      /** The catalog track's sets of this session, when it reports. */
+      let catalogMetrics: BroadcastMetrics | null = null;
       const sessionNumber = reporting.nextSession();
       const keyFrameIntervalSec = videoDynamicGroups ? undefined : keyframeIntervalFor(catalog.fps) / catalog.fps;
       const reporterInfo = detectClient().catch(() => ({})).then((client) => ({
@@ -2013,17 +2016,28 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         // The request rides the track the relay subscribed to: a track published only to carry it is refused.
         onReporting: (ms) => { if (ms !== null) sessionTrack?.setOwnRequest(SERVER_REQUEST); },
       });
-      const stopSessionTrack = (track: SessionAnalytics): Promise<void> => {
-        const stopped = track.stop();
+      const stopEnvironment = (): void => {
         environment?.stop();
         environment = null;
-        return stopped;
       };
-      sessionTrack = newTrack ? ctx.adopt(newTrack, stopSessionTrack) : null;
+      let analytics: AnalyticsSession | null = null;
+      /**
+       * Before this end closes the session: the relay's final report, every set ended, and when the broadcast stops
+       * the catalog track's; one wait for both.
+       */
+      let finals: Promise<void> | null = null;
+      const finishReports = (): Promise<void> => finals ??= withinFinalWait(Promise.all([
+        sessionTrack?.finish((sets) => endedSets(sets, sessionTrackMetrics.finalSets(Date.now()))),
+        ctx.cancelled ? analytics?.finish((sets) => endedSets(sets, catalogMetrics?.finalSets(Date.now()))) : analytics?.stop(),
+      ]));
+      sessionTrack = newTrack ? ctx.adopt(newTrack, (t) => finishReports().then(() => t.stop()).finally(stopEnvironment)) : null;
       conn.onClose = (error, reason) => {
         endReport?.({ errorCode: error, reason });
         endReport = null;
-        if (sessionTrack) void stopSessionTrack(sessionTrack);
+        if (sessionTrack) {
+          void sessionTrack.stop();
+          stopEnvironment();
+        }
         if (currentSessionTrack === sessionTrack) currentSessionTrack = null;
         if (connection !== conn) {
           log(`Previous session closed: ${reason ?? 'clean'}`);
@@ -2059,7 +2073,6 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         const value = msg.parameters.get(NEW_GROUP_REQUEST_PARAM)?.[0];
         if (typeof value === 'bigint') session.handleNewGroupRequest(BigInt(msg.existingRequestId), value);
       };
-      let analytics: AnalyticsSession | null = null;
       // A draft-18 resume must carry the Largest Location (§5.1).
       conn.setLargestLocationProvider((requestId) =>
         session.largestLocation(requestId) ?? analytics?.largestLocation(requestId) ?? null);
@@ -2079,6 +2092,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       if (analyticsOn) {
         for (const problem of [...analyticsProblems, ...pageReporter.problems]) log(`Analytics: ${problem}`);
         const metrics = new BroadcastMetrics(sessionNumber);
+        catalogMetrics = metrics;
         endReport = (end) => reporting.sessionEnded(metrics.finalSets(Date.now(), end));
         const report = (publishConn: MoqtConnection): AnalyticsSession => {
           const reporter = ctx.adopt(new AnalyticsSession(publishConn, broadcasterRequest(namespace, analyticsOptions), {
@@ -2088,7 +2102,11 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
             reporter: reporterInfo,
             log: analyticsLog(log),
             collect: async (now) => [...reporting.takeEnded(), ...metrics.sets(await sample(now))],
-          }), (a) => a.stop());
+          }), async (a) => {
+            await finishReports();
+            // One adopted after the session's finals began, a late collector's, still ends.
+            await a.stop();
+          });
           analytics = reporter;
           return reporter;
         };

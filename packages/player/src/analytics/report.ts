@@ -90,6 +90,22 @@ export function metricSet(
   return set as MetricSet;
 }
 
+/** Types that describe the reporter's run rather than one session: not ended with a session. */
+const RUN_SET_TYPES: ReadonlySet<string> = new Set(['playback', 'environment']);
+
+/**
+ * A session's final sets: `collected`, each with `ended` except the run's playback and environment sets, and
+ * `final`, already ended, in place of those with the same ID.
+ */
+export function endedSets(collected: readonly MetricSet[], final: readonly MetricSet[] = []): MetricSet[] {
+  const ids = new Set(final.map((s) => s.id));
+  return [
+    ...collected.filter((s) => !ids.has(s.id))
+      .map((s) => (RUN_SET_TYPES.has(s.type) || s['ended'] === true ? s : { ...s, ended: true })),
+    ...final,
+  ];
+}
+
 /** Members in bits per second or bytes: sent as whole numbers. */
 const WHOLE_UNIT_MEMBER = /bitrate|bytes/i;
 

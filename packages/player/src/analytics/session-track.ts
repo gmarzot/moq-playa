@@ -161,6 +161,10 @@ export class SessionAnalytics {
   private reportingMs: number | null = null;
   private sequence = 0;
   private stopped = false;
+  /** The final report is being made: no other report goes out. */
+  private finishing = false;
+  /** Settles once every report being made has gone out or been dropped. */
+  private inFlight: Promise<unknown> = Promise.resolve();
   /** Set until OWN_REQUEST_PUBLISH_DELAY_MS after the session track was made. */
   private holdTimer: ReturnType<typeof setTimeout> | null;
   /** The server's SUBSCRIBEs being accepted. */
@@ -184,7 +188,7 @@ export class SessionAnalytics {
    * a track open, the client publishes one only to carry the request.
    */
   setOwnRequest(request: ReportRequest | null): void {
-    if (this.stopped) return;
+    if (this.stopped || this.finishing) return;
     const next = isEmpty(request) ? null : request;
     if (JSON.stringify(next) === JSON.stringify(this.ownRequest)) return;
     if (next === null && this.ownRequest !== null && this.out) this.withdrawPending = true;
@@ -234,7 +238,7 @@ export class SessionAnalytics {
 
   /** Answer a peer SUBSCRIBE when it is for `.session/analytics`; false otherwise. */
   onSubscribe(requestId: bigint, namespace: readonly Uint8Array[], trackName: Uint8Array): boolean {
-    if (this.stopped || !isSessionAnalyticsTrack(namespace, trackName)) return false;
+    if (this.stopped || this.finishing || !isSessionAnalyticsTrack(namespace, trackName)) return false;
     void this.serve(requestId);
     return true;
   }
@@ -283,26 +287,59 @@ export class SessionAnalytics {
   }
 
   /** Collect and send one report now: the metric sets the server asks for, and the client's own request. */
-  async tick(): Promise<boolean> {
+  tick(): Promise<boolean> {
+    if (this.finishing) return Promise.resolve(false);
+    const run = this.report(this.now());
+    this.inFlight = Promise.all([this.inFlight, run.catch(() => false)]).then(() => {});
+    return run;
+  }
+
+  /**
+   * Send one last report, its sets those `final` makes of the collected ones, then end both directions. Without an
+   * active track that carries metric sets, only ends them.
+   */
+  async finish(final: (sets: MetricSet[]) => MetricSet[]): Promise<void> {
+    if (this.stopped || this.finishing) return;
+    this.finishing = true;
+    this.clearTimer();
+    const out = this.out;
+    if (out?.publisher.state === 'active' && this.carriesSets()) {
+      const now = this.now();
+      // Collected at once: the host may be tearing down what it reads.
+      const collected = (async () => final(await this.opts.collect(now, this.wantsEnvironment())))();
+      collected.catch(() => {});
+      await this.inFlight;
+      await this.report(now, collected);
+    }
+    await this.stop();
+  }
+
+  private wantsEnvironment(): boolean {
+    return this.serverRequestInEffect?.metricSets?.includes('environment') ?? false;
+  }
+
+  /** One report made at `now`: of the sets collected then, or with `final` the last report's. */
+  private async report(now: number, final?: Promise<MetricSet[]>): Promise<boolean> {
     const out = this.out;
     if (this.stopped || !out || out.publisher.state !== 'active') return false;
     const wanted = this.serverRequestInEffect?.metricSets;
-    const now = this.now();
     let sets: MetricSet[] = [];
     if (this.carriesSets()) {
       try {
-        sets = await this.opts.collect(now, wanted?.includes('environment') ?? false);
+        sets = await (final ?? this.opts.collect(now, this.wantsEnvironment()));
       } catch (err) {
         this.opts.log?.warn('Analytics: collecting metric sets failed: %s', (err as Error)?.message ?? String(err));
         return false;
       }
       sets = wanted ? sets.filter((s) => wanted.includes(s.type)) : sets.filter((s) => s.type !== 'environment');
     }
+    const info = await this.info;
+    if (this.finishing && !final) return false;
     const withdrawing = this.ownRequest === null && this.withdrawPending;
     const request = this.ownRequest ? reportRequestMember(this.ownRequest) : withdrawing ? {} : undefined;
     const report: MetricReport = {
       version: ANALYTICS_REPORT_VERSION,
-      reporter: { id: this.reporterId, ...await this.info },
+      reporter: { id: this.reporterId, ...info },
       generatedAt: now,
       sequence: this.sequence,
       sets,
@@ -335,7 +372,7 @@ export class SessionAnalytics {
 
   /** Publish the client's track when the server's request or the client's own needs it, and end it when neither does. */
   private reconcile(): void {
-    if (this.stopped || !isRequestStreamDraft(this.conn.draftVersion)) return;
+    if (this.stopped || this.finishing || !isRequestStreamDraft(this.conn.draftVersion)) return;
     const needed = this.serverAsks() || this.ownRequest !== null || this.withdrawPending;
     if (!this.out && needed && !this.publishRefused && !this.publishEnded) {
       if ((this.holdTimer !== null || this.accepting > 0) && !this.serverAsks()) return;

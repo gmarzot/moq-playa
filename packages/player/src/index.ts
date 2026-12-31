@@ -198,7 +198,7 @@ export {
   ANALYTICS_PACKAGING, ANALYTICS_ROLE, ANALYTICS_JSON_MIME_TYPE, ANALYTICS_REPORT_VERSION,
   REPORTER_ID_PLACEHOLDER, DEFAULT_REPORT_INTERVAL_MS, MIN_REPORT_INTERVAL_MS, ANALYTICS_PUBLISHER_PRIORITY,
   AnalyticsSession, AnalyticsTrackPublisher, InboundTrackCounters, RequestTally,
-  findAnalyticsRequest, analyticsNamespace, metricSet, encodeReportJson, newReporterId, bitrateSince,
+  findAnalyticsRequest, analyticsNamespace, metricSet, endedSets, encodeReportJson, newReporterId, bitrateSince,
   sessionSet, transportSet, LostPackets, sameHostCollector, tokenBytes, collectorTokens,
   reporterInfo, reporterLocationProblem, detectClient, DEVICE_TYPES, EnvironmentMonitor,
   SessionAnalytics, parseReportRequest, isSessionAnalyticsTrack, SESSION_TRACK_NAMESPACE, SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS,

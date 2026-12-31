@@ -5,7 +5,7 @@
  */
 export {
   ANALYTICS_PACKAGING, ANALYTICS_ROLE, ANALYTICS_JSON_MIME_TYPE, ANALYTICS_REPORT_VERSION,
-  metricSet, setLabel, encodeReportJson, newReporterId, reporterInfo, reporterLocationProblem, DEVICE_TYPES,
+  metricSet, endedSets, setLabel, encodeReportJson, newReporterId, reporterInfo, reporterLocationProblem, DEVICE_TYPES,
 } from './report.js';
 export type {
   MetricSet, MetricReport, ReportedLocation, ReporterInfo, ReporterClient, ReporterLocation, DeviceType,

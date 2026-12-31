@@ -110,7 +110,7 @@ import {
   AnalyticsSession, InboundTrackCounters, findAnalyticsRequest, metricSet, setLabel, newReporterId, bitrateSince, CountsSince,
   framesPerSecondSince, sessionSet, transportSet, collectorTokens, sameHostCollector, detectClient, inboundMediaSet,
   ArrivalJitter, LostPackets, RenderIntervals, EnvironmentMonitor, SessionAnalytics, isSessionAnalyticsTrack,
-  SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS, RequestTally, SubscriptionRecords,
+  SESSION_ANALYTICS_TRACK, DEFAULT_SESSION_REPORT_INTERVAL_MS, RequestTally, SubscriptionRecords, endedSets,
 } from './analytics/index.js';
 import type { AnalyticsRequest, MetricSet, ReportRequest, ReporterInfo, RequestKind, ServerSessionReport, SessionTrackGroups, SubscriptionEnd } from './analytics/index.js';
 
@@ -1016,6 +1016,8 @@ export class MoqtPlayer {
   private static readonly BRIDGE_TAIL_MS = 1_000;
   /** Final sets held for a report at most; older ones are dropped. */
   private static readonly ENDED_SETS_MAX = 256;
+  /** Longest wait for a session's final reports before this end closes it, ms. */
+  private static readonly FINAL_REPORT_MS = 1_000;
   /** Routing aliases of bridged tracks, clear of any a relay hands out in practice. */
   private nextBridgeAlias = 1n << 61n;
   /** Where a GOAWAY last moved the session; a reconnect alternates between it and the configured URL. */
@@ -5691,8 +5693,7 @@ export class MoqtPlayer {
    */
   private async retireMigratedSession(oldConnection: MoqtConnection | null): Promise<void> {
     if (!oldConnection) return;
-    this.endAnalyticsSession(oldConnection, {});
-    this.endSessionTrack(oldConnection);
+    await this.finishAnalyticsSession(oldConnection, false);
     try {
       await oldConnection.close();
     } catch (err) {
@@ -6798,25 +6799,69 @@ export class MoqtPlayer {
     if (set) this.queueEnded([set]);
   }
 
-  /** Final sets for the reports to come: the catalog's analytics track and the current `.session/analytics`. */
-  private queueEnded(sets: readonly MetricSet[]): void {
+  /**
+   * Final sets for the reports to come: the catalog's analytics track and, unless `catalogOnly`, the current
+   * `.session/analytics`.
+   */
+  private queueEnded(sets: readonly MetricSet[], catalogOnly = false): void {
     const cap = (queue: MetricSet[]) => { queue.push(...sets); if (queue.length > MoqtPlayer.ENDED_SETS_MAX) queue.splice(0, queue.length - MoqtPlayer.ENDED_SETS_MAX); };
     if (this.config.analytics === true) cap(this.endedForCatalog);
-    if (this.sessionAnalyticsOn()) cap(this.endedForSessionTrack);
+    if (this.sessionAnalyticsOn() && !catalogOnly) cap(this.endedForSessionTrack);
   }
 
-  /** `conn` ended: its session set, requests and subscriptions once more with `ended`. */
-  private endAnalyticsSession(conn: MoqtConnection, end: { errorCode?: number | undefined; reason?: string | undefined }): void {
+  /** `conn` ended: its session set, requests and subscriptions once more with `ended`; empty once given. */
+  private endedSessionSets(conn: MoqtConnection, end: { errorCode?: number | undefined; reason?: string | undefined }): MetricSet[] {
     const n = this.sessionNumbers.get(conn);
-    if (n === undefined || this.endedSessions.has(conn)) return;
+    if (n === undefined || this.endedSessions.has(conn)) return [];
     this.endedSessions.add(conn);
     const now = Date.now();
     const state = end.errorCode ? 'error' : 'done';
-    this.queueEnded([
+    return [
       this.sessionSetFor(conn, n, now, undefined, end),
       ...this.requestsFor(conn).sets(n, now).map((set) => ({ ...set, ended: true })),
       ...this.subscriptionRecords.endSession(n, { state, errorCode: end.errorCode, reason: end.reason }, now),
-    ]);
+    ];
+  }
+
+  /** The peer ended `conn`: its final sets go with the next reports. */
+  private endAnalyticsSession(conn: MoqtConnection, end: { errorCode?: number | undefined; reason?: string | undefined }): void {
+    const sets = this.endedSessionSets(conn, end);
+    if (sets.length > 0) this.queueEnded(sets);
+  }
+
+  /**
+   * This end is about to close `conn`: a final report on its `.session/analytics`, every set ended, and with `last`
+   * the run's final report on the catalog's analytics track; otherwise that track carries the session's final sets
+   * in its next report. Settles once sent, or after FINAL_REPORT_MS; never rejects.
+   */
+  private finishAnalyticsSession(conn: MoqtConnection, last: boolean): Promise<void> {
+    const ended = this.endedSessionSets(conn, {});
+    const finals: Promise<void>[] = [];
+    const entry = this.sessionTracks.get(conn);
+    if (entry) {
+      this.sessionTracks.delete(conn);
+      finals.push(entry.track.finish((sets) => endedSets(sets, ended)));
+    }
+    const analytics = this.analytics;
+    let collector: MoqtConnection | null = null;
+    if (last && analytics && this.analyticsConn === conn) {
+      collector = this.analyticsCollector;
+      this.analytics = null;
+      this.analyticsConn = null;
+      this.analyticsCollector = null;
+      finals.push(analytics.finish((sets) => endedSets(sets, ended)));
+    } else if (!last && ended.length > 0) {
+      this.queueEnded(ended, true);
+    }
+    if (finals.length === 0) return Promise.resolve();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      Promise.all(finals).then(() => {}, () => {}),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, MoqtPlayer.FINAL_REPORT_MS); }),
+    ]).finally(() => {
+      clearTimeout(timer);
+      void collector?.close().catch(() => {});
+    });
   }
 
   /** The `session` set of `conn`, number `n`; with `end`, its final set. */
@@ -6906,18 +6951,23 @@ export class MoqtPlayer {
     const n = this.sessionNumber(conn);
     const sessionId = setLabel('session', n);
     const transportId = setLabel('transport', n);
-    // Read at `now`, before the wait for transport stats.
     const stats = this.stats;
-    const transport = await conn.getTransportStats();
-    // Without getStats() (Chrome), the streams and datagrams the connection counted itself.
-    const counts = conn.transportCounts;
-    const sets: MetricSet[] = [this.sessionSetFor(conn, n, now, transport || counts ? transportId : undefined)];
-    if (transport || counts) {
-      let lost = measures.lost.get(conn);
-      if (!lost) measures.lost.set(conn, lost = new LostPackets());
-      sets.push(transportSet(transportId, sessionId, now, transport, lost, counts));
-    }
-    if (conn !== this.connection) return sets;
+    // Awaited last, so the other figures are read at `now`, before a teardown can clear them.
+    const pendingTransport = conn.getTransportStats();
+    const sets: MetricSet[] = [];
+    const withTransport = async (): Promise<MetricSet[]> => {
+      const transport = await pendingTransport;
+      // Without getStats() (Chrome), the streams and datagrams the connection counted itself.
+      const counts = conn.transportCounts;
+      const head = [this.sessionSetFor(conn, n, now, transport || counts ? transportId : undefined)];
+      if (transport || counts) {
+        let lost = measures.lost.get(conn);
+        if (!lost) measures.lost.set(conn, lost = new LostPackets());
+        head.push(transportSet(transportId, sessionId, now, transport, lost, counts));
+      }
+      return [...head, ...sets];
+    };
+    if (conn !== this.connection) return withTransport();
     sets.push(...this.requestsFor(conn).sets(n, now));
     sets.push(...this.subscriptionRecords.sets(n, now, (name) => this.inboundTrackId(n, name)));
     sets.push(...(consumer === 'catalog' ? this.endedForCatalog : this.endedForSessionTrack).splice(0));
@@ -6995,7 +7045,7 @@ export class MoqtPlayer {
     if (environmentIntervalMs !== null && measures.environment) {
       sets.push(measures.environment.sample(setLabel('environment', 1), now));
     }
-    return sets;
+    return withTransport();
   }
 
   /** The host's live latency in seconds; undefined when unmeasured or when the hook throws. */
@@ -8486,6 +8536,8 @@ export class MoqtPlayer {
     // detaching + closing the candidate here stops its callbacks and unblocks it.
     this.pendingGoaway = null; // never act on a queued GOAWAY after destruction
     this.endBridge();
+    // Started before the teardown below: the final reports read what it clears.
+    const finals = this.connection ? this.finishAnalyticsSession(this.connection, true) : Promise.resolve();
     this.stopAnalytics();
     for (const conn of [...this.sessionTracks.keys()]) this.endSessionTrack(conn);
     this.stopReportMeasures();
@@ -8502,6 +8554,8 @@ export class MoqtPlayer {
       txn.committed = true;
       txn.events.length = 0;
       this.detachConnectionCallbacks(txn.conn);
+      // A committed candidate is the current session: its final reports go first.
+      if (txn.conn === this.connection) await finals;
       try { await txn.conn.close(); } catch { /* candidate transport already gone */ }
     }
     this._stats.recordPlayStop();
@@ -8606,10 +8660,12 @@ export class MoqtPlayer {
         // close() itself may reject when the underlying transport has already
         // failed or closed — destroy() must still resolve quietly.
         this.detachConnectionCallbacks(this.connection);
+        await finals;
         try { await this.connection.close(); } catch { /* transport already failed/closed */ }
       } else {
         // Externally owned: explicitly unsubscribe player's tracks, then detach.
         // Don't close — the caller owns the adapter's lifecycle.
+        await finals;
         for (const [requestId] of this.activeSubscriptions) {
           try { await this.unsubscribeOn(this.connection, requestId); } catch { /* ignore */ }
         }
