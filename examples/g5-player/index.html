@@ -444,12 +444,14 @@
     @container (min-width: 900px) and (max-width: 1149.98px) {
       .diag-charts .chart-label { font-size: .72rem; }
     }
-    /* A phone-width column: labels wrap rather than clip. */
+    /* A phone-width column: one part of a label per line, each cut with an ellipsis,
+       so a changing value cannot change the label's height. */
     @container (max-width: 599.98px) {
-      .diag-charts .chart-label { white-space: normal; }
+      .diag-charts .chart-label, .diag-charts .chart-label > span { overflow: hidden; text-overflow: ellipsis; }
       .diag-charts .chart-label.split2, .diag-charts .chart-label.split3 {
-        display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 12px;
+        display: flex; flex-direction: column; align-items: stretch;
       }
+      .diag-charts .chart-label.split3 > :last-child { text-align: left; }
     }
     /* Block so the underline spans the graph rather than the text; nowrap
        keeps every label one line, so every canvas sits at the same y. */
@@ -491,7 +493,9 @@
     .adv .diag > .diag-grid { padding: 2px 0 0; }
     /* Browser and relay metrics: the playback metrics' columns; a heading takes a row of its own. */
     #adv-panel { container-type: inline-size; }
-    #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; }
+    /* Clipped: fitRow's one-line trial is wider than a phone, and that overflow
+       throws a phone page's scroll back to the top. */
+    #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; overflow: hidden; }
     @container (min-width: 350px) { #adv-grid { grid-template-columns: repeat(3, auto); } }
     @container (min-width: 450px) { #adv-grid { grid-template-columns: repeat(4, auto); } }
     @container (min-width: 680px) { #adv-grid { grid-template-columns: repeat(6, auto); } }
@@ -502,6 +506,8 @@
       border-bottom: 1px dotted var(--chart-rule); padding-bottom: 2px;
     }
     #adv-grid .sec:not(:first-child) { margin-top: 4px; }
+    /* Wrapped layout: a long unbroken heading breaks rather than being clipped. */
+    #adv-grid .sec { overflow-wrap: anywhere; }
     #adv-grid .row-start { grid-column-start: 1; }
     /* One line while it fits (main.ts measures): the headings share the first row, each over its own cells. */
     #adv-grid.one-line { grid-template-columns: repeat(var(--cols), auto); }
