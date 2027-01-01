@@ -29,6 +29,7 @@ import {
     parseTfhdDefaults,
     iterateTrunSamples,
     rewriteFragmentDropSamples,
+    trakTrackId,
     boxType,
     boxSize,
     type TrunSample,
@@ -1219,5 +1220,19 @@ describe('rewriteFragmentDropSamples', () => {
         expect(newMdat.byteLength).toBe(20 + 30);
         for (let i = 0; i < 20; i++) expect(newMdat[i]).toBe(2);
         for (let i = 20; i < 50; i++) expect(newMdat[i]).toBe(3);
+    });
+});
+
+describe('trakTrackId', () => {
+    const tkhd = (version: number, trackId: number): Uint8Array => box('tkhd', cat(
+        Uint8Array.of(version, 0, 0, 3),
+        version === 1 ? cat(u64(1n), u64(2n)) : cat(u32(1), u32(2)),
+        u32(trackId),
+        new Uint8Array(version === 1 ? 72 : 64),
+    ));
+
+    it.each([0, 1])('reads track_ID from a version %i tkhd', (version) => {
+        const trak = box('trak', tkhd(version, 7));
+        expect(trakTrackId(trak, 0, trak.length)).toBe(7);
     });
 });

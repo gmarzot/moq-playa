@@ -8138,6 +8138,9 @@ export class MoqtConnection {
               objectId: item.objectId as bigint,
               ...(item.publisherPriority !== undefined ? { priority: item.publisherPriority } : {}),
             };
+            // Only an Object ends the "first Object" rules: an End of Range
+            // ahead of it leaves nothing for it to inherit from.
+            isFirstObject = false;
           } else {
             // FetchEndOfRange — emit as gap
             // Use rawStatus when available (draft-14 preserves exact status code),
@@ -8155,7 +8158,6 @@ export class MoqtConnection {
             this.onObject?.(streamId, delivered);
           }
 
-          isFirstObject = false;
           continue;
         } catch (e) {
           if (!(e instanceof RangeError)) throw e;

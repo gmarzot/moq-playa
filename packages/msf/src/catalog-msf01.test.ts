@@ -244,9 +244,11 @@ describe('LOCMAF — packaging "locmaf" and locmafVersion (draft-einarsson-moq-l
         expect(cat.tracks.every(isTrackPackagingSupported)).toBe(true);
     });
 
-    it('rejects a locmaf track without locmafVersion (MUST be present)', () => {
+    it('parses a locmaf track without locmafVersion but does not select it', () => {
         const { locmafVersion: _omit, ...noVersion } = locmafVideo();
-        expect(() => parse({ version: '1', tracks: [noVersion], initDataList: INIT })).toThrow(/locmafVersion/);
+        const t = parse({ version: '1', tracks: [noVersion], initDataList: INIT }).tracks[0]!;
+        expect(t.packaging).toBe('locmaf');
+        expect(isTrackPackagingSupported(t)).toBe(false);
     });
 
     it('rejects a non-string locmafVersion (JSON type is String)', () => {
@@ -304,9 +306,10 @@ describe('LOCMAF-02 — version as the packagingMetadata key "version" (draft-ei
         expect(() => parse({ version: 'draft-02', tracks: [noInit], initDataList: INIT })).toThrow(/initRef is required/);
     });
 
-    it('rejects a locmaf track with neither packagingMetadata nor locmafVersion', () => {
+    it('parses a locmaf track with neither packagingMetadata nor locmafVersion but does not select it', () => {
         const { packagingMetadata: _omit, ...bare } = locmaf02();
-        expect(() => parse({ version: 'draft-02', tracks: [bare], initDataList: INIT })).toThrow(/packagingMetadata/);
+        const t = parse({ version: 'draft-02', tracks: [bare], initDataList: INIT }).tracks[0]!;
+        expect(isTrackPackagingSupported(t)).toBe(false);
     });
 
     it('an unsupported version, or no version key, parses but is not selectable; the rest of the catalog stands', () => {

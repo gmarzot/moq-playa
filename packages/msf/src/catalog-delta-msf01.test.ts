@@ -12,6 +12,7 @@ import { describe, it, expect } from 'vitest';
 import { parseMsf01Delta, applyMsf01Delta } from './catalog-delta-msf01.js';
 import { parseDeltaUpdate } from './delta.js';
 import type { CatalogState, Msf01Delta } from './types.js';
+import { isTrackPackagingSupported } from './selection.js';
 
 const parse = (o: unknown): ReturnType<typeof parseMsf01Delta> => parseMsf01Delta(JSON.stringify(o));
 
@@ -263,9 +264,9 @@ describe('applyMsf01Delta — LOCMAF locmafVersion (draft-einarsson-moq-locmaf-0
         expect(t.locmafVersion).toBe('0.3');
     });
 
-    it('rejects a delta that adds a locmaf track without locmafVersion', () => {
-        expect(() => apply(cmsfState(), { deltaUpdate: [{ op: 'add', tracks: [{ name: 'vl', packaging: 'locmaf', isLive: true, initRef: 'i1' }] }] }))
-            .toThrow(/locmafVersion/);
+    it('applies a delta that adds a locmaf track without locmafVersion, which is not selectable', () => {
+        const st = apply(cmsfState(), { deltaUpdate: [{ op: 'add', tracks: [{ name: 'vl', packaging: 'locmaf', isLive: true, initRef: 'i1' }] }] });
+        expect(isTrackPackagingSupported(st.tracks.find((x) => x.name === 'vl')!)).toBe(false);
     });
 
     it('rejects a clone that switches packaging away from locmaf but inherits locmafVersion', () => {

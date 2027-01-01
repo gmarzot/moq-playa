@@ -276,9 +276,9 @@ export function validateReferences(catalog: {
  * Validate how a track signals its LOCMAF version. A locmaf track carries
  * either `packagingMetadata` (LOCMAF-02 form, version 0.4 on: `initRef` is then
  * required too) or a string `locmafVersion` (LOCMAF-01 form, version 0.3).
- * `locmafVersion` MUST NOT be present on any other track. The version VALUE is
- * not checked here: an unsupported or missing version key parses, and
- * `isTrackPackagingSupported` excludes the track from subscription.
+ * `locmafVersion` MUST NOT be present on any other track. The version is not
+ * required here: a locmaf track with an unsupported or missing version parses,
+ * and `isTrackPackagingSupported` excludes it from subscription.
  * @see draft-einarsson-moq-locmaf-02 §5
  * @see draft-einarsson-moq-locmaf-01 §5
  */
@@ -293,15 +293,9 @@ export function validateLocmafVersion(track: {
         if (track.locmafVersion !== undefined && typeof track.locmafVersion !== 'string') {
             throw new Error(`Track "${track.name}": locmafVersion must be a string (LOCMAF-01 §5)`);
         }
-        if (typeof track.packagingMetadata === 'string') {
-            if (typeof track.initRef !== 'string') {
-                throw new Error(
-                    `Track "${track.name}": initRef is required on a locmaf track carrying packagingMetadata (LOCMAF-02 §5)`,
-                );
-            }
-        } else if (track.locmafVersion === undefined) {
+        if (typeof track.packagingMetadata === 'string' && typeof track.initRef !== 'string') {
             throw new Error(
-                `Track "${track.name}": a locmaf track requires packagingMetadata with a version key (LOCMAF-02 §5) or locmafVersion (LOCMAF-01 §5)`,
+                `Track "${track.name}": initRef is required on a locmaf track carrying packagingMetadata (LOCMAF-02 §5)`,
             );
         }
     } else if (track.locmafVersion !== undefined) {
