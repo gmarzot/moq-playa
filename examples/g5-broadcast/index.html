@@ -227,6 +227,8 @@
       border-bottom: 1px dotted #3a3a52; padding-bottom: 2px;
     }
     #adv-grid .sec:not(:first-child) { margin-top: 4px; }
+    /* Wrapped layout: a long unbroken heading breaks rather than being clipped. */
+    #adv-grid .sec { overflow-wrap: anywhere; }
     #adv-grid .row-start { grid-column-start: 1; }
     /* One line while it fits (main.ts measures): the headings share the first row, each over its own cells. */
     #adv-grid.one-line { grid-template-columns: repeat(var(--cols), auto); }
