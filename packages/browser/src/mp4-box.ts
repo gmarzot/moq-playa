@@ -105,7 +105,8 @@ export function trakTrackId(data: Uint8Array, trakStart: number, trakEnd: number
     if (size < 8) break;
     if (boxType(data, pos) === 'tkhd') {
       const version = data[pos + 8]!;
-      const trackIdOffset = version === 1 ? pos + 32 : pos + 20;
+      // Box header 8, version/flags 4, then creation and modification times: 8 bytes each in v1, 4 in v0.
+      const trackIdOffset = version === 1 ? pos + 28 : pos + 20;
       if (trackIdOffset + 4 <= trakEnd) {
         return readU32(data, trackIdOffset);
       }
