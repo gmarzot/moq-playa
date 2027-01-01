@@ -214,7 +214,9 @@
     .adv .diag > .diag-grid { padding: 2px 0 0; }
     /* Browser and relay metrics: columns by panel width; a heading takes a row of its own. */
     #adv-panel { container-type: inline-size; }
-    #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; }
+    /* Clipped: fitRow's one-line trial is wider than a phone, and that overflow
+       throws a phone page's scroll back to the top. */
+    #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; overflow: hidden; }
     @container (min-width: 350px) { #adv-grid { grid-template-columns: repeat(3, auto); } }
     @container (min-width: 450px) { #adv-grid { grid-template-columns: repeat(4, auto); } }
     @container (min-width: 680px) { #adv-grid { grid-template-columns: repeat(6, auto); } }

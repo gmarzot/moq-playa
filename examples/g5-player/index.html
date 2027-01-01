@@ -444,11 +444,12 @@
     @container (min-width: 900px) and (max-width: 1149.98px) {
       .diag-charts .chart-label { font-size: .72rem; }
     }
-    /* A phone-width column: labels wrap rather than clip. */
+    /* A phone-width column: labels wrap rather than clip, one part per line, so a
+       changing value cannot rewrap a label and move what is below it. */
     @container (max-width: 599.98px) {
       .diag-charts .chart-label { white-space: normal; }
       .diag-charts .chart-label.split2, .diag-charts .chart-label.split3 {
-        display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 12px;
+        display: flex; flex-direction: column; align-items: flex-start;
       }
     }
     /* Block so the underline spans the graph rather than the text; nowrap
@@ -491,7 +492,9 @@
     .adv .diag > .diag-grid { padding: 2px 0 0; }
     /* Browser and relay metrics: the playback metrics' columns; a heading takes a row of its own. */
     #adv-panel { container-type: inline-size; }
-    #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; }
+    /* Clipped: fitRow's one-line trial is wider than a phone, and that overflow
+       throws a phone page's scroll back to the top. */
+    #adv-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: space-between; overflow: hidden; }
     @container (min-width: 350px) { #adv-grid { grid-template-columns: repeat(3, auto); } }
     @container (min-width: 450px) { #adv-grid { grid-template-columns: repeat(4, auto); } }
     @container (min-width: 680px) { #adv-grid { grid-template-columns: repeat(6, auto); } }
