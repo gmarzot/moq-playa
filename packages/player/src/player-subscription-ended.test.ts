@@ -117,7 +117,7 @@ describe('which ended subscriptions are made again', () => {
     ['track ended', 0x2n, 18, false],
     ['subscription ended, a code up to draft 21', 0x3n, 18, false],
     ['subscription ended, gone in draft 22', 0x3n, 22, true],
-    ['going away: the new session resumes it', 0x4n, 18, false],
+    ['going away, with the session still up', 0x4n, 18, true],
     ['unauthorized', 0x1n, 18, false],
     ['malformed track', 0x12n, 18, false],
   ])('%s', async (_name, code, draft, again) => {
@@ -128,8 +128,20 @@ describe('which ended subscriptions are made again', () => {
     await t.done('hi', code, 'why');
     expect(t.subs().slice(before).map((s) => s.name)).toEqual(again ? ['hi'] : []);
     expect(t.actions).toEqual(again ? [{
-      type: 'track_resubscribe', trigger: 'internal_error', reason: 'why', trackName: 'hi', mediaType: 'video',
+      type: 'track_resubscribe', trigger: code === 0x4n ? 'going_away' : 'internal_error', reason: 'why', trackName: 'hi', mediaType: 'video',
     }] : []);
+    await t.player.destroy();
+  });
+
+  it('going away on a draining session: the next session resumes it', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const t = await boot(LADDER, { followNamespace: true });
+    await t.ok('hi');
+    const before = t.subs().length;
+    t.adapter.session.state = 'draining';
+    await t.done('hi', 0x4n, 'why');
+    expect(t.subs().slice(before)).toEqual([]);
+    expect(t.actions).toEqual([]);
     await t.player.destroy();
   });
 });

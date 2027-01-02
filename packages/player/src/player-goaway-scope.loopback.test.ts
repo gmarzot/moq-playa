@@ -11,18 +11,21 @@
  * reproduce this: the defect was in how an unscoped notification reached the
  * player's message dispatch, so both halves have to be exercised together.
  *
- * Re-issuing the migrated request is application policy; nothing here asserts
- * an automatic re-issue, because none is performed.
+ * A migrated media track or catalog is re-issued on this session when the GOAWAY
+ * names no relay or this one (§9.2: "or the current session if no URI is
+ * provided"), and at the named relay otherwise.
  *
  * Uses an internal relative testkit import by design — the testkit is not a
  * published export of @openmoq/webtransport.
  */
 
-import { describe, expect, it, vi } from 'vitest';
-import { SessionState } from '@openmoq/transport';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SessionState, varint } from '@openmoq/transport';
 import { connectedPair } from '../../webtransport/src/testkit/pair.js';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 import { MoqtPlayer } from './player.js';
+import type { MoqtPlayerConfig } from './config.js';
+import type { PlayerRecoveryAction } from './events.js';
 import type { MoqtConnection } from '@openmoq/webtransport';
 
 const td = new TextDecoder();
@@ -53,13 +56,16 @@ function requestStream(server: unknown, requestId: bigint): { writeMessage(m: un
   return ctx as { writeMessage(m: unknown): Promise<void> };
 }
 
-async function boot(draft: 18 | 22) {
+async function boot(draft: 18 | 22, extra: Partial<MoqtPlayerConfig> = {}) {
   const pair = await connectedPair(draft);
   const { client, server } = pair;
   const ids = new Map<string, bigint>();
-  server.onSubscribe = (id, _namespace, name) => { ids.set(td.decode(name), id); };
+  /** Every SUBSCRIBE the server saw, by track name, oldest first. */
+  const subscribes: string[] = [];
+  server.onSubscribe = (id, _namespace, name) => { ids.set(td.decode(name), id); subscribes.push(td.decode(name)); };
 
   const player = new MoqtPlayer({
+    ...extra,
     url: 'https://unused.example/moq', namespace: 'live/test', connection: client as unknown as MoqtConnection,
     createTransport: async () => ({}) as never, draftVersion: draft,
     catalogBootstrap: 'subscribe',
@@ -106,8 +112,16 @@ async function boot(draft: 18 | 22) {
   await server.acceptSubscribe(audioReq, audioAlias);
   await flush();
 
+  const actions: PlayerRecoveryAction[] = [];
+  player.on('recovery_action', ({ action }) => { actions.push(action); });
+  const goaway = async (requestId: bigint, newSessionUri = '') => {
+    await requestStream(server, requestId).writeMessage({ type: 'GOAWAY', newSessionUri, timeout: 0n });
+    await flush();
+    await flush();
+  };
+
   return {
-    ...pair, player, received, sessionEvents, closedByClient, requestGoaways, send,
+    ...pair, player, received, sessionEvents, closedByClient, requestGoaways, send, ids, subscribes, actions, goaway,
     catalogReq, videoReq, audioReq, videoAlias, audioAlias,
     async destroy() {
       await player.destroy();
@@ -210,5 +224,116 @@ describe.each([18, 22] as const)('draft-%i request-stream GOAWAY scope', (draft)
       expect(active.has(h.videoReq)).toBe(false);
       expect(active.has(h.audioReq)).toBe(true);
     } finally { await h.destroy(); }
+  });
+
+  describe('re-issue', () => {
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it.each([
+      ['no URI', ''],
+      ['a URI naming this relay', 'https://unused.example/moq'],
+    ])('with %s, a media track is subscribed again on this session', async (_name, uri) => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      const h = await boot(draft);
+      try {
+        await h.goaway(h.videoReq, uri);
+        await vi.waitFor(() => expect(h.ids.get('vide_1')).not.toBe(h.videoReq));
+        expect(h.subscribes.filter((n) => n === 'vide_1')).toHaveLength(2);
+        expect(h.subscribes.filter((n) => n === 'soun_2')).toHaveLength(1);
+        expect(h.actions).toEqual([{ type: 'track_resubscribe', trigger: 'going_away', trackName: 'vide_1', mediaType: 'video' }]);
+        await h.server.acceptSubscribe(h.ids.get('vide_1')!, 301n);
+        await flush();
+        await h.send(301n, Uint8Array.of(7), 5n);
+        await vi.waitFor(() => expect(h.received).toContainEqual({ track: 'vide_1', marker: 7 }));
+        expect(h.client.session.state).toBe(SessionState.ESTABLISHED);
+        expect(h.sessionEvents).toEqual([]);
+      } finally { await h.destroy(); }
+    });
+
+    it('with no URI, the catalog is asked for again on this session', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      const h = await boot(draft);
+      try {
+        await h.goaway(h.catalogReq);
+        await vi.waitFor(() => expect(h.subscribes.filter((n) => n === 'catalog')).toHaveLength(2));
+        expect(h.ids.get('catalog')).not.toBe(h.catalogReq);
+        expect(h.closedByClient).not.toContain(h.audioReq);
+        expect(h.sessionEvents).toEqual([]);
+      } finally { await h.destroy(); }
+    });
+
+    it('with a URI naming another relay and no connection factory, nothing is re-issued here', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      const h = await boot(draft);
+      try {
+        await h.goaway(h.videoReq, 'https://other.example/moq');
+        await new Promise((r) => setTimeout(r, 50));
+        await flush();
+        expect(h.subscribes.filter((n) => n === 'vide_1')).toHaveLength(1);
+        expect(h.requestGoaways).toEqual([{ requestId: h.videoReq, newSessionUri: 'https://other.example/moq', trackName: 'vide_1' }]);
+      } finally { await h.destroy(); }
+    });
+
+    it('a track ended GOING_AWAY with the session up is subscribed again here', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      const h = await boot(draft);
+      try {
+        await h.server.publishDone(h.videoReq, varint(0x4n), 'moving');
+        await flush();
+        await vi.waitFor(() => expect(h.subscribes.filter((n) => n === 'vide_1')).toHaveLength(2));
+        expect(h.actions).toEqual([{ type: 'track_resubscribe', trigger: 'going_away', reason: 'moving', trackName: 'vide_1', mediaType: 'video' }]);
+      } finally { await h.destroy(); }
+    });
+
+    it('a catalog ended GOING_AWAY with the session up is asked for again here, after its drain', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      const h = await boot(draft);
+      vi.useFakeTimers();
+      try {
+        await h.server.publishDone(h.catalogReq, varint(0x4n), 'moving');
+        await flush(64);
+        expect(h.subscribes.filter((n) => n === 'catalog')).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(10_001);
+        await flush(64);
+        expect(h.subscribes.filter((n) => n === 'catalog')).toHaveLength(2);
+      } finally { vi.useRealTimers(); await h.destroy(); }
+    });
+
+    it('a catalog ended GOING_AWAY after a session GOAWAY is left to the next session', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      const h = await boot(draft);
+      try {
+        await h.server.sendGoaway({ newSessionUri: '', ...(draft === 18 ? { requestId: 100n } : {}) });
+        await flush();
+        vi.useFakeTimers();
+        await h.server.publishDone(h.catalogReq, varint(0x4n), 'moving');
+        await flush(64);
+        await vi.advanceTimersByTimeAsync(10_001);
+        await flush(64);
+        expect(h.subscribes.filter((n) => n === 'catalog')).toHaveLength(1);
+      } finally { vi.useRealTimers(); await h.destroy(); }
+    });
+
+    it('with a URI naming another relay, the player moves there, and re-issues here if it cannot', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      let fail!: (err: Error) => void;
+      const migrate = vi.spyOn(MoqtPlayer.prototype as unknown as { migrateToUrl: (c: unknown, url: string) => Promise<void> }, 'migrateToUrl')
+        .mockImplementation(() => new Promise<void>((_resolve, reject) => { fail = reject; }));
+      const h = await boot(draft, { createConnection: () => ({}) as unknown as MoqtConnection });
+      try {
+        await h.goaway(h.videoReq, 'https://other.example/moq');
+        await h.goaway(h.audioReq, 'https://other.example/moq');
+        expect(migrate).toHaveBeenCalledTimes(1);
+        expect(migrate.mock.calls[0]![1]).toBe('https://other.example/moq');
+        await new Promise((r) => setTimeout(r, 50));
+        await flush();
+        expect(h.subscribes.filter((n) => n === 'vide_1' || n === 'soun_2')).toHaveLength(2);
+
+        fail(new Error('unreachable'));
+        await vi.waitFor(() => expect(h.subscribes.filter((n) => n === 'vide_1')).toHaveLength(2));
+        await vi.waitFor(() => expect(h.subscribes.filter((n) => n === 'soun_2')).toHaveLength(2));
+        expect(h.client.session.state).toBe(SessionState.ESTABLISHED);
+      } finally { await h.destroy(); }
+    });
   });
 });
