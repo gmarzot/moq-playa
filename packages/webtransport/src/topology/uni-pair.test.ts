@@ -1261,6 +1261,28 @@ describe('UniPairTopology — draft-18 GOAWAY (§10.4)', () => {
     expect(violations).toEqual(['second GOAWAY received on one request stream (§10.4)']);
   });
 
+  it('with holdOnGoaway, a peer reset of the held stream ends the request as its GOAWAY said, not as a stream failure', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const transport = new TransportSim();
+    let streamError: Error | undefined;
+    const closed: string[] = [];
+    topo.onStreamError = (e) => { streamError = e; };
+    topo.onRequestGoaway = () => {};
+    topo.onRequestClosed = (_id, disposition) => { closed.push(disposition); };
+    const a = session.subscribe(ns('live'), nm('vid'));
+    const handle = await topo.openRequest(transport, reqMessage(a), () => {}, { holdOnGoaway: true });
+    transport.bidi[0]!.push(okBytes(7n));
+    await handle.response;
+    transport.bidi[0]!.push(codec18.encode({ type: 'GOAWAY', newSessionUri: '', timeout: 100n } as ControlMessage));
+    await flush();
+    transport.bidi[0]!.resetReadable('GOING_AWAY');
+    await flush();
+    expect(streamError).toBeUndefined();
+    expect(closed).toEqual(['goaway']);
+    expect(topo.hasRequestStream(handle.requestId)).toBe(false);
+  });
+
   it('with holdOnGoaway, the owner closes a held request stream', async () => {
     const session = established();
     const topo = createUniPairTopology(session);

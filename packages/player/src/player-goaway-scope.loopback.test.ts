@@ -330,6 +330,26 @@ describe.each([18, 22] as const)('draft-%i request-stream GOAWAY scope', (draft)
       } finally { vi.useRealTimers(); await h.destroy(); }
     });
 
+    it('a relay reset of a held track during a move is no session failure', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      vi.spyOn(MoqtPlayer.prototype as unknown as { migrateToUrl: (c: unknown, url: string) => Promise<void> }, 'migrateToUrl')
+        .mockImplementation(() => new Promise<void>(() => {}));
+      const h = await boot(draft, { createConnection: () => ({}) as unknown as MoqtConnection });
+      const fatal: string[] = [];
+      h.player.on('error', (e) => { if (e.error.severity === 'fatal') fatal.push(e.error.message); });
+      try {
+        await h.goaway(h.audioReq, 'https://other.example/moq');
+        const contexts = (h.server as unknown as { inboundRequestContexts: Map<bigint, { abort(): Promise<void> }> }).inboundRequestContexts;
+        await contexts.get(h.audioReq)!.abort();
+        await flush();
+        await new Promise((r) => setTimeout(r, 20));
+        expect(fatal).toEqual([]);
+        expect(h.client.session.state).toBe(SessionState.ESTABLISHED);
+        await h.send(h.videoAlias, Uint8Array.of(6), 4n);
+        await vi.waitFor(() => expect(h.received).toContainEqual({ track: 'vide_1', marker: 6 }));
+      } finally { await h.destroy(); }
+    });
+
     it('moves to two different relays that both fail re-issue both tracks here', async () => {
       vi.spyOn(Math, 'random').mockReturnValue(0);
       const fails: Array<(err: Error) => void> = [];

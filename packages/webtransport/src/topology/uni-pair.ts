@@ -1537,6 +1537,16 @@ class RequestStreamContext {
         this.closedDeferred.resolve();
         return;
       }
+      // §9.2: after its GOAWAY the peer resets a held stream once its timeout is
+      // up. That ends the request as the GOAWAY said, not as a stream failure.
+      if (this.held && !(err instanceof ProtocolViolationError)) {
+        if (!this.writerFinished) {
+          this.writerFinished = true;
+          try { await this.writer.abort(err); } catch { /* already closed/aborted */ }
+        }
+        this.closedDeferred.resolve();
+        return;
+      }
       this.failure = err instanceof Error ? err : new Error(String(err));
       // §3.3.2: the stream FAILED (peer reset, early FIN with a pending response, an
       // unsolicited/wrong-typed reply, or a processing error). RESET our writable half
