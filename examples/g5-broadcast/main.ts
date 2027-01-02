@@ -711,6 +711,10 @@ let retryRefusedNamespace: ((delayMs: number, why: string) => void) | null = nul
 let namespaceGoaway: ((notice: GoawayNotice, from: MoqtConnection) => void) | null = null;
 /** The announcement a re-announce replaces, withdrawn once the new one is accepted. */
 let withdrawReplaced: (() => void) | null = null;
+/** A move waiting for the relay it moves to to accept the namespace; settled with the refusal, if any. */
+let nsAcceptance: { readonly rid: string; readonly settle: (refusal?: Error) => void } | null = null;
+/** Longest a move waits for that acceptance before it fails and the old session stays. */
+const MOVE_ACCEPT_MS = 5_000;
 let nsBadgeState: { tone: BadgeTone; detail: string } = { tone: 'idle', detail: 'PUBLISH_NAMESPACE not sent' };
 /** The MoQT session itself: SETUP, established, or closed. */
 let setupBadgeState: { tone: BadgeTone; detail: string } = { tone: 'idle', detail: 'No session' };
@@ -1583,6 +1587,22 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
    * session in its own time, and the reconnect comes back to it. A failed move
    * is tried again while the old session is open.
    */
+  /** Settles when the relay answers PUBLISH_NAMESPACE `rid`: rejects on a refusal, or after {@link MOVE_ACCEPT_MS}. */
+  function namespaceAccepted(rid: string): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => waiter.settle(new Error(`no PUBLISH_NAMESPACE reply in ${MOVE_ACCEPT_MS / 1000} s`)), MOVE_ACCEPT_MS);
+      const waiter = {
+        rid,
+        settle: (refusal?: Error): void => {
+          clearTimeout(timer);
+          if (nsAcceptance === waiter) nsAcceptance = null;
+          if (refusal) reject(refusal); else resolve();
+        },
+      };
+      nsAcceptance = waiter;
+    });
+  }
+
   function followGoaway(uri: string, from: MoqtConnection, tryNo: number): void {
     if (currentAttempt !== attempt || moving || reopening || reconnectTimer !== null) return;
     const target = uri ? webTransportUri(uri) : '';
@@ -1596,7 +1616,9 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       log(`${invalid}; publishing here until the relay closes the session`);
       return;
     }
-    const prior = { connection, currentConnection, currentTransport, resolvedRelayUrl, nsRequestId };
+    const prior = {
+      connection, currentConnection, currentTransport, resolvedRelayUrl, nsRequestId, retryRefusedNamespace, namespaceGoaway,
+    };
     moving = true;
     closedDuringMove = false;
     replacementClosed = false;
@@ -1623,7 +1645,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       pendingGoaway = null;
       log(`Move to ${target} failed: ${(err as Error)?.message ?? err}`);
       if (currentAttempt !== attempt) return;
-      ({ connection, currentConnection, currentTransport, resolvedRelayUrl, nsRequestId } = prior);
+      ({ connection, currentConnection, currentTransport, resolvedRelayUrl, nsRequestId, retryRefusedNamespace, namespaceGoaway } = prior);
       // Not announced here: a reconnect, which alternates with the page's own relay, does better than staying.
       if (closedDuringMove || announcedOn !== from) {
         closedDuringMove = false;
@@ -1815,6 +1837,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         if (msg.type === 'REQUEST_OK' || msg.type === 'PUBLISH_NAMESPACE_OK') {
           requests.responded('publish-namespace', BigInt(rid as bigint));
           nsBadgeState = { tone: 'ok', detail: `PUBLISH_NAMESPACE reqId=${nsRequestId} · ${msg.type}` };
+          if (nsAcceptance?.rid === nsRequestId) nsAcceptance.settle();
           const withdraw = withdrawReplaced;
           withdrawReplaced = null;
           withdraw?.();
@@ -1822,6 +1845,11 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
           requests.responded('publish-namespace', BigInt(rid as bigint), BigInt((msg as { errorCode?: bigint | number }).errorCode ?? 0));
           const why = (msg as { errorReason?: string; reasonPhrase?: string }).errorReason
             ?? (msg as { reasonPhrase?: string }).reasonPhrase ?? '';
+          // A move fails on a refusal: the old session keeps publishing.
+          if (nsAcceptance?.rid === nsRequestId) {
+            nsAcceptance.settle(new Error(`PUBLISH_NAMESPACE refused: ${why}`.trim()));
+            return;
+          }
           const delayMs = msg.type === 'REQUEST_ERROR' ? refusalRetryDelayMs(msg.retryInterval) : null;
           if (delayMs !== null && retryRefusedNamespace) {
             retryRefusedNamespace(delayMs, why);
@@ -2195,7 +2223,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         if (nsRetryTimer !== null) clearTimeout(nsRetryTimer);
         nsRetryTimer = setTimeout(() => {
           nsRetryTimer = null;
-          void nsConn.publishNamespace(nsBytes).then((rid) => {
+          void nsConn.publishNamespace(nsBytes, { holdOnGoaway: true }).then((rid) => {
             tally?.sent('publish-namespace', BigInt(rid));
             // Stopped while it was in flight: withdraw it and leave a newer broadcast's state alone.
             if (nsRetired) {
@@ -2257,6 +2285,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       nsBadgeState = { tone: 'wait', detail: `PUBLISH_NAMESPACE reqId=${nsRid} sent; awaiting the relay's reply` };
       ctx.throwIfCancelled();
       log(`PUBLISH_NAMESPACE sent, waiting for relay response...`);
+      // A move leaves the old session only once the relay it moves to has taken the namespace.
+      if (moving) await namespaceAccepted(String(nsRid));
     },
 
     // 5. Wire encoder output → MoQ publish. WebCodecs chunk callbacks are
