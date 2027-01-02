@@ -171,6 +171,77 @@ describe.each([18, 22] as const)('draft-%i request-scope GOAWAY notice', (versio
     } finally { await client.close(); await server.close(); }
   });
 
+  it('a subscription opened with holdOnGoaway stays open and delivering after its GOAWAY', async () => {
+    const { client, server, errors } = await connectedPair(version);
+    const seen = observe(client);
+    let subId = -1n;
+    server.onSubscribe = (requestId) => { subId = requestId; void server.acceptSubscribe(requestId, 77n); };
+    const objects: bigint[] = [];
+    client.onObject = (_sid, obj) => { if (obj.kind === 'data') objects.push(BigInt(obj.objectId)); };
+    const closed: bigint[] = [];
+    server.onSubscribeClosed = (requestId) => { closed.push(requestId); };
+    try {
+      const rid = await client.subscribe(ns('live'), nm('video'), { holdOnGoaway: true });
+      await flush();
+      await peerRequestStream(server, subId).writeMessage({ type: 'GOAWAY', newSessionUri: 'https://b.example/moq', timeout: 0n });
+      await flush();
+
+      const notice = seen.notices[0]!.notice;
+      expect(notice.scope === 'request' && notice.held).toBe(true);
+      const stream = await server.openSubgroup(77n, 1n, 0n, { publisherPriority: 128 });
+      await server.sendObject(stream, 3n, Uint8Array.of(1));
+      await server.closeSubgroup(stream);
+      await flush();
+      expect(objects).toContain(3n);
+      expect(closed).toEqual([]);
+
+      await client.unsubscribe(rid);
+      await flush();
+      expect(closed).toEqual([subId]);
+      expect(errors).toEqual([]);
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it('a namespace published with holdOnGoaway stays published after its GOAWAY until withdrawn', async () => {
+    const { client, server, errors } = await connectedPair(version);
+    const seen = observe(client);
+    let nsId = -1n;
+    server.onPublishNamespace = (requestId) => { nsId = requestId; };
+    const contexts = (server as unknown as { inboundRequestContexts: Map<bigint, unknown> }).inboundRequestContexts;
+    try {
+      const rid = await client.publishNamespace(ns('live'), { holdOnGoaway: true });
+      await flush();
+      await peerRequestStream(server, nsId).writeMessage({ type: 'GOAWAY', newSessionUri: '', timeout: 0n });
+      await flush();
+
+      const notice = seen.notices[0]!.notice;
+      expect(notice.scope === 'request' && notice.held).toBe(true);
+      expect(contexts.has(nsId)).toBe(true);
+
+      await client.publishNamespaceDone(rid);
+      await flush();
+      expect(contexts.has(nsId)).toBe(false);
+      expect(errors).toEqual([]);
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it('without holdOnGoaway, the request is torn down as its GOAWAY arrives', async () => {
+    const { client, server } = await connectedPair(version);
+    const seen = observe(client);
+    let nsId = -1n;
+    server.onPublishNamespace = (requestId) => { nsId = requestId; };
+    const contexts = (server as unknown as { inboundRequestContexts: Map<bigint, unknown> }).inboundRequestContexts;
+    try {
+      await client.publishNamespace(ns('live'));
+      await flush();
+      await peerRequestStream(server, nsId).writeMessage({ type: 'GOAWAY', newSessionUri: '', timeout: 0n });
+      await flush();
+      const notice = seen.notices[0]!.notice;
+      expect(notice.scope === 'request' && notice.held).toBeFalsy();
+      expect(contexts.has(nsId)).toBe(false);
+    } finally { await client.close(); await server.close(); }
+  });
+
   it('rejects a second GOAWAY on one request stream, even coalesced into one read', async () => {
     // §10.4 / §9.2: at most one GOAWAY per request stream. The first tears the
     // stream down, so a duplicate already decoded from the same receive must
