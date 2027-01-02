@@ -2595,7 +2595,7 @@ async function main(): Promise<void> {
       cusTarget.textContent = targetNowMs ? `${targetNowMs}` : '—';
       // Own strings only — no remote input reaches this, so markup is safe here.
       cusCushion.innerHTML = audioOut || rateNow !== 1
-        ? `rate: <b${chaseRate > 1 ? '' : ' class="idle"'}>${chaseRate.toFixed(2)}x</b>`
+        ? `<span class="wide">rate: </span><b${chaseRate > 1 ? '' : ' class="idle"'}>${chaseRate.toFixed(2)}x</b>`
         : '';
       // Nothing is on screen to be late: a figure here would describe arrivals only.
       const STALLED = 'stalled';
@@ -2604,7 +2604,14 @@ async function main(): Promise<void> {
       const shown = (v: number): string => shownLatencyMs(v).toFixed(0);
       latVal.textContent = frozen ? STALLED : clockFault ? CLOCK : latVals.length ? shown(percentile(latVals, 0.5)) : '—';
       latP95.textContent = frozen ? STALLED : clockFault ? CLOCK : latVals.length ? shown(percentile(latVals, 0.95)) : '—';
-      latKind.textContent = relativeDelay ? 'relative delay' : 'latency';
+      // Own strings only; the short word is for a phone-width label.
+      const kind = relativeDelay ? 'relative' : 'latency';
+      if (latKind.dataset.kind !== kind) {
+        latKind.dataset.kind = kind;
+        latKind.innerHTML = relativeDelay
+          ? '<span class="wide">relative delay</span><span class="narrow">rel delay</span>'
+          : '<span class="wide">latency</span><span class="narrow">lat</span>';
+      }
       latScreen.textContent = frozen ? STALLED : relativeDelay ? '—' : clockFault ? CLOCK
         : screenVals.length ? shown(percentile(screenVals, 0.5))
         : cmafPlayoutMs != null ? `≈${shown(cmafPlayoutMs)}` : '—';
