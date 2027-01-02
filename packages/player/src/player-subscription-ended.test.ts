@@ -133,6 +133,19 @@ describe('which ended subscriptions are made again', () => {
     await t.player.destroy();
   });
 
+  it('going away with warm start on draft 22: subscribed again from the current group', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const t = await boot(LADDER, { warmStartCurrentGroup: true, subscriptionFilter: { type: 'LargestObject' } as never }, 22);
+    await t.ok('hi');
+    const before = t.subs().length;
+    await t.done('hi', 0x4n, 'moving');
+    const again = t.subs().slice(before);
+    expect(again.map((s) => s.name)).toEqual(['hi']);
+    expect(again[0]!.options.subscriptionFilter).toMatchObject({ type: 'LargestObject' });
+    expect(again[0]!.options.fill).toBeDefined();
+    await t.player.destroy();
+  });
+
   it('going away on a draining session: the next session resumes it', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(0);
     const t = await boot(LADDER, { followNamespace: true });

@@ -248,7 +248,12 @@ export type GoawayNotice = {
   readonly timeoutMs?: bigint;
 } & (
   | { readonly scope: 'session'; readonly requestId?: never }
-  | { readonly scope: 'request'; readonly requestId: bigint }
+  | {
+    readonly scope: 'request'; readonly requestId: bigint;
+    /** The request was opened with `holdOnGoaway` and is still open and delivering:
+     *  the application closes it once re-issued, or the peer resets it. */
+    readonly held?: boolean;
+  }
 );
 
 /** Snapshot a session-scope notice from an accepted control-stream GOAWAY. The
@@ -262,10 +267,11 @@ function sessionGoawayNotice(msg: Goaway): GoawayNotice {
 
 /** Snapshot a request-scope notice. `requestId` comes from the stream context
  *  that carried the message, never from the wire. */
-function requestGoawayNotice(requestId: bigint, msg: Goaway): GoawayNotice {
-  return msg.timeout === undefined
+function requestGoawayNotice(requestId: bigint, msg: Goaway, held: boolean): GoawayNotice {
+  const notice: GoawayNotice = msg.timeout === undefined
     ? { scope: 'request', requestId, newSessionUri: msg.newSessionUri }
     : { scope: 'request', requestId, newSessionUri: msg.newSessionUri, timeoutMs: msg.timeout };
+  return held ? { ...notice, held: true } : notice;
 }
 
 /**
@@ -366,6 +372,16 @@ export interface RequestOwnershipOptions {
  * - `onDrained` requires `terminalDelivery: 'drain'`; providing it alone throws
  *   before any request allocation or wire emission.
  */
+/**
+ * Draft 18 and later: keep the subscription's request stream open when a GOAWAY
+ * arrives on it after SUBSCRIBE_OK, so it delivers until the application has
+ * re-issued it elsewhere and unsubscribes (§9.2: re-issue, then close the old
+ * stream). Without it the stream is torn down as the GOAWAY arrives.
+ */
+export interface HoldOnGoawayOptions {
+  holdOnGoaway?: boolean;
+}
+
 export interface TerminalDeliveryOptions {
   terminalDelivery?: 'drain';
   onDrained?: (requestId: bigint) => void;
@@ -1500,6 +1516,8 @@ export class MoqtConnection {
 
   /** Subscriptions opted into terminal drain, by request ID (§ terminal drain). */
   private readonly drainConfigs = new Map<bigint, { onDrained: ((requestId: bigint) => void) | null }>();
+  /** Subscriptions opened with `holdOnGoaway`, until their request stream is opened. */
+  private readonly holdOnGoawayRequests = new Set<bigint>();
   /** Live per-alias drain state; presence also blocks alias reuse. */
   private readonly drainingAliases = new Map<bigint, AliasDrainState>();
   /**
@@ -1916,7 +1934,7 @@ export class MoqtConnection {
   async subscribe(
     namespace: Uint8Array[],
     name: Uint8Array,
-    options?: SubscribeOptions & RequestOwnershipOptions & TerminalDeliveryOptions,
+    options?: SubscribeOptions & RequestOwnershipOptions & TerminalDeliveryOptions & HoldOnGoawayOptions,
   ): Promise<bigint> {
     // Terminal-delivery validation runs BEFORE any allocation or emission:
     // silently ignoring a dangling onDrained would hide bugs.
@@ -1929,9 +1947,10 @@ export class MoqtConnection {
       options = await this.authorize({ operation: 'SUBSCRIBE', namespace, trackName: name }, options);
     }
     const { sessionOptions, onRequestId } = splitOwnership(options);
-    const { terminalDelivery, onDrained, ...restSession } =
-      (sessionOptions ?? {}) as SubscribeOptions & TerminalDeliveryOptions;
+    const { terminalDelivery, onDrained, holdOnGoaway, ...restSession } =
+      (sessionOptions ?? {}) as SubscribeOptions & TerminalDeliveryOptions & HoldOnGoawayOptions;
     const { requestId, actions } = this.session.subscribe(namespace, name, restSession as SubscribeOptions);
+    if (holdOnGoaway && isRequestStreamDraft(this.session.draftVersion)) this.holdOnGoawayRequests.add(requestId);
     this.pendingGenericSubscriptions.add(requestId);
     this.registerPendingSubscription(requestId);
     if (terminalDelivery === 'drain') {
@@ -1942,6 +1961,7 @@ export class MoqtConnection {
       await this.emitRequestOrRollback(requestId, () => this.sendSubscribeActions(actions));
     } catch (err) {
       this.drainConfigs.delete(requestId);
+      this.holdOnGoawayRequests.delete(requestId);
       this.pendingGenericSubscriptions.delete(requestId);
       this.settlePendingAliasOwnership(requestId);
       throw err;
@@ -2072,10 +2092,12 @@ export class MoqtConnection {
     message: ControlMessage,
     onRollback?: () => void,
   ): Promise<void> {
+    const holdOnGoaway = this.holdOnGoawayRequests.delete(requestId);
     try {
       const stream = await this.uniPair!.openRequest(
         this.transport!, message,
         (m) => this.deliverRequestResponse(m, requestId),
+        { holdOnGoaway },
       );
       this.routeRequestResponse(stream); // always attach a handler (no unhandled rejection)
     } catch (err) {
@@ -2204,7 +2226,7 @@ export class MoqtConnection {
     // raw. WebTransport does not expose QUIC stream IDs to JavaScript, so the
     // record carries the same synthetic control-stream identity the adapter
     // already uses for request-stream control messages.
-    const notice = requestGoawayNotice(err.requestId, goaway);
+    const notice = requestGoawayNotice(err.requestId, goaway, err.held);
     this.qlogGoaway(goaway);
     // Validate BEFORE any application callback. A failure must CLOSE the session
     // rather than throw: the topology marks the stream cancelled before invoking
@@ -2213,6 +2235,12 @@ export class MoqtConnection {
     const violation = this.requestGoawayViolation(goaway);
     if (violation) {
       this.handleControlStreamViolation(violation);
+      return;
+    }
+    // A held request stays open: nothing of it is settled until it closes.
+    if (err.held) {
+      this.containObserver(() => this.onMessage?.(err.goaway as ControlMessage));
+      this.deliverGoawayNotice(notice);
       return;
     }
     // Per-request settlement. This is NOT a subscription-state change: §10.4 and

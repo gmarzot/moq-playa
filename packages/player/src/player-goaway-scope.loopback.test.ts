@@ -239,6 +239,8 @@ describe.each([18, 22] as const)('draft-%i request-stream GOAWAY scope', (draft)
         await h.goaway(h.videoReq, uri);
         await vi.waitFor(() => expect(h.ids.get('vide_1')).not.toBe(h.videoReq));
         expect(h.subscribes.filter((n) => n === 'vide_1')).toHaveLength(2);
+        // §9.2: the old request's stream is closed by the player.
+        await vi.waitFor(() => expect(h.closedByClient).toContain(h.videoReq));
         expect(h.subscribes.filter((n) => n === 'soun_2')).toHaveLength(1);
         expect(h.actions).toEqual([{ type: 'track_resubscribe', trigger: 'going_away', trackName: 'vide_1', mediaType: 'video' }]);
         await h.server.acceptSubscribe(h.ids.get('vide_1')!, 301n);
@@ -247,6 +249,20 @@ describe.each([18, 22] as const)('draft-%i request-stream GOAWAY scope', (draft)
         await vi.waitFor(() => expect(h.received).toContainEqual({ track: 'vide_1', marker: 7 }));
         expect(h.client.session.state).toBe(SessionState.ESTABLISHED);
         expect(h.sessionEvents).toEqual([]);
+      } finally { await h.destroy(); }
+    });
+
+    it.runIf(draft === 18)('a re-subscribe refused as a duplicate (the old one not yet closed at the relay) is asked for again', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      const h = await boot(draft);
+      try {
+        await h.goaway(h.videoReq);
+        await vi.waitFor(() => expect(h.ids.get('vide_1')).not.toBe(h.videoReq));
+        const refused = h.ids.get('vide_1')!;
+        await h.server.rejectSubscribe(refused, 0x19n, 'duplicate subscription');
+        await flush();
+        await vi.waitFor(() => expect(h.subscribes.filter((n) => n === 'vide_1')).toHaveLength(3), { timeout: 3000 });
+        expect(h.ids.get('vide_1')).not.toBe(refused);
       } finally { await h.destroy(); }
     });
 
@@ -390,8 +406,13 @@ describe.each([18, 22] as const)('draft-%i request-stream GOAWAY scope', (draft)
         await new Promise((r) => setTimeout(r, 50));
         await flush();
         expect(h.subscribes.filter((n) => n === 'vide_1' || n === 'soun_2')).toHaveLength(2);
+        // The moved tracks are held open and keep playing here until the move takes over.
+        expect(h.closedByClient).toEqual([]);
+        await h.send(h.videoAlias, Uint8Array.of(8), 3n);
+        await vi.waitFor(() => expect(h.received).toContainEqual({ track: 'vide_1', marker: 8 }));
 
         fail(new Error('unreachable'));
+        await vi.waitFor(() => expect(h.closedByClient).toEqual(expect.arrayContaining([h.videoReq, h.audioReq])));
         await vi.waitFor(() => expect(h.subscribes.filter((n) => n === 'vide_1')).toHaveLength(2));
         await vi.waitFor(() => expect(h.subscribes.filter((n) => n === 'soun_2')).toHaveLength(2));
         expect(h.client.session.state).toBe(SessionState.ESTABLISHED);

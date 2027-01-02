@@ -1234,6 +1234,65 @@ describe('UniPairTopology — draft-18 GOAWAY (§10.4)', () => {
     expect(streamError).toBeUndefined();
   });
 
+  it('with holdOnGoaway, an accepted request stays open after its GOAWAY until the owner closes it; a second GOAWAY is still fatal', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const transport = new TransportSim();
+    let streamError: Error | undefined;
+    let goaway: RequestGoawayError | undefined;
+    const violations: string[] = [];
+    topo.onStreamError = (e) => { streamError = e; };
+    topo.onRequestGoaway = (e) => { goaway = e; };
+    topo.onRequestGoawayViolation = (reason) => { violations.push(reason); };
+
+    const a = session.subscribe(ns('live'), nm('vid'));
+    const handle = await topo.openRequest(transport, reqMessage(a), () => {}, { holdOnGoaway: true });
+    transport.bidi[0]!.push(okBytes(7n));
+    await handle.response;
+    transport.bidi[0]!.push(codec18.encode({ type: 'GOAWAY', newSessionUri: 'https://b.example/moq', timeout: 0n } as ControlMessage));
+    await flush();
+
+    expect(goaway!.held).toBe(true);
+    expect(topo.hasRequestStream(handle.requestId)).toBe(true);
+    expect(streamError).toBeUndefined();
+
+    transport.bidi[0]!.push(codec18.encode({ type: 'GOAWAY', newSessionUri: '', timeout: 0n } as ControlMessage));
+    await flush();
+    expect(violations).toEqual(['second GOAWAY received on one request stream (§10.4)']);
+  });
+
+  it('with holdOnGoaway, the owner closes a held request stream', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const transport = new TransportSim();
+    topo.onRequestGoaway = () => {};
+    const a = session.subscribe(ns('live'), nm('vid'));
+    const handle = await topo.openRequest(transport, reqMessage(a), () => {}, { holdOnGoaway: true });
+    transport.bidi[0]!.push(okBytes(7n));
+    await handle.response;
+    transport.bidi[0]!.push(codec18.encode({ type: 'GOAWAY', newSessionUri: '', timeout: 0n } as ControlMessage));
+    await flush();
+    expect(topo.hasRequestStream(handle.requestId)).toBe(true);
+    await topo.cancelRequest(handle.requestId);
+    expect(topo.hasRequestStream(handle.requestId)).toBe(false);
+  });
+
+  it('with holdOnGoaway, a GOAWAY before the first response still tears the request down', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const transport = new TransportSim();
+    let goaway: RequestGoawayError | undefined;
+    topo.onRequestGoaway = (e) => { goaway = e; };
+    const a = session.subscribe(ns('live'), nm('vid'));
+    const handle = await topo.openRequest(transport, reqMessage(a), () => {}, { holdOnGoaway: true });
+    handle.response.catch(() => {});
+    transport.bidi[0]!.push(codec18.encode({ type: 'GOAWAY', newSessionUri: '', timeout: 0n } as ControlMessage));
+    await flush();
+    expect(goaway!.held).toBe(false);
+    await expect(handle.response).rejects.toBeInstanceOf(RequestGoawayError);
+    expect(topo.hasRequestStream(handle.requestId)).toBe(false);
+  });
+
   it('a GOAWAY on one REQUEST stream leaves an unrelated request stream free to match its own response', async () => {
     const session = established();
     const topo = createUniPairTopology(session);

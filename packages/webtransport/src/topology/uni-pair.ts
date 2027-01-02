@@ -157,7 +157,12 @@ export class PeerSetupRejectedError extends Error {
  * performed here — that remains application policy.
  */
 export class RequestGoawayError extends Error {
-  constructor(readonly requestId: bigint, readonly goaway: DecodedControlMessage) {
+  constructor(
+    readonly requestId: bigint,
+    readonly goaway: DecodedControlMessage,
+    /** The stream stays open and keeps delivering until its owner closes it or the peer resets it. */
+    readonly held = false,
+  ) {
     super(`request stream ${requestId} received GOAWAY (per-request migration requested)`);
     this.name = 'RequestGoawayError';
   }
@@ -547,6 +552,7 @@ export class UniPairTopology {
     transport: WebTransportLike,
     message: ControlMessage,
     onResponse: ResponseProcessor,
+    options: { holdOnGoaway?: boolean } = {},
   ): Promise<RequestStream> {
     // The response processor is REQUIRED (not optional): it is the wire-order
     // acknowledgement the read loop awaits before the next frame. Making it
@@ -565,6 +571,7 @@ export class UniPairTopology {
     const pending = this.beginOpen(requestId);
     const stream = this.takeOpenedStream(await this.createRequestStream(transport, pending, epoch), pending);
     const ctx = new RequestStreamContext(stream, this.codec, message.type, requestId);
+    ctx.holdOnGoaway = options.holdOnGoaway === true;
     this.contexts.set(requestId, ctx);
     // A peer-initiated REQUEST_UPDATE on this stream (§10.9, PUBLISH only) is
     // surfaced to the owner stamped with the ORIGINAL request's ID for correlation.
@@ -1170,6 +1177,10 @@ class RequestStreamContext {
   private terminalSeen = false;
   /** A GOAWAY has already been observed on this stream (§10.4: at most one). */
   private goawaySeen = false;
+  /** Keep an accepted request open after a GOAWAY, for its owner to close once re-issued. */
+  holdOnGoaway = false;
+  /** A GOAWAY arrived and the stream was kept open: it is read on as before. */
+  private held = false;
 
   /** The opener was rejected: the FIRST response was REQUEST_ERROR. Once every
    *  already-queued update response has settled, our writable is FINned. */
@@ -1345,7 +1356,7 @@ class RequestStreamContext {
               );
               return;
             }
-            continue;
+            if (!this.held) continue;
           }
           // A peer-initiated REQUEST_UPDATE is a stream-scoped REQUEST, not a
           // response — it must NOT be FIFO-matched against our local operations.
@@ -1429,6 +1440,14 @@ class RequestStreamContext {
             // a second one lives at the top of this drain, so it also catches a
             // duplicate that arrives behind other already-decoded frames.
             this.goawaySeen = true;
+            // §9.2: the endpoint re-issues the request, then closes this stream;
+            // a held subscription delivers until then.
+            if (this.holdOnGoaway && this.firstResponseSeen && !this.rejectedTerminal && this.queue.length === 0) {
+              this.held = true;
+              try { await this.onGoaway?.(new RequestGoawayError(this.requestId, message, true)); }
+              catch { /* owner failure must not strand this stream */ }
+              continue;
+            }
             this.cancelled = true; // graceful teardown — suppress read-loop failure handling
             const reason = new RequestGoawayError(this.requestId, message);
             // Surface the per-request migration signal to the owner FIRST, regardless
@@ -1488,7 +1507,7 @@ class RequestStreamContext {
         // A GOAWAY ended this stream: the batch has been fully inspected and
         // `closed` is already resolved. Returning here keeps the contract that no
         // further read is issued to hunt for more frames.
-        if (this.goawaySeen) return;
+        if (this.goawaySeen && !this.held) return;
         if (done) {
           // A local cancel drains the queue and resolves `closed` itself; a
           // peer-side early end with responses still pending is a failure.

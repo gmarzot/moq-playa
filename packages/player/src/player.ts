@@ -312,6 +312,8 @@ interface PendingAudioSwitch {
 /** PUBLISH_DONE reasons after which the track is subscribed again. */
 type ResubscribeTrigger = Extract<PlayerRecoveryAction, { type: 'track_resubscribe' }>['trigger'];
 interface EndedSubscription { readonly trigger: ResubscribeTrigger; readonly reason?: string }
+/** A media track a request GOAWAY moved; `heldRequestId` is its old request, still open. */
+interface MovedTrack { readonly name: string; readonly type: 'video' | 'audio'; readonly heldRequestId?: bigint }
 /** Why a media track is re-subscribed. */
 type ResubscribeCause = 'too_far_behind' | 'publish_done' | 'liveness' | 'migration' | 'refused' | 'namespace_return';
 
@@ -1011,7 +1013,7 @@ export class MoqtPlayer {
   /** What request GOAWAYs naming another relay moved there; re-issued on this session if that move fails. */
   private leaving: {
     readonly conn: MoqtConnection; readonly uri: string;
-    readonly media: Map<string, 'video' | 'audio'>; readonly catalog: boolean;
+    readonly media: Map<string, MovedTrack>; readonly catalog: boolean;
   } | null = null;
   /** The next try at leaving the draining session, after a failed one. */
   private goawayRetry: ReturnType<typeof setTimeout> | null = null;
@@ -5082,7 +5084,7 @@ export class MoqtPlayer {
    * so that is left out and set once the fill is in ({@link applyDeliveryTimeout}).
    */
   private mediaSubscribeOptions(isLive: boolean, fill = false) {
-    const options = { ...defaultMediaSubscriptionFilter(isLive), ...buildSubscribeOptions(this.config) };
+    const options = { ...defaultMediaSubscriptionFilter(isLive), ...buildSubscribeOptions(this.config), holdOnGoaway: true };
     if (!fill) return options;
     const { deliveryTimeout: _later, ...rest } = options;
     return { ...rest, fill: CURRENT_GROUP_FILL };
@@ -9785,7 +9787,7 @@ export class MoqtPlayer {
       return;
     }
     if (notice.scope === 'request') {
-      this.handleRequestGoaway(notice.requestId, notice.newSessionUri, conn);
+      this.handleRequestGoaway(notice.requestId, notice.newSessionUri, conn, notice.held === true);
       return;
     }
     this.handleSessionGoaway(notice.newSessionUri, conn);
@@ -9903,16 +9905,41 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-transport-18 §10.4
    * @see draft-ietf-moq-transport-22 §9.2, §6.6.1
    */
-  private handleRequestGoaway(requestId: bigint, newSessionUri: string, conn: MoqtConnection): void {
+  private handleRequestGoaway(requestId: bigint, newSessionUri: string, conn: MoqtConnection, held = false): void {
     const sub = this.activeSubscriptions.get(requestId);
     const trackName = sub?.trackName;
     this.log.info(
-      'GOAWAY on request %s (track=%s), uri=%s',
-      String(requestId), trackName ?? '(unknown)', newSessionUri || '(current session)',
+      'GOAWAY on request %s (track=%s), uri=%s%s',
+      String(requestId), trackName ?? '(unknown)', newSessionUri || '(current session)', held ? ', held' : '',
     );
-    // The adapter has already settled its own request state. Retire the
-    // player's bookkeeping for this one request only; the peer is migrating it,
-    // so it is no longer being served on this session.
+    const media = sub && (sub.mediaType === 'video' || sub.mediaType === 'audio')
+      ? { name: sub.trackName, type: sub.mediaType } : undefined;
+    // The catalog's retrieval is addressed either through its SUBSCRIBE or
+    // through the bootstrap FETCH/FILL that feeds it.
+    const isCatalogSubscribe = this.catalogRequestId === requestId;
+    const isBootstrapFetch = this.bootstrapFetch?.reqId === requestId;
+    const catalog = isCatalogSubscribe || isBootstrapFetch;
+    const target = (media !== undefined || catalog) && this.sessionStaysUp(conn)
+      ? this.requestGoawayTarget(requestId, newSessionUri, conn) : null;
+    const report = (): void => {
+      this.emitter.emit('request_goaway', {
+        type: 'request_goaway',
+        requestId,
+        newSessionUri,
+        ...(trackName !== undefined ? { trackName } : {}),
+      });
+    };
+    // A held media track moving to another relay plays on here until the move takes it over.
+    if (held && media !== undefined && target !== null && target !== 'here') {
+      report();
+      this.moveForRequest(conn, target, { ...media, heldRequestId: requestId }, false);
+      return;
+    }
+    // §9.2: the old stream is closed once the request is re-issued; closing it
+    // first keeps draft 18 from refusing the re-issue as a duplicate subscription.
+    if (held) void this.unsubscribeOn(conn, requestId).catch(() => { /* already gone */ });
+    // Retire the player's bookkeeping for this one request only; the peer is
+    // migrating it, so it is no longer being served on this session.
     //
     // `retireMediaSubscription` covers the subscription-general owners —
     // activeSubscriptions, pendingMediaSubs, the subscription manager, parked
@@ -9922,10 +9949,6 @@ export class MoqtPlayer {
     this.retireMediaSubscription(requestId, conn);
     this.activeSubscriptions.delete(requestId);
     this.retireOwnedRequest(requestId);
-    // The catalog's retrieval is addressed either through its SUBSCRIBE or
-    // through the bootstrap FETCH/FILL that feeds it.
-    const isCatalogSubscribe = this.catalogRequestId === requestId;
-    const isBootstrapFetch = this.bootstrapFetch?.reqId === requestId;
     // A staged recovery candidate carries its OWN request identity, separate
     // from the active catalog's, and has its own retirement lifecycle.
     const recovery = this.catalogRecovery;
@@ -9942,9 +9965,8 @@ export class MoqtPlayer {
       }
       // Retire the RETRIEVAL too, not just its identity. The coordinator owns an
       // inactivity timer and a legacy-resubscribe fallback: left running, it
-      // reissues the catalog SUBSCRIBE on the OLD session, which is neither the
-      // migration the peer asked for (§10.4 / §9.2 point it at the supplied URI)
-      // nor the no-automatic-reissue policy this path promises.
+      // reissues the catalog SUBSCRIBE on the OLD session even when the GOAWAY
+      // named another relay (§10.4 / §9.2 point it at the supplied URI).
       //
       // Deliberately NOT cancelCatalogBootstrap(): its generation bump is a
       // SHARED token, also observed by subscribeToMediaTracks and
@@ -9966,41 +9988,40 @@ export class MoqtPlayer {
     if (this.timelineRequestId === requestId) {
       this.timelineRequestId = null;
     }
-    this.emitter.emit('request_goaway', {
-      type: 'request_goaway',
-      requestId,
-      newSessionUri,
-      ...(trackName !== undefined ? { trackName } : {}),
-    });
-    const media = sub && (sub.mediaType === 'video' || sub.mediaType === 'audio')
-      ? { name: sub.trackName, type: sub.mediaType } : undefined;
-    const catalog = isCatalogSubscribe || isBootstrapFetch;
-    if ((media === undefined && !catalog) || !this.sessionStaysUp(conn)) return;
+    report();
+    if (target === null) return;
+    if (target === 'here') this.reissueHere(media, catalog, conn);
+    else this.moveForRequest(conn, target, media, catalog);
+  }
+
+  /**
+   * Where a request GOAWAY sends the request: 'here' (no URI, this relay's, or an
+   * unusable one), another relay's URI, or null when the application owns the
+   * connections.
+   */
+  private requestGoawayTarget(requestId: bigint, newSessionUri: string, conn: MoqtConnection): string | null {
     const uri = webTransportUri(newSessionUri);
-    const moving = this.leaving;
-    if (uri && moving?.conn === conn && sameUrl(moving.uri, uri)) {
-      if (media !== undefined) moving.media.set(media.name, media.type);
-      this.leaving = { ...moving, catalog: moving.catalog || catalog };
-      return;
-    }
+    if (!uri) return 'here';
+    if (this.leaving?.conn === conn && sameUrl(this.leaving.uri, uri)) return uri;
     const current = this.connUrls.get(conn) ?? this.movedToUrl ?? this.config.url;
-    if (!uri || sameUrl(uri, current)) {
-      this.reissueHere(media, catalog, conn);
-      return;
-    }
-    // Elsewhere: the application owns the connections unless the player may make them.
-    if (!this.config.createConnection) return;
+    if (sameUrl(uri, current)) return 'here';
+    if (!this.config.createConnection) return null;
     const invalid = invalidGoawayUriReason(uri);
     if (invalid !== null) {
       this.log.warn('GOAWAY on request %s names an unusable relay (%s): re-issuing here', String(requestId), invalid);
-      this.reissueHere(media, catalog, conn);
-      return;
+      return 'here';
     }
-    // A move elsewhere from the same session keeps what the earlier one moved.
-    const earlier = moving?.conn === conn ? moving : null;
+    return uri;
+  }
+
+  /** Move the player to `uri` for a request GOAWAY, remembering what it moved in case the move fails. */
+  private moveForRequest(conn: MoqtConnection, uri: string, media: MovedTrack | undefined, catalog: boolean): void {
+    const earlier = this.leaving?.conn === conn ? this.leaving : null;
     const moved = new Map(earlier?.media);
-    if (media !== undefined) moved.set(media.name, media.type);
+    if (media !== undefined) moved.set(media.name, media);
     this.leaving = { conn, uri, media: moved, catalog: catalog || (earlier?.catalog ?? false) };
+    // Already on the way there.
+    if (earlier !== null && sameUrl(earlier.uri, uri)) return;
     this.log.info('GOAWAY on a request names %s: moving there', uri);
     if (!this.currentMigration) this.startGoawayMigration(uri);
     else this.pendingGoaway ??= { uri, sourceConnection: conn };
@@ -10027,8 +10048,16 @@ export class MoqtPlayer {
     }, Math.random() * MoqtPlayer.RESUBSCRIBE_SPREAD_MS);
   }
 
+  /** Close and retire a media request kept open after its GOAWAY. */
+  private retireHeldRequest(requestId: bigint, conn: MoqtConnection): void {
+    void this.unsubscribeOn(conn, requestId).catch(() => { /* already gone */ });
+    this.retireMediaSubscription(requestId, conn);
+    this.activeSubscriptions.delete(requestId);
+    this.retireOwnedRequest(requestId);
+  }
+
   /** Re-issue a migrated media track and/or the catalog on `conn`. */
-  private reissueHere(media: { name: string; type: 'video' | 'audio' } | undefined, catalog: boolean, conn: MoqtConnection): void {
+  private reissueHere(media: MovedTrack | undefined, catalog: boolean, conn: MoqtConnection): void {
     if (media !== undefined) {
       // Before the first catalog (knownTracks), its arrival resumes the track.
       if (!this._catalogState) {
@@ -10047,7 +10076,10 @@ export class MoqtPlayer {
     this.leaving = null;
     if (!left || !this.sessionStaysUp(left.conn)) return;
     this.log.info('Could not move to %s: re-issuing the moved requests here', left.uri);
-    for (const [name, type] of left.media) this.reissueHere({ name, type }, false, left.conn);
+    for (const media of left.media.values()) {
+      if (media.heldRequestId !== undefined) this.retireHeldRequest(media.heldRequestId, left.conn);
+      this.reissueHere(media, false, left.conn);
+    }
     if (left.catalog) this.scheduleCatalogReissue(left.conn);
   }
 
@@ -10184,6 +10216,14 @@ export class MoqtPlayer {
             && this.retryRefusedMedia(conn, trackName, BigInt(retryInterval),
               `Track "${trackName}" refused: ${reason} (code=0x${errorCode.toString(16)})`)) {
           this.mediaSubWire.delete(requestId);
+          return;
+        }
+        // Up to draft 19, one subscription per track (18 §5.1): a re-subscribe can reach
+        // the relay before the close of the one it replaces. Ask again after the backoff.
+        if (!isDraft22(conn.draftVersion) && BigInt(errorCode) === BigInt(RequestError.DUPLICATE_SUBSCRIPTION)
+            && this.publishDoneRetries.has(trackName)) {
+          this.mediaSubWire.delete(requestId);
+          this.scheduleResubscribe(trackName, 'publish_done');
           return;
         }
         // What a draining session refuses, the next one is asked for.
@@ -12983,10 +13023,12 @@ export class MoqtPlayer {
 
     const nsBytes = encodeNamespace(this.config.namespace, this.enc);
     const nameBytes = this.enc.encode(trackName);
-    const warm = cause === 'migration' && !bridged ? this.warmResubscribeOptions(track, packaging, mediaType, this.connection) : null;
+    // A relay move restarts the track from its current group where the SUBSCRIBE can carry it.
+    const moved = cause === 'migration' || ended?.trigger === 'going_away';
+    const warm = moved && !bridged ? this.warmResubscribeOptions(track, packaging, mediaType, this.connection) : null;
     // A relay that has just come up holds no group to start from: a publisher with
     // dynamic groups starts one at once (§9.20.19), any other ignores the ask.
-    const newGroup = cause === 'migration' && isLive && mediaType === 'video' && this.connection.draftVersion !== 14;
+    const newGroup = moved && isLive && mediaType === 'video' && this.connection.draftVersion !== 14;
 
     // Pre-send ownership (§9.10): a same-tick SUBSCRIBE_OK must find the
     // pending entry; the EVENT still waits for the send to succeed.
