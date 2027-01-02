@@ -14,6 +14,12 @@
  *     resolves with the first reply (SUBSCRIBE_OK / FETCH_OK / REQUEST_ERROR)
  *     for the caller to route.
  *
+ * A request stream counts against the peer's bidirectional stream limit. When
+ * that credit is used up, a browser may reject `createBidirectionalStream()` at
+ * once instead of waiting for MAX_STREAMS (RFC 9000 §4.6). The topology then
+ * waits for credit itself, up to {@link CREDIT_WAIT_MAX_MS} and
+ * {@link CREDIT_WAITERS_MAX} waiting requests: see {@link isStreamCreditError}.
+ *
  * This topology owns the control plane. `establish()` classifies the shared
  * unidirectional stream space and exposes data streams through
  * `onIncomingDataStream`; MoqtConnection uses the same classifier directly.
@@ -34,6 +40,7 @@ import {
   type DecodedControlMessage,
   type CloseConnectionAction,
   type Session,
+  SessionDrainingError,
 } from '@openmoq/transport';
 import type { SetupOptions } from '@openmoq/transport';
 import { ControlStreamFramer } from '../framer.js';
@@ -72,6 +79,64 @@ export class RequestCancelledError extends Error {
     super(`request stream cancelled (code ${errorCode})`);
     this.name = 'RequestCancelledError';
   }
+}
+
+/**
+ * Whether a rejected `createBidirectionalStream()` means "no stream credit yet"
+ * rather than a broken session. The WebTransport spec rejects with a
+ * `QuotaExceededError` when no stream can be opened and `waitUntilAvailable` is
+ * false (the default). Chrome rejects with a `NetworkError` DOMException
+ * ("Failed to create bidirectional stream.") instead. Neither waits for
+ * MAX_STREAMS. Any other rejection fails the request as before. A session that
+ * really failed is caught by the session-state check before each retry and by
+ * {@link UniPairTopology.shutdown}.
+ */
+export function isStreamCreditError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const name = (err as { name?: unknown }).name;
+  return name === 'NetworkError' || name === 'QuotaExceededError';
+}
+
+/** First pause between two stream-open attempts while waiting for credit. */
+const CREDIT_RETRY_MIN_MS = 5;
+/** Longest pause between two stream-open attempts while waiting for credit. */
+const CREDIT_RETRY_MAX_MS = 100;
+/** Longest time a request waits for stream credit before it fails. */
+export const CREDIT_WAIT_MAX_MS = 10_000;
+/** Most requests that may wait for stream credit at once. One more fails at once. */
+export const CREDIT_WAITERS_MAX = 256;
+
+/**
+ * A request gave up waiting for bidi stream credit and was never sent: it waited
+ * {@link CREDIT_WAIT_MAX_MS} (`'timeout'`), or {@link CREDIT_WAITERS_MAX}
+ * requests already waited (`'queue-full'`).
+ */
+export class StreamCreditUnavailableError extends Error {
+  constructor(readonly requestId: bigint, readonly reason: 'timeout' | 'queue-full') {
+    super(
+      reason === 'timeout'
+        ? `request ${requestId} waited ${CREDIT_WAIT_MAX_MS} ms for stream credit`
+        : `request ${requestId} not sent: ${CREDIT_WAITERS_MAX} requests already wait for stream credit`,
+    );
+    this.name = 'StreamCreditUnavailableError';
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Tear down a stream that was opened for a request that is no longer wanted. */
+function discardStream(stream: WebTransportBidirectionalStream): void {
+  void Promise.allSettled([stream.readable.cancel(), stream.writable.abort()]);
+}
+
+/** A request whose stream is being opened. `stop` is set when it is no longer wanted. */
+interface PendingOpen {
+  readonly requestId: bigint;
+  stop: Error | null;
+  /** Wakes a waiter that sleeps or waits for its turn, so it sees `stop`. */
+  wake: (() => void) | null;
 }
 
 /** Peer SETUP was parsed and the Session selected an exact connection close. */
@@ -409,8 +474,17 @@ export class UniPairTopology {
             setupSeen.resolve();
           } else if (message.type === 'GOAWAY') {
             // §3.3 and §10 Table 5: after SETUP, GOAWAY is the only defined
-            // message assigned to the control stream. Hand it to the owner.
-            await this.onControlMessage?.(message);
+            // message assigned to the control stream. Hand it to the owner,
+            // which applies it to the session before its first await.
+            const delivered = this.onControlMessage?.(message);
+            // §10.4: no new requests after GOAWAY. Requests whose stream is
+            // still being opened were never sent, so stop them, but only once
+            // the session has accepted the GOAWAY: a rejected one closes the
+            // session instead, and its URI must not reach the application.
+            if (this.session.state === SessionState.DRAINING) {
+              for (const pending of [...this.pendingOpens.values()]) this.stopOpen(pending, this.goawayError());
+            }
+            await delivered;
           } else {
             // §3.3 and §10 Table 5: request messages and their responses belong on
             // request streams and MUST NOT reach the session's request handler here.
@@ -452,6 +526,12 @@ export class UniPairTopology {
   /** Per-request-stream context, keyed by the ORIGINAL request's Request ID. */
   private readonly contexts = new Map<bigint, RequestStreamContext>();
 
+  /** Requests whose stream is being opened, keyed by Request ID (both stream kinds). */
+  private readonly pendingOpens = new Map<bigint, PendingOpen>();
+  /** Opens waiting for stream credit, in arrival order; the tail is the last one's turn. */
+  private creditTail: Promise<void> = Promise.resolve();
+  private creditWaiters = 0;
+
   /**
    * Open a new bidirectional request stream for an outbound request and write it
    * as the first message. SUBSCRIBE (→ SUBSCRIBE_OK) and FETCH (→ FETCH_OK) both
@@ -481,7 +561,9 @@ export class UniPairTopology {
       );
     }
     const requestId = message.requestId;
-    const stream = await transport.createBidirectionalStream();
+    const epoch = this.controlEpoch;
+    const pending = this.beginOpen(requestId);
+    const stream = this.takeOpenedStream(await this.createRequestStream(transport, pending, epoch), pending);
     const ctx = new RequestStreamContext(stream, this.codec, message.type, requestId);
     this.contexts.set(requestId, ctx);
     // A peer-initiated REQUEST_UPDATE on this stream (§10.9, PUBLISH only) is
@@ -537,6 +619,190 @@ export class UniPairTopology {
   }
 
   /**
+   * Register the open of `requestId`'s stream, so that a cancel, a GOAWAY or a
+   * shutdown can stop it. After a GOAWAY it is stopped at once (§10.4).
+   */
+  private beginOpen(requestId: bigint): PendingOpen {
+    const pending: PendingOpen = { requestId, stop: null, wake: null };
+    this.pendingOpens.set(requestId, pending);
+    if (this.session.state === SessionState.DRAINING) this.stopOpen(pending, this.goawayError());
+    return pending;
+  }
+
+  /**
+   * Open the bidi stream for `pending`. The first attempt goes straight to the
+   * transport unless other opens already wait for credit. A credit failure
+   * ({@link isStreamCreditError}) joins the FIFO of waiters instead of failing the
+   * request: the head retries with a growing pause until the transport gives a
+   * stream, then the next one goes. A request that waits longer than
+   * {@link CREDIT_WAIT_MAX_MS}, or would be waiter number
+   * {@link CREDIT_WAITERS_MAX} + 1, fails with {@link StreamCreditUnavailableError}.
+   * A request that is cancelled or finished meanwhile ({@link cancelRequest},
+   * {@link finishRequest}, {@link closeContinuingRequest}) stops at once with a
+   * {@link RequestCancelledError} and is never sent, even while an attempt is in
+   * flight; a stream that still arrives is torn down. A GOAWAY and shutdown stop
+   * every open the same way.
+   *
+   * The stream comes back still registered: the caller claims it with
+   * {@link takeOpenedStream} in the same turn as it registers the request's
+   * context, so a cancel can't fall between the two.
+   *
+   * Not async on purpose: the common path returns the attempt's own promise, so
+   * it takes no more microtask turns than an open without the credit wait.
+   */
+  private createRequestStream(
+    transport: WebTransportLike,
+    pending: PendingOpen,
+    epoch: number,
+  ): Promise<WebTransportBidirectionalStream> {
+    // Go straight to the transport only when nobody waits for credit, so waiters keep their order.
+    if (this.creditWaiters > 0) return this.waitForStreamCredit(transport, pending, epoch);
+    return this.attemptOpen(transport, pending, () => this.waitForStreamCredit(transport, pending, epoch));
+  }
+
+  private async waitForStreamCredit(
+    transport: WebTransportLike,
+    pending: PendingOpen,
+    epoch: number,
+  ): Promise<WebTransportBidirectionalStream> {
+    if (this.creditWaiters >= CREDIT_WAITERS_MAX) {
+      this.forgetPendingOpen(pending);
+      throw new StreamCreditUnavailableError(pending.requestId, 'queue-full');
+    }
+    const { turn, leave } = this.joinCreditQueue();
+    const timer = setTimeout(
+      () => this.stopOpen(pending, new StreamCreditUnavailableError(pending.requestId, 'timeout')),
+      CREDIT_WAIT_MAX_MS,
+    );
+    try {
+      await this.untilStopped(turn, pending);
+      let pause = CREDIT_RETRY_MIN_MS;
+      while (true) {
+        if (this.controlOpenInvalid(epoch)) throw new Error('Request stream opened after session termination');
+        const stream = await this.attemptOpen(transport, pending, () => null);
+        if (stream) return stream;
+        await this.untilStopped(sleep(pause), pending);
+        pause = Math.min(pause * 2, CREDIT_RETRY_MAX_MS);
+      }
+    } catch (err) {
+      this.forgetPendingOpen(pending);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      leave();
+    }
+  }
+
+  /**
+   * Take the next turn in the credit queue. `leave()` hands the turn on, but only
+   * once this turn has come, so two waiters never try at the same time even when
+   * one leaves early.
+   */
+  private joinCreditQueue(): { turn: Promise<void>; leave: () => void } {
+    const turn = this.creditTail;
+    let release!: () => void;
+    this.creditTail = new Promise<void>((resolve) => { release = resolve; });
+    this.creditWaiters++;
+    return {
+      turn,
+      leave: () => {
+        this.creditWaiters--;
+        void turn.then(release);
+      },
+    };
+  }
+
+  /**
+   * One open attempt. Resolves with the stream, or with `onNoCredit()` when the
+   * peer has no stream credit yet. Rejects with the stop reason as soon as the
+   * request is stopped, without waiting for the transport; a stream that still
+   * arrives is torn down. Rejects on any other failure.
+   *
+   * Built on a bare promise rather than async/await, so it settles one turn
+   * after the transport's own promise, like a plain open.
+   */
+  private attemptOpen<T>(
+    transport: WebTransportLike,
+    pending: PendingOpen,
+    onNoCredit: () => T | Promise<T>,
+  ): Promise<WebTransportBidirectionalStream | T> {
+    return new Promise((resolve, reject) => {
+      const fail = (err: unknown): void => {
+        this.forgetPendingOpen(pending);
+        reject(err);
+      };
+      if (pending.stop) return fail(pending.stop);
+      // Wakeable before the transport is called: a transport may close the
+      // session, and so stop this open, from inside createBidirectionalStream().
+      pending.wake = () => fail(pending.stop);
+      let attempt: Promise<WebTransportBidirectionalStream>;
+      try {
+        attempt = transport.createBidirectionalStream();
+      } catch (err) {
+        attempt = Promise.reject(err);
+      }
+      attempt.then(
+        (stream) => {
+          pending.wake = null;
+          if (!pending.stop) return resolve(stream);
+          discardStream(stream);
+          fail(pending.stop); // a no-op if the stop already failed it
+        },
+        (err: unknown) => {
+          pending.wake = null;
+          if (pending.stop) fail(pending.stop);
+          else if (isStreamCreditError(err)) resolve(onNoCredit());
+          else fail(err);
+        },
+      );
+    });
+  }
+
+  /** Settle with `wait`, or reject with the stop reason as soon as the request is stopped. */
+  private untilStopped(wait: Promise<void>, pending: PendingOpen): Promise<void> {
+    if (pending.stop) return Promise.reject(pending.stop);
+    return new Promise<void>((resolve, reject) => {
+      pending.wake = () => reject(pending.stop);
+      wait.then(resolve, reject);
+    }).finally(() => { pending.wake = null; });
+  }
+
+  /**
+   * Claim a stream from {@link createRequestStream} for its request. Call it in the
+   * same turn as the request's context is registered. Tears the stream down and
+   * throws if the request was stopped since the stream arrived.
+   */
+  private takeOpenedStream(stream: WebTransportBidirectionalStream, pending: PendingOpen): WebTransportBidirectionalStream {
+    this.forgetPendingOpen(pending);
+    if (!pending.stop) return stream;
+    discardStream(stream);
+    throw pending.stop;
+  }
+
+  /** The open of `pending` has ended: it no longer takes a cancel, a GOAWAY or a shutdown. */
+  private forgetPendingOpen(pending: PendingOpen): void {
+    if (this.pendingOpens.get(pending.requestId) === pending) this.pendingOpens.delete(pending.requestId);
+  }
+
+  /** Stop a request whose stream is still being opened. Returns whether there was one. */
+  private stopPendingOpen(requestId: bigint, reason: Error): boolean {
+    const pending = this.pendingOpens.get(requestId);
+    if (!pending) return false;
+    this.stopOpen(pending, reason);
+    return true;
+  }
+
+  private stopOpen(pending: PendingOpen, reason: Error): void {
+    this.forgetPendingOpen(pending);
+    pending.stop ??= reason;
+    pending.wake?.();
+  }
+
+  private goawayError(): SessionDrainingError {
+    return new SessionDrainingError('Request not sent: the peer sent GOAWAY (§10.4)', this.session.newSessionUri ?? '');
+  }
+
+  /**
    * Send a REQUEST_UPDATE on the EXISTING request stream that targets
    * `existingRequestId`. The update carries its OWN Request ID; the returned
    * handle's `requestId` is that update id, and `response` (REQUEST_OK /
@@ -588,6 +854,12 @@ export class UniPairTopology {
     void this.onRequestClosed?.(requestId, 'reset'); // a write-failure teardown is terminal
   }
 
+  /** Whether the stream of request `requestId` is still being opened, so the
+   *  request has not been sent yet. */
+  isRequestOpening(requestId: bigint): boolean {
+    return this.pendingOpens.has(requestId);
+  }
+
   /** Whether an open request stream exists for `requestId` (e.g. to send a
    *  REQUEST_UPDATE on it). */
   hasRequestStream(requestId: bigint): boolean {
@@ -612,6 +884,7 @@ export class UniPairTopology {
    * No-op if no such stream is open. Cancellation is NOT surfaced as an error.
    */
   async cancelRequest(requestId: bigint, errorCode: bigint = StreamResetCode18.CANCELLED): Promise<void> {
+    if (this.stopPendingOpen(requestId, new RequestCancelledError(errorCode))) return;
     const ctx = this.contexts.get(requestId);
     if (!ctx) return;
     this.contexts.delete(requestId);
@@ -625,6 +898,7 @@ export class UniPairTopology {
    * is expected for the final message. No-op if no such stream is open.
    */
   async finishRequest(requestId: bigint, finalMessage?: ControlMessage): Promise<void> {
+    if (this.stopPendingOpen(requestId, new RequestCancelledError(StreamResetCode18.CANCELLED))) return;
     const ctx = this.contexts.get(requestId);
     if (!ctx) return;
     this.contexts.delete(requestId);
@@ -660,7 +934,9 @@ export class UniPairTopology {
       );
     }
     const requestId = message.requestId;
-    const stream = await transport.createBidirectionalStream();
+    const epoch = this.controlEpoch;
+    const pending = this.beginOpen(requestId);
+    const stream = this.takeOpenedStream(await this.createRequestStream(transport, pending, epoch), pending);
     const ctx = new ContinuingRequestStreamContext(stream, this.codec, allowedContinuation, (m, kind) => handler(requestId, m, kind));
     this.continuingContexts.set(requestId, ctx);
     // Clean up the context once the stream ends (either outcome).
@@ -723,6 +999,7 @@ export class UniPairTopology {
    * such stream is open.
    */
   async closeContinuingRequest(requestId: bigint): Promise<void> {
+    if (this.stopPendingOpen(requestId, new RequestCancelledError(StreamResetCode18.CANCELLED))) return;
     const ctx = this.continuingContexts.get(requestId);
     if (!ctx) return;
     this.continuingContexts.delete(requestId);
@@ -768,6 +1045,9 @@ export class UniPairTopology {
         if (release) controlWriter.releaseLock();
         else void controlWriter.abort(reason).catch(() => {});
       } catch { /* already closed */ }
+    }
+    for (const pending of [...this.pendingOpens.values()]) {
+      this.stopOpen(pending, new Error('Request stream opened after session termination'));
     }
     for (const [, ctx] of this.contexts) void ctx.cancel(StreamResetCode18.CANCELLED);
     this.contexts.clear();
