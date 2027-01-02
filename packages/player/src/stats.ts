@@ -16,6 +16,8 @@
  * @module
  */
 
+import type { LatencyStats } from './latency-policy.js';
+
 // ─── TTFF Breakdown ──────────────────────────────────────────────────
 
 /**
@@ -86,6 +88,8 @@ export interface PlayerStats {
   // ── Frames ──────────────────────────────────────────────────
   /** Number of frames decoded. */
   readonly framesDecoded: number;
+  /** Key frames decoded (LOC video). */
+  readonly keyFramesDecoded: number;
   /** Number of frames dropped. 0 until Item 7. */
   readonly framesDropped: number;
   /** Number of frames rendered to the display surface. */
@@ -112,6 +116,8 @@ export interface PlayerStats {
   // ── Errors ──────────────────────────────────────────────────
   /** Number of gap events detected by the pipeline. */
   readonly gapCount: number;
+  /** Times the relay skipped this subscriber ahead: a reset group's stream, then a newer group. */
+  readonly groupSkipCount: number;
   /** Number of playback stalls. */
   readonly stallCount: number;
   /** Bounded buffered-hole gap-jumps performed by the MSE adapter (source
@@ -131,6 +137,20 @@ export interface PlayerStats {
    * once.
    */
   readonly totalStallDurationMs: number;
+  /** Times playback was paused after the first frame, by the user, the application or a platform suspension. */
+  readonly pauseCount: number;
+  /** Time paused after the first frame (ms), the current pause included; never stall time. */
+  readonly totalPauseDurationMs: number;
+  /**
+   * Elapsed time of a detected stall still in progress (ms); 0 when none.
+   * Not included in `totalStallDurationMs` until the episode completes.
+   */
+  readonly ongoingStallMs: number;
+  /**
+   * Time stalled after the first frame (ms), as Metric Reports carry it: completed episodes, those ended by pause,
+   * seek, rebuild or teardown up to their end, and the one in progress. Never decreases.
+   */
+  readonly stallTimeMs: number;
   /** Number of decode errors. */
   readonly decodeErrorCount: number;
   /** Number of recovery actions taken. */
@@ -159,6 +179,9 @@ export interface PlayerStats {
    * skew steps with sync resets. Observability only — nothing acts on these.
    */
   readonly loc: LocDiagnostics;
+
+  /** The smooth latency policy's state; null in live mode. */
+  readonly latency: LatencyStats | null;
 }
 
 /** Kinds of LOC pipeline diagnostic events counted in {@link LocDiagnostics}. */
@@ -185,8 +208,10 @@ export interface LocDiagnostics {
   readonly backlogShedCount: number;
   /** Recovery actions that passed the player's recovery hook. */
   readonly recoveryActionCount: number;
-  /** A/V sync baseline resets actually performed (skip-triggered). */
+  /** A/V sync baseline resets actually performed (skip or sustained late audio). */
   readonly syncResetCount: number;
+  /** Audio frames dropped before decode as late past the playout cushion. null without a LOC audio pipeline. */
+  readonly audioLateDrops: number | null;
   /** Live adaptive gap-timeout of the video pipeline (ms). null without a LOC video pipeline. */
   readonly videoEffectiveGapTimeoutMs: number | null;
   /**
@@ -204,6 +229,7 @@ export interface LocDiagnostics {
 export interface LocTimingGauges {
   readonly videoEffectiveGapTimeoutMs: number | null;
   readonly renderCushionMs: number | null;
+  readonly audioLateDrops?: number | null;
 }
 
 // ─── StatsAccumulator ────────────────────────────────────────────────
@@ -237,6 +263,7 @@ export class StatsAccumulator {
 
   // ── Frames ──────────────────────────────────────────────────
   private _framesDecoded = 0;
+  private _keyFramesDecoded = 0;
   private _framesDropped = 0;
   private _framesRendered = 0;
 
@@ -247,10 +274,17 @@ export class StatsAccumulator {
 
   // ── Errors ──────────────────────────────────────────────────
   private _gapCount = 0;
+  private _groupSkipCount = 0;
   private _stallCount = 0;
   private _gapJumpCount = 0;
   private _locmafObjectsRejected = 0;
   private _totalStallDurationMs = 0;
+  /** Onset (Date.now()) of the detected, not yet ended stall episode. */
+  private _stallOnsetMs: number | null = null;
+  /** Stall time after the first frame of episodes that ended, recovered or not (ms). */
+  private _endedStallMs = 0;
+  /** The largest stall time reported, so that figure never falls. */
+  private _stallTimeMs = 0;
   private _decodeErrorCount = 0;
   private _recoveryActionCount = 0;
 
@@ -271,6 +305,16 @@ export class StatsAccumulator {
   private _accumulatedPlayMs = 0;
   /** Start of current playback segment (Date.now()). null when paused/stopped. */
   private _playSegmentStartMs: number | null = null;
+  private _pauseCount = 0;
+  private _accumulatedPauseMs = 0;
+  /** When the current pause began (Date.now()); null when not paused or paused before the first frame. */
+  private _pausedAtMs: number | null = null;
+  /** The current pause was opened by a platform suspension and ends with it. */
+  private _pauseIsSuspension = false;
+  /** When the current platform suspension began (Date.now()); null when not suspended. */
+  private _suspendedAtMs: number | null = null;
+  /** When the last platform suspension ended (Date.now()); no stall reaches back before it. */
+  private _suspensionEndedMs = 0;
 
   // ── TTFF recording (idempotent — first write wins) ─────────
 
@@ -356,8 +400,9 @@ export class StatsAccumulator {
   // ── Frames ──────────────────────────────────────────────────
 
   /** Record a frame decoded. */
-  recordFrameDecoded(): void {
+  recordFrameDecoded(keyFrame = false): void {
     this._framesDecoded++;
+    if (keyFrame) this._keyFramesDecoded++;
   }
 
   /** Record a frame rendered. */
@@ -383,6 +428,11 @@ export class StatsAccumulator {
 
   // ── Errors ──────────────────────────────────────────────────
 
+  /** The relay skipped this subscriber ahead. */
+  recordGroupSkip(): void {
+    this._groupSkipCount++;
+  }
+
   /** Record a gap detected by the pipeline. */
   recordGapDetected(): void {
     this._gapCount++;
@@ -398,10 +448,15 @@ export class StatsAccumulator {
     this._locmafObjectsRejected++;
   }
 
-  /** Record a playback stall. */
+  /** Record a playback stall detected `durationMs` after its onset. */
   recordStall(durationMs: number): void {
-    void durationMs; // elapsed at detection, not the outage length
     this._stallCount++;
+    this._stallOnsetMs ??= Date.now() - Math.max(0, this.sinceSuspension(durationMs));
+  }
+
+  /** A stall's length, cut at the end of the last platform suspension, which is pause time. */
+  private sinceSuspension(durationMs: number): number {
+    return Math.min(durationMs, Math.max(0, Date.now() - this._suspensionEndedMs));
   }
 
   /**
@@ -414,7 +469,22 @@ export class StatsAccumulator {
    * contribute nothing.
    */
   recordStallRecovered(durationMs: number): void {
+    durationMs = this.sinceSuspension(durationMs);
     this._totalStallDurationMs += durationMs;
+    this._endedStallMs += this.stalledAfterFirstFrame(Date.now() - durationMs, Date.now());
+    this._stallOnsetMs = null;
+  }
+
+  /** End a detected episode without completing it (pause, seek, rebuild, teardown). */
+  cancelStall(): void {
+    if (this._stallOnsetMs !== null) this._endedStallMs += this.stalledAfterFirstFrame(this._stallOnsetMs, Date.now());
+    this._stallOnsetMs = null;
+  }
+
+  /** The part of a stall from `startMs` to `endMs` (Date.now() times) after the first frame. */
+  private stalledAfterFirstFrame(startMs: number, endMs: number): number {
+    const first = this._firstFrameRenderedMs;
+    return first === null ? 0 : Math.max(0, endMs - Math.max(startMs, first));
   }
 
   /**
@@ -423,15 +493,18 @@ export class StatsAccumulator {
    * The gap-jump path reports the span from stall onset to the seek attempt,
    * which has genuinely elapsed — unlike ordinary detection, whose value is a
    * fixed latency into an outage that is still running. It counts and
-   * contributes in one call, preserving the aggregate this path had before
-   * detection and completion were separated.
+   * contributes in one call. When it ends an episode already counted at
+   * detection, it only completes that episode: one outage counts once.
    *
    * It is NOT proof that the landing recovered; the gap-attempt lifecycle is
    * deliberately unmodelled here, so no completion event is published.
    */
   recordResolvedStall(durationMs: number): void {
-    this._stallCount++;
+    durationMs = this.sinceSuspension(durationMs);
+    if (this._stallOnsetMs === null) this._stallCount++;
+    this._stallOnsetMs = null;
     this._totalStallDurationMs += durationMs;
+    this._endedStallMs += this.stalledAfterFirstFrame(Date.now() - durationMs, Date.now());
   }
 
   /** Record a decode error. */
@@ -500,11 +573,53 @@ export class StatsAccumulator {
 
   /** Mark end of active playback segment. */
   recordPlayStop(): void {
+    this.cancelStall();
     if (this._playing && this._playSegmentStartMs !== null) {
       this._accumulatedPlayMs += Date.now() - this._playSegmentStartMs;
       this._playSegmentStartMs = null;
       this._playing = false;
     }
+  }
+
+  /**
+   * Playback paused. Counted only after the first frame; a repeat while paused is ignored.
+   * A pause opened by a platform suspension carries on as this one.
+   */
+  recordPause(): void {
+    this._pauseIsSuspension = false;
+    if (this._firstFrameRenderedMs === null || this._pausedAtMs !== null) return;
+    this._pauseCount++;
+    this._pausedAtMs = Date.now();
+  }
+
+  /** Playback resumed or torn down: the current pause, if any, ends. */
+  recordResume(): void {
+    this._pauseIsSuspension = false;
+    if (this._pausedAtMs === null) return;
+    this._accumulatedPauseMs += Math.max(0, Date.now() - this._pausedAtMs);
+    this._pausedAtMs = null;
+  }
+
+  /**
+   * The platform suspended the page: frozen, or kept in the back/forward cache.
+   * Ends a stall in progress, and is a pause unless already paused or before the first frame.
+   */
+  recordSuspend(): void {
+    if (this._suspendedAtMs !== null) return;
+    this._suspendedAtMs = Date.now();
+    this.cancelStall();
+    if (this._firstFrameRenderedMs === null || this._pausedAtMs !== null) return;
+    this._pauseCount++;
+    this._pausedAtMs = this._suspendedAtMs;
+    this._pauseIsSuspension = true;
+  }
+
+  /** The suspended page runs again: the pause the suspension opened, if any, ends. */
+  recordSuspendEnd(): void {
+    if (this._suspendedAtMs === null) return;
+    this._suspendedAtMs = null;
+    this._suspensionEndedMs = Date.now();
+    if (this._pauseIsSuspension) this.recordResume();
   }
 
   // ─── Snapshot ──────────────────────────────────────────────
@@ -515,7 +630,7 @@ export class StatsAccumulator {
    * Computes relative TTFF, in-progress playback duration, session age,
    * and dropRatio. Returns a plain object (no class instance).
    */
-  snapshot(locGauges?: LocTimingGauges): PlayerStats {
+  snapshot(locGauges?: LocTimingGauges, latency?: LatencyStats | null): PlayerStats {
     const now = Date.now();
     const loadStart = this._loadStartMs;
 
@@ -566,6 +681,7 @@ export class StatsAccumulator {
 
       // Frames
       framesDecoded: this._framesDecoded,
+      keyFramesDecoded: this._keyFramesDecoded,
       framesDropped: this._framesDropped,
       framesRendered: this._framesRendered,
       dropRatio,
@@ -582,10 +698,16 @@ export class StatsAccumulator {
 
       // Errors
       gapCount: this._gapCount,
+      groupSkipCount: this._groupSkipCount,
       stallCount: this._stallCount,
       gapJumpCount: this._gapJumpCount,
       locmafObjectsRejected: this._locmafObjectsRejected,
       totalStallDurationMs: this._totalStallDurationMs,
+      pauseCount: this._pauseCount,
+      totalPauseDurationMs: this._accumulatedPauseMs + (this._pausedAtMs === null ? 0 : Math.max(0, now - this._pausedAtMs)),
+      ongoingStallMs: this._stallOnsetMs === null ? 0 : Math.max(0, now - this._stallOnsetMs),
+      stallTimeMs: this._stallTimeMs = Math.max(this._stallTimeMs, this._endedStallMs
+        + (this._stallOnsetMs === null ? 0 : this.stalledAfterFirstFrame(this._stallOnsetMs, now))),
       decodeErrorCount: this._decodeErrorCount,
       recoveryActionCount: this._recoveryActionCount,
 
@@ -607,7 +729,9 @@ export class StatsAccumulator {
         syncResetCount: this._locCounts.sync_reset,
         videoEffectiveGapTimeoutMs: locGauges?.videoEffectiveGapTimeoutMs ?? null,
         renderCushionMs: locGauges?.renderCushionMs ?? null,
+        audioLateDrops: locGauges?.audioLateDrops ?? null,
       },
+      latency: latency ?? null,
     };
   }
 }

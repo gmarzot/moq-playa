@@ -1,16 +1,20 @@
 /**
  * Per-track constants a LOCMAF receiver takes from the CMAF Header.
  *
- * @see draft-einarsson-moq-locmaf-01 section 4.1 (single trak), section 6
- *   step 3 (track_ID, mdhd.timescale, trex defaults, tenc defaults), section 13
+ * @see draft-einarsson-moq-locmaf-02 section 4.1 (single trak), section 6
+ *   step 3 (track_ID, mdhd.timescale, trex defaults, tenc defaults), section 13,
+ *   section 15.1 (hdlr and elst select the canonical trun version)
  * @module
  */
 
 import { LocmafFormatError } from './errors.js';
+import { LOCMAF_VERSION, type LocmafVersion } from './fields.js';
 import { childBoxes, findChild, readBoxHeader, viewOf, fourccAt, type IsoBoxHeader } from './iso-box.js';
 
 /** Reconstruction inputs from the CMAF Header (section 15.1, last paragraph). */
 export interface LocmafTrackContext {
+    /** LOCMAF packaging version of the track, from the catalog (section 5). */
+    readonly version: LocmafVersion;
     /** track_ID of the single trak. */
     readonly trackId: number;
     /** mdhd.timescale. */
@@ -25,6 +29,8 @@ export interface LocmafTrackContext {
     readonly defaultSampleFlags: number;
     /** hdlr.handler_type, e.g. `vide` or `soun` (empty without hdlr). */
     readonly handlerType: string;
+    /** The trak carries an EditListBox (edts/elst). */
+    readonly hasEditList: boolean;
     /** Type of the first sample entry, e.g. `avc1` or `encv`, or null when stsd has none. */
     readonly sampleEntryType: string | null;
     /** Sample entry type, or the frma original format for encv/enca; null without a sample entry. */
@@ -57,7 +63,8 @@ function requireContent(box: IsoBoxHeader, bytes: number): void {
 }
 
 /**
- * Parse a CMAF Header (ftyp + moov) into the LOCMAF track context.
+ * Parse a CMAF Header (ftyp + moov) into the LOCMAF track context of a track
+ * packaged with LOCMAF `version`.
  *
  * The sample entry is not a reconstruction input (section 6 step 3 names
  * track_ID, timescale, trex and tenc only), so a Header whose stsd carries no
@@ -67,7 +74,7 @@ function requireContent(box: IsoBoxHeader, bytes: number): void {
  *   a missing or malformed moov, trak, tkhd, mdhd or matching trex; section 13
  *   for a malformed protection scheme box.
  */
-export function parseLocmafTrackContext(init: Uint8Array): LocmafTrackContext {
+export function parseLocmafTrackContext(init: Uint8Array, version: LocmafVersion = LOCMAF_VERSION): LocmafTrackContext {
     if (init.length < 8) {
         throw new LocmafFormatError(SECTION, 0, 'empty initialization segment');
     }
@@ -92,6 +99,9 @@ export function parseLocmafTrackContext(init: Uint8Array): LocmafTrackContext {
     const tkhdV1 = init[tkhd.contentStart] === 1;
     requireContent(tkhd, tkhdV1 ? 24 : 16);
     const trackId = view.getUint32(tkhd.contentStart + (tkhdV1 ? 20 : 12));
+
+    const edts = findChild(init, trak.contentStart, trak.end, 'edts', SECTION);
+    const hasEditList = edts !== undefined && findChild(init, edts.contentStart, edts.end, 'elst', SECTION) !== undefined;
 
     const mdia = need(findChild(init, trak.contentStart, trak.end, 'mdia', SECTION), 'mdia', trak.start);
     const mdiaChildren = childBoxes(init, mdia.contentStart, mdia.end, SECTION);
@@ -123,7 +133,7 @@ export function parseLocmafTrackContext(init: Uint8Array): LocmafTrackContext {
     let defaultKid: Uint8Array | null = null;
     let constantIv: Uint8Array | null = null;
     let schemeType: string | null = null;
-    const fixed = entry === undefined ? undefined : protectedEntryFieldsLength(init, entry);
+    const fixed = entry === undefined ? undefined : protectedEntryFieldsLength(init, entry, init[stsd!.contentStart]!);
     if (entry !== undefined && fixed !== undefined) {
         const sinf = childBoxes(init, entry.contentStart + fixed, entry.end, '13').find((b) => b.type === 'sinf');
         if (sinf !== undefined) {
@@ -160,6 +170,7 @@ export function parseLocmafTrackContext(init: Uint8Array): LocmafTrackContext {
         throw new LocmafFormatError(SECTION, mvex.start, `no trex for track ${trackId}`);
     }
     return {
+        version,
         trackId,
         timescale,
         defaultSampleDescriptionIndex: view.getUint32(trex.contentStart + 8),
@@ -167,6 +178,7 @@ export function parseLocmafTrackContext(init: Uint8Array): LocmafTrackContext {
         defaultSampleSize: view.getUint32(trex.contentStart + 16),
         defaultSampleFlags: view.getUint32(trex.contentStart + 20),
         handlerType,
+        hasEditList,
         sampleEntryType: entry?.type ?? null,
         codecFourcc,
         isProtected,
@@ -182,12 +194,15 @@ export function parseLocmafTrackContext(init: Uint8Array): LocmafTrackContext {
  * entry (encv: VisualSampleEntry, enca: AudioSampleEntry including the
  * QuickTime v1/v2 extensions), or undefined for any other entry.
  */
-function protectedEntryFieldsLength(buf: Uint8Array, entry: IsoBoxHeader): number | undefined {
+function protectedEntryFieldsLength(buf: Uint8Array, entry: IsoBoxHeader, stsdVersion: number): number | undefined {
     if (entry.type === 'encv') return 78;
     if (entry.type !== 'enca') return undefined;
     if (entry.end - entry.contentStart < 28) {
         throw new LocmafFormatError('13', entry.start, 'enca sample entry too short');
     }
+    // ISO/IEC 14496-12, 12.2.3: AudioSampleEntry/AudioSampleEntryV1 have 28 fixed bytes.
+    // In stsd v1, keep that fallback for unknown entry versions too.
+    if (stsdVersion === 1) return 28;
     const version = viewOf(buf).getUint16(entry.contentStart + 8);
     return version === 1 ? 44 : version === 2 ? 64 : 28;
 }

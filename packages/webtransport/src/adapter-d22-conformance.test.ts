@@ -786,3 +786,44 @@ describe('draft-22 inbound publication notifications', () => {
     expect(errors).toEqual([]);
   });
 });
+
+describe('draft-22 peer updates to an outbound PUBLISH (9.5)', () => {
+  it('a SUBSCRIBER_PRIORITY update leaves an in-flight subgroup open, and answers with the Largest Object sent', async () => {
+    const p = await pair();
+    const groups: bigint[] = [];
+    const relaySaw: ControlMessage[] = [];
+    let incoming: bigint | undefined;
+    p.server.onPublish = (pub) => {
+      incoming = pub.requestId;
+      pub.onObject = (o) => { if (o.kind === 'data') groups.push(o.groupId); };
+      void p.server.acceptSubscribe(pub.requestId, pub.trackAlias).catch((e: Error) => p.errors.push(e));
+    };
+    p.server.onMessage = (m) => relaySaw.push(m);
+    const requestId = await p.client.publish(ns('live'), nm('analytics'), ALIAS);
+    await settle();
+    expect(p.client.getPublishForwardState(requestId)).toBe(true);
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const create = p.a.createUnidirectionalStream.bind(p.a);
+    p.a.createUnidirectionalStream = async () => { await gate; return create(); };
+    const opening = p.client.openSubgroup(ALIAS, 9n, 0n, { publisherPriority: 255, endOfGroup: true, firstObject: true });
+    await p.server.requestUpdate(incoming!, { subscriberPriority: varint(255n) });
+    await settle();
+    release();
+    const stream = await opening;
+    await p.client.sendObject(stream, 0n, new Uint8Array([1]));
+    await p.client.closeSubgroup(stream);
+    await settle();
+    expect(groups).toEqual([9n]);
+
+    await p.server.requestUpdate(incoming!, { subscriberPriority: varint(200n) });
+    await settle();
+    const answers = relaySaw.filter((m) => m.type === 'REQUEST_OK' || m.type === 'REQUEST_ERROR' || m.type === 'PUBLISH_DONE');
+    expect(answers.map((m) => [m.type, (m as { parameters?: Parameters }).parameters?.get(0x09n)])).toEqual([
+      ['REQUEST_OK', undefined], ['REQUEST_OK', [{ group: 9n, object: 0n }]],
+    ]);
+    expect(p.client.getPublishForwardState(requestId)).toBe(true);
+    expect(p.errors).toEqual([]);
+  });
+});

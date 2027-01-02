@@ -2,7 +2,7 @@
  * Canonical LOCMAF encoding of CMAF chunks. Stateless; the in-group state is
  * passed in and kept identical in shape to the reconstructor's.
  *
- * @see draft-einarsson-moq-locmaf-01 sections 9 (rawBoxes fallback), 11.1
+ * @see draft-einarsson-moq-locmaf-02 sections 9 (rawBoxes fallback), 11.1
  *   (emission rules), 12 (deltas), 15.9 (canonical encoding)
  * @module
  */
@@ -19,7 +19,8 @@ import { zigzagDecode, zigzagEncode } from './vi64.js';
 
 export class LocmafEncoder {
     /**
-     * Encode one CMAF chunk (genBoxes + moof + mdat) as a LOCMAF Object.
+     * Encode one CMAF chunk (genBoxes + moof + mdat) as a LOCMAF Object of
+     * version `context.version`.
      *
      * A full header is emitted when forced, when the group has no reference,
      * after an Object ID gap, or when the BMDT diverges from the delta
@@ -52,8 +53,20 @@ export class LocmafEncoder {
             || previous === null
             || objectId !== state.lastObjectId + 1n
             || effective.baseMediaDecodeTime !== state.baseMediaDecodeTime + totalDuration(previous);
-        const header = full || reference === null ? represented.copy(true) : deltaFields(represented, reference);
-        state.anchor(represented, effective, objectId);
+        if (full || reference === null || previous === null) {
+            state.anchor(represented, effective, objectId);
+            return { kind: 'moof', genBoxes: parsed.genBoxes, header: represented.copy(true), mdat: parsed.mdat };
+        }
+        // A delta chunk's BMDT and sequence number are derived; the step carries the latter (section 12.3).
+        const current = represented.copy(true);
+        current.delete(F.TFDT_BASE_MEDIA_DECODE_TIME);
+        current.delete(F.MFHD_SEQUENCE_NUMBER);
+        const step = (effective.sequenceNumber - previous.sequenceNumber) | 0;
+        if (context.version !== '0.3' && step !== 0) {
+            current.set(F.MFHD_SEQUENCE_NUMBER_STEP, { kind: 'scalar', value: zigzagEncode(BigInt(step)) });
+        }
+        const header = deltaFields(current, reference);
+        state.anchor(current, effective, objectId);
         return { kind: 'moof', genBoxes: parsed.genBoxes, header, mdat: parsed.mdat };
     }
 }
@@ -70,6 +83,7 @@ export function representedFields(e: LocmafEffectiveSamples, sencPerSampleIvSize
 
     scalar(F.TRUN_SAMPLE_COUNT, n);
     scalar(F.TFDT_BASE_MEDIA_DECODE_TIME, e.baseMediaDecodeTime);
+    if (context.version !== '0.3' && e.sequenceNumber !== 0) scalar(F.MFHD_SEQUENCE_NUMBER, e.sequenceNumber);
     if (e.sampleDescriptionIndex !== context.defaultSampleDescriptionIndex) {
         scalar(F.TFHD_SAMPLE_DESCRIPTION_INDEX, e.sampleDescriptionIndex);
     }
@@ -109,18 +123,26 @@ export function representedFields(e: LocmafEffectiveSamples, sencPerSampleIvSize
 }
 
 /**
- * Sections 12.1, 12.3 and 15.9: exactly the fields whose represented values
- * changed from the reference (a list counts as changed when its length does),
- * plus the deletion marker for fields that left it. BMDT is never carried.
+ * Sections 12.1, 12.3, 12.4 and 15.9: exactly the fields whose represented
+ * values changed from the reference (a list counts as changed when its length
+ * does), plus the deletion marker for fields that left it. BMDT and the
+ * sequence number are never carried; the zigzag-stored sequence-number step
+ * (field 20, absent when 0) changes only through deltas, never deletion.
  */
 export function deltaFields(represented: LocmafHeader, reference: LocmafHeader): LocmafHeader {
     const delta = new LocmafHeader(false);
-    const deleted = reference.ids().filter((id) => id !== F.TFDT_BASE_MEDIA_DECODE_TIME && !represented.has(id));
+    const derived = (id: number): boolean =>
+        id === F.TFDT_BASE_MEDIA_DECODE_TIME || id === F.MFHD_SEQUENCE_NUMBER || id === F.MFHD_SEQUENCE_NUMBER_STEP;
+    const deleted = reference.ids().filter((id) => !derived(id) && !represented.has(id));
     if (deleted.length > 0) {
         delta.set(F.DELTA_DELETED_LOCMAF_IDS, { kind: 'list', values: deleted.map((id) => BigInt(id)) });
     }
+    const stepOf = (h: LocmafHeader): bigint =>
+        h.has(F.MFHD_SEQUENCE_NUMBER_STEP) ? zigzagDecode(h.scalar(F.MFHD_SEQUENCE_NUMBER_STEP)) : 0n;
+    const stepChange = stepOf(represented) - stepOf(reference);
+    if (stepChange !== 0n) delta.set(F.MFHD_SEQUENCE_NUMBER_STEP, { kind: 'scalar', value: zigzagEncode(stepChange) });
     for (const id of represented.ids()) {
-        if (id === F.TFDT_BASE_MEDIA_DECODE_TIME) continue;
+        if (derived(id)) continue;
         const current = represented.get(id)!;
         const previous = reference.get(id);
         if (current.kind === 'scalar') {

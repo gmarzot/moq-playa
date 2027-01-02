@@ -328,6 +328,38 @@ describe('validateConfig', () => {
     expect(() => validateConfig(minConfig({ targetLatencyMs: 1000 }))).not.toThrow();
   });
 
+  // ── renderCushionFloorMs / renderCushionMaxMs ──
+
+  it('rejects renderCushionFloorMs <= 0 and renderCushionMaxMs <= 0', () => {
+    expect(() => validateConfig(minConfig({ renderCushionFloorMs: 0 }))).toThrow(RangeError);
+    expect(() => validateConfig(minConfig({ renderCushionMaxMs: -1 }))).toThrow(RangeError);
+  });
+
+  it('rejects renderCushionMaxMs below renderCushionFloorMs', () => {
+    expect(() => validateConfig(minConfig({ renderCushionFloorMs: 300, renderCushionMaxMs: 200 }))).toThrow(RangeError);
+  });
+
+  it('accepts the three congestionControl values and rejects others', () => {
+    for (const cc of ['default', 'throughput', 'low-latency'] as const) {
+      expect(() => validateConfig(minConfig({ congestionControl: cc }))).not.toThrow();
+    }
+    expect(() => validateConfig(minConfig({ congestionControl: 'fast' as any }))).toThrow(RangeError);
+  });
+
+  it('accepts a render cushion floor at or below its max', () => {
+    expect(() => validateConfig(minConfig({ renderCushionFloorMs: 50, renderCushionMaxMs: 50 }))).not.toThrow();
+    expect(() => validateConfig(minConfig({ renderCushionFloorMs: 50, renderCushionMaxMs: 400 }))).not.toThrow();
+  });
+
+  // ── smoothFloorMs ──
+
+  it('accepts a smooth floor of 0 or at most the ceiling, rejects a negative one or one above the ceiling', () => {
+    expect(() => validateConfig(minConfig({ smoothFloorMs: 0 }))).not.toThrow();
+    expect(() => validateConfig(minConfig({ smoothFloorMs: 1000, smoothCeilingMs: 1000 }))).not.toThrow();
+    expect(() => validateConfig(minConfig({ smoothFloorMs: -1 }))).toThrow(RangeError);
+    expect(() => validateConfig(minConfig({ smoothFloorMs: 1500, smoothCeilingMs: 1000 }))).toThrow(RangeError);
+  });
+
   // ── deliveryTimeoutMs ──
 
   it('rejects deliveryTimeoutMs <= 0', () => {
@@ -375,5 +407,22 @@ describe('catalogBootstrap option', () => {
       url: 'https://relay.example', namespace: 'live/test',
       catalogBootstrap: 'bogus',
     } as unknown as MoqtPlayerConfig)).toThrow(/catalogBootstrap/);
+  });
+});
+
+describe('analyticsReporter configuration', () => {
+  it('accepts application-supplied userId, client and location', () => {
+    expect(() => validateConfig(minConfig({ analyticsReporter: {
+      userId: 'u-1', client: { appName: 'App', deviceType: 'tv' }, location: { country: 'US', region: 'US-AZ' }, detectClient: false,
+    } }))).not.toThrow();
+  });
+
+  it('rejects wrong types and malformed codes', () => {
+    expect(() => validateConfig(minConfig({ analyticsReporter: { userId: 42 as never } }))).toThrow('userId');
+    expect(() => validateConfig(minConfig({ analyticsReporter: { client: { appName: 1 as never } } }))).toThrow('appName');
+    expect(() => validateConfig(minConfig({ analyticsReporter: { client: { deviceType: 'laptop' as never } } }))).toThrow('deviceType');
+    expect(() => validateConfig(minConfig({ analyticsReporter: { location: { country: 'USA' } } }))).toThrow('country');
+    expect(() => validateConfig(minConfig({ analyticsReporter: { location: { country: 'US', region: 'CA-ON' } } }))).toThrow('region');
+    expect(() => validateConfig(minConfig({ analyticsReporter: { location: {} as never } }))).toThrow('country is required');
   });
 });

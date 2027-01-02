@@ -1,17 +1,31 @@
 /**
  * LOCMAF element types and header field IDs.
  *
- * @see draft-einarsson-moq-locmaf-01 section 7.1 (Table 3), section 10 (Table 4)
+ * @see draft-einarsson-moq-locmaf-02 section 7.1 (Table 2), section 10 (Table 3)
  * @module
  */
 
 /**
- * The LOCMAF packaging version this package implements, as signalled by the
- * catalog `locmafVersion` field.
+ * LOCMAF packaging versions this package implements: 0.3
+ * (draft-einarsson-moq-locmaf-01) and 0.4 (draft-einarsson-moq-locmaf-02).
+ */
+export type LocmafVersion = '0.3' | '0.4';
+
+/**
+ * The LOCMAF packaging version encoded and decoded when none is given, as
+ * signalled by the catalog `packagingMetadata` key `version`.
  *
  * @see section 5
  */
-export const LOCMAF_VERSION = '0.3';
+export const LOCMAF_VERSION = '0.4';
+
+/** Every version this package can encode and reconstruct. */
+export const SUPPORTED_LOCMAF_VERSIONS: readonly LocmafVersion[] = ['0.3', '0.4'];
+
+/** Whether `version` is a LOCMAF packaging version this package implements. */
+export function isSupportedLocmafVersion(version: unknown): version is LocmafVersion {
+    return typeof version === 'string' && (SUPPORTED_LOCMAF_VERSIONS as readonly string[]).includes(version);
+}
 
 /**
  * Top-level element types. An element type not listed here is not
@@ -69,7 +83,11 @@ export const LocmafFieldId = {
     SENC_BYTES_OF_PROTECTED_DATA: 15,
     /** senc per_sample_IV_size. */
     SENC_PER_SAMPLE_IV_SIZE: 16,
-    /** Delta-only deletion marker, plain vi64 field IDs (section 10.4). */
+    /** mfhd sequence_number; full headers only, version 0.4 (section 10.1). */
+    MFHD_SEQUENCE_NUMBER: 18,
+    /** Signed step to the previous chunk's sequence number; delta headers only, version 0.4 (section 12.3). */
+    MFHD_SEQUENCE_NUMBER_STEP: 20,
+    /** Delta-only deletion marker, plain vi64 field IDs (section 10.5). */
     DELTA_DELETED_LOCMAF_IDS: 27,
 } as const;
 
@@ -88,20 +106,26 @@ export type LocmafFieldKind = 'scalar' | 'list' | 'signed-list' | 'bytes' | 'del
 const KINDS: ReadonlyMap<number, LocmafFieldKind> = new Map<number, LocmafFieldKind>([
     [1, 'list'], [2, 'scalar'], [3, 'list'], [4, 'scalar'], [5, 'signed-list'], [6, 'scalar'],
     [7, 'list'], [8, 'scalar'], [9, 'bytes'], [10, 'scalar'], [11, 'list'], [12, 'scalar'],
-    [13, 'list'], [14, 'scalar'], [15, 'list'], [16, 'scalar'], [27, 'deletion-list'],
+    [13, 'list'], [14, 'scalar'], [15, 'list'], [16, 'scalar'], [18, 'scalar'], [20, 'scalar'],
+    [27, 'deletion-list'],
 ]);
 
-/** The kind of a known field ID, or `undefined` for an ID this document does not define. */
-export function fieldKind(id: number): LocmafFieldKind | undefined {
-    return KINDS.get(id);
+/** Fields 18 and 20 are unknown to a version 0.3 receiver. */
+function definedIn(id: number, version: LocmafVersion): boolean {
+    return version !== '0.3' || (id !== 18 && id !== 20);
 }
 
-/** Whether the field ID is defined in Table 4. */
-export function isKnownField(id: number): boolean {
-    return KINDS.has(id);
+/** The kind of a field ID defined by `version`, or `undefined` for any other ID. */
+export function fieldKind(id: number, version: LocmafVersion = LOCMAF_VERSION): LocmafFieldKind | undefined {
+    return definedIn(id, version) ? KINDS.get(id) : undefined;
 }
 
-/** Fields 9, 11, 13, 15, 16: allowed only on protected tracks (section 10.3). */
+/** Whether `version` defines the field ID (Table 3). */
+export function isKnownField(id: number, version: LocmafVersion = LOCMAF_VERSION): boolean {
+    return definedIn(id, version) && KINDS.has(id);
+}
+
+/** Fields 9, 11, 13, 15, 16: allowed only on protected tracks (section 10.4). */
 export function isCencField(id: number): boolean {
     return id === 9 || id === 11 || id === 13 || id === 15 || id === 16;
 }

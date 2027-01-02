@@ -205,3 +205,19 @@ describe('Buffer-based ABR — hybrid buffer depth + bandwidth', () => {
         expect(decision.action).toBe('hold'); // can't go higher
     });
 });
+
+describe('Buffer-based ABR — unknown bitrates', () => {
+    it('never upshifts to a rung whose bitrate is unknown', () => {
+        for (const bitrateKbps of [0, Number.NaN]) {
+            const ctrl = new BufferBasedController({
+                clock: new SimClock(),
+                ladder: [{ name: 'top', bitrateKbps }, { name: 'low', bitrateKbps: 500 }],
+                initialIndex: 1,
+                lowThresholdUs: 500_000,
+                highThresholdUs: 4_000_000,
+            });
+            expect(ctrl.evaluate({ bufferDepthUs: 10_000_000, bandwidthEstimateKbps: 50_000 }).action).toBe('hold');
+            expect(ctrl.evaluate({ bufferDepthUs: 10_000_000, bandwidthEstimateKbps: Number.POSITIVE_INFINITY }).action).toBe('hold');
+        }
+    });
+});

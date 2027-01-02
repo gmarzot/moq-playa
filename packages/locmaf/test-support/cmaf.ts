@@ -46,6 +46,12 @@ export interface InitSpec {
     readonly omitTrex?: boolean;
     /** Emit an stsd with zero sample entries. */
     readonly emptyStsd?: boolean;
+    readonly stsdVersion?: number;
+    readonly audioEntryVersion?: number;
+    /** Explicit fixed-field length, including any QuickTime extension. */
+    readonly audioFieldsLength?: number;
+    /** Add an offset edit list (edts/elst) to the trak. */
+    readonly editList?: boolean;
 }
 
 function tenc(spec: EncryptionSpec): Uint8Array {
@@ -63,9 +69,9 @@ function sinf(original: string, spec: EncryptionSpec): Uint8Array {
         isoBox('schi', tenc(spec)));
 }
 
-function sampleEntry(handler: string, encryption: EncryptionSpec | undefined): Uint8Array {
+function sampleEntry(handler: string, encryption: EncryptionSpec | undefined, spec: InitSpec): Uint8Array {
     if (handler === 'soun') {
-        const fields = concat(new Uint8Array(6), u16(1), u16(0), u16(0), u32(0), u16(2), u16(16), u16(0), u16(0), u32(48000 << 16));
+        const fields = concat(new Uint8Array(6), u16(1), u16(spec.audioEntryVersion ?? 0), u16(0), u32(0), u16(2), u16(16), u16(0), u16(0), u32(48000 << 16), new Uint8Array((spec.audioFieldsLength ?? 28) - 28));
         const esds = fullBox('esds', 0, 0, Uint8Array.of(0x03, 0x19, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x02, 0x12, 0x10, 0x06, 0x01, 0x02));
         return encryption
             ? isoBox('enca', fields, esds, sinf('mp4a', encryption))
@@ -89,12 +95,15 @@ function trak(spec: InitSpec, trackId: number): Uint8Array {
     const hdlr = fullBox('hdlr', 0, 0, u32(0), ascii(spec.handler.padEnd(4, ' ').slice(0, 4)), new Uint8Array(12), u8(0));
     const stsd = spec.emptyStsd
         ? fullBox('stsd', 0, 0, u32(0))
-        : fullBox('stsd', 0, 0, u32(1), sampleEntry(spec.handler, spec.encryption));
+        : fullBox('stsd', spec.stsdVersion ?? 0, 0, u32(1), sampleEntry(spec.handler, spec.encryption, spec));
     const stbl = isoBox('stbl', stsd, fullBox('stts', 0, 0, u32(0)), fullBox('stsc', 0, 0, u32(0)),
         fullBox('stsz', 0, 0, u32(0), u32(0)), fullBox('stco', 0, 0, u32(0)));
     const mediaHeader = spec.handler === 'soun' ? fullBox('smhd', 0, 0, u32(0)) : fullBox('vmhd', 0, 1, new Uint8Array(8));
     const dinf = isoBox('dinf', fullBox('dref', 0, 0, u32(1), fullBox('url ', 0, 1)));
-    return isoBox('trak', tkhd, isoBox('mdia', mdhd, hdlr, isoBox('minf', mediaHeader, dinf, stbl)));
+    const edts = spec.editList
+        ? [isoBox('edts', fullBox('elst', 0, 0, u32(1), u32(0), u32(3000), u16(1), u16(0)))]
+        : [];
+    return isoBox('trak', tkhd, ...edts, isoBox('mdia', mdhd, hdlr, isoBox('minf', mediaHeader, dinf, stbl)));
 }
 
 /** Build a CMAF Header (ftyp + moov). */
@@ -176,6 +185,8 @@ export interface ChunkSpec {
     readonly extraTrun?: boolean;
     readonly baseDataOffset?: boolean;
     readonly trailing?: readonly Uint8Array[];
+    /** trun version; default 1 when an offset is negative, else 0. */
+    readonly trunVersion?: 0 | 1;
     /** Override trun sample_count (to build a truncated trun). */
     readonly declaredSampleCount?: number;
 }
@@ -186,7 +197,7 @@ export function buildChunk(spec: ChunkSpec): Uint8Array {
     const samples = spec.samples;
     const anyCto = samples.some((s) => (s.cto ?? 0) !== 0);
     const fields = spec.trun ?? { duration: true, size: true, flags: true, cto: anyCto };
-    const negative = samples.some((s) => (s.cto ?? 0) < 0);
+    const negative = spec.trunVersion !== undefined ? spec.trunVersion === 1 : samples.some((s) => (s.cto ?? 0) < 0);
 
     let tfFlags = 0x020000 | (spec.baseDataOffset ? 0x000001 : 0);
     const tfhdFields: Uint8Array[] = [u32(trackId)];

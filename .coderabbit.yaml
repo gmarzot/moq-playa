@@ -1,0 +1,6 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  profile: chill
+  # Findings stay as comments; no "changes requested" review blocks the merge.
+  auto_approvals:
+    enabled: false

@@ -394,49 +394,145 @@ describe('a throwing listener cannot end the render loop', () => {
   });
 });
 
-describe('the hidden-tab loop matches the rAF contract', () => {
-  it('retires on stop() and still lets the listener exception escape', () => {
-    // The interval path must not swallow what the rAF path propagates, even
-    // when the listener tears the renderer down before throwing.
-    let now = 1_000;
-    let tick: (() => void) | null = null;
-    let cleared = 0;
-    // `hidden` selects the interval path at start(); detection is suppressed
-    // while hidden, so it is cleared once the loop is armed.
-    const doc = { hidden: true, addEventListener() {}, removeEventListener() {} };
+describe('a hidden page', () => {
+  it('runs no drawing loop until the page shows, and stops it when hidden again', () => {
+    let onVisibility: (() => void) | null = null;
+    const doc = { hidden: true, addEventListener: (_t: string, fn: () => void) => { onVisibility = fn; }, removeEventListener() {} };
+    const raf = vi.fn(() => 3);
+    const cancel = vi.fn();
+    const interval = vi.fn(() => 7);
     vi.stubGlobal('document', doc);
-    vi.stubGlobal('setInterval', (fn: () => void) => { tick = fn; return 7; });
-    vi.stubGlobal('clearInterval', () => { cleared++; });
-    vi.spyOn(performance, 'now').mockImplementation(() => now);
-
+    vi.stubGlobal('requestAnimationFrame', raf);
+    vi.stubGlobal('cancelAnimationFrame', cancel);
+    vi.stubGlobal('setInterval', interval);
     try {
       const ctx = { canvas: { width: 2, height: 2 }, drawImage() {} };
-      const renderer = new CanvasRenderer(
-        { getContext: () => ctx } as unknown as HTMLCanvasElement,
-        { stallThresholdMs: THRESHOLD },
-      );
-      const frame = (ts: number) => ({ timestamp: ts, close() {} }) as unknown as VideoFrame;
-
-      renderer.enqueue(frame(0), 0);
+      const renderer = new CanvasRenderer({ getContext: () => ctx } as unknown as HTMLCanvasElement, { stallThresholdMs: THRESHOLD });
       renderer.start();
-      doc.hidden = false;                       // loop armed; allow detection
-      tick!();                                  // baseline frame
-
-      now = 1_000 + THRESHOLD + 10;
-      tick!();                                  // detects
-      renderer.onStallRecovered = () => {
-        renderer.stop();                        // tear down, THEN throw
-        throw new Error('listener bug');
-      };
-
-      now = 5_000;
-      renderer.enqueue(frame(1_000), 0);
-      expect(() => tick!()).toThrow('listener bug');
-      expect(cleared).toBeGreaterThan(0);       // the interval was retired
+      expect(raf).not.toHaveBeenCalled();
+      expect(interval).not.toHaveBeenCalled();
+      doc.hidden = false;
+      onVisibility!();
+      expect(raf).toHaveBeenCalledOnce();
+      doc.hidden = true;
+      onVisibility!();
+      expect(cancel).toHaveBeenCalledWith(3);
+      expect(raf).toHaveBeenCalledOnce();
+      expect(interval).not.toHaveBeenCalled();
+      renderer.stop();
     } finally {
-      vi.restoreAllMocks();
       vi.unstubAllGlobals();
     }
+  });
+
+  it('keeps only the frames still ahead and the newest due one while hidden', () => {
+    vi.stubGlobal('document', { hidden: true, addEventListener() {}, removeEventListener() {} });
+    try {
+      const ctx = { canvas: { width: 2, height: 2 }, drawImage() {} };
+      const renderer = new CanvasRenderer({ getContext: () => ctx } as unknown as HTMLCanvasElement, { stallThresholdMs: THRESHOLD });
+      const closed: number[] = [];
+      const frame = (ts: number) => ({ timestamp: ts, close() { closed.push(ts); } }) as unknown as VideoFrame;
+      const now = (renderer as unknown as { clock: { now(): number } }).clock.now();
+      for (const ts of [1, 2, 3]) renderer.enqueue(frame(ts), now - 1_000_000 + ts);
+      renderer.enqueue(frame(4), now + 1_000_000);
+      expect(closed).toEqual([1, 2]);
+      expect(renderer.queueLength).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('Canvas stall clock across a hidden page', () => {
+  let now: number;
+  let onVisibility: (() => void) | null;
+  let doc: { hidden: boolean; addEventListener: (t: string, fn: () => void) => void; removeEventListener(): void };
+  let renderer: CanvasRenderer;
+  let detected: number[];
+  let recovered: number[];
+  const frame = (ts: number) => ({ timestamp: ts, close() {} }) as unknown as VideoFrame;
+  const tick = () => (renderer as any).renderTick(now * 1000);
+  const setHidden = (hidden: boolean) => { doc.hidden = hidden; onVisibility!(); };
+
+  beforeEach(() => {
+    now = 1_000;
+    onVisibility = null;
+    doc = {
+      hidden: false,
+      addEventListener: (_t, fn) => { onVisibility = fn; },
+      removeEventListener() {},
+    };
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+    vi.stubGlobal('setInterval', () => 7);
+    vi.stubGlobal('clearInterval', () => {});
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const ctx = { canvas: { width: 2, height: 2 }, drawImage() {} };
+    renderer = new CanvasRenderer(
+      { getContext: () => ctx } as unknown as HTMLCanvasElement,
+      { stallThresholdMs: THRESHOLD },
+    );
+    detected = [];
+    recovered = [];
+    renderer.onStall = (ms) => detected.push(ms);
+    renderer.onStallRecovered = (ms) => recovered.push(ms);
+    renderer.enqueue(frame(0), 0);
+    renderer.start();
+    tick();                                   // baseline frame at 1_000
+  });
+
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  it('does not count the throttled paint gap as a stall on return', () => {
+    setHidden(true);
+    now = 1_900;                              // last paint 900 ms ago
+    setHidden(false);
+    tick();
+    expect(detected).toEqual([]);
+
+    now = 1_900 + THRESHOLD + 10;             // a real stall while visible still counts
+    tick();
+    expect(detected).toEqual([THRESHOLD + 10]);
+  });
+
+  it('keeps a stall detected before the page was hidden', () => {
+    now = 1_000 + THRESHOLD + 10;
+    tick();
+    expect(detected).toHaveLength(1);
+
+    setHidden(true);
+    now = 3_000;
+    setHidden(false);
+    renderer.enqueue(frame(1_000), 0);
+    tick();
+    expect(recovered).toEqual([2_000]);
+  });
+
+  it('keeps the frames still ahead, so a Smooth cushion plays on', () => {
+    for (let t = 1_100; t <= 1_900; t += 100) renderer.enqueue(frame(t), t * 1000);
+    setHidden(true);
+    now = 1_050;
+    setHidden(false);
+    expect(renderer.queueLength).toBe(9);
+
+    for (now = 1_100; now <= 1_900; now += 100) tick();
+    expect(detected).toEqual([]);
+    expect(renderer.droppedCount).toBe(0);
+    expect(renderer.queueLength).toBe(0);
+  });
+
+  it('drops a due backlog to its newest frame and keeps the rest', () => {
+    for (const t of [1_100, 1_200, 1_300, 2_000]) renderer.enqueue(frame(t), t * 1000);
+    setHidden(true);
+    now = 1_500;
+    setHidden(false);
+    expect(renderer.droppedCount).toBe(2);
+    expect(renderer.queueLength).toBe(2);
+
+    tick();                                   // paints the 1_300 frame; 2_000 waits
+    expect(renderer.queueLength).toBe(1);
+    expect(detected).toEqual([]);
   });
 });
 

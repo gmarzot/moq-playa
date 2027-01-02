@@ -2,7 +2,7 @@
  * Canonical CMAF reconstruction of LOCMAF Objects. Stateless; the in-group
  * state is passed in.
  *
- * @see draft-einarsson-moq-locmaf-01 sections 3, 9.3, 9.4, 11.2, 12, 15, 18
+ * @see draft-einarsson-moq-locmaf-02 sections 3, 9.3, 9.4, 10.1, 11.2, 12, 15, 18
  * @module
  */
 
@@ -10,6 +10,7 @@ import { ByteWriter } from './byte-writer.js';
 import { validateRawBoxes } from './deserializer.js';
 import {
     allEqual,
+    canonicalTrunVersion,
     equalExceptFirst,
     totalDuration,
     type LocmafCencSamples,
@@ -78,6 +79,10 @@ export class LocmafReconstructor {
         }
         try {
             const represented = header.full ? header.copy(true) : this.applyDelta(header, state);
+            if (context.version === '0.3') {
+                represented.delete(F.MFHD_SEQUENCE_NUMBER);
+                represented.delete(F.MFHD_SEQUENCE_NUMBER_STEP);
+            }
             const effective = this.effectiveValues(represented, object.mdat.length, state, context, header.full);
             const bytes = buildCanonicalChunk(object.genBoxes, effective, object.mdat, context);
             state.anchor(represented, effective, objectId);
@@ -89,11 +94,12 @@ export class LocmafReconstructor {
     }
 
     /**
-     * Apply a delta header to the group reference (sections 12.1 to 12.3):
+     * Apply a delta header to the group reference (sections 12.1 to 12.4):
      * deletions first, then trunSampleCount (it fixes every list length), then
      * scalar zigzag deltas, element-wise list deltas, and raw-bytes overwrite.
-     * Returns the chunk's represented fields in full form, without field 10
-     * (a delta chunk's BMDT is derived).
+     * Returns the chunk's represented fields in full form, without fields 10
+     * and 18 (a delta chunk's BMDT and sequence number are derived). The signed
+     * sequence-number step (field 20) is kept zigzag-encoded, and absent when 0.
      */
     applyDelta(delta: LocmafHeader, state: LocmafGroupState): LocmafHeader {
         const reference = state.reference;
@@ -187,13 +193,25 @@ export class LocmafReconstructor {
         const iv = delta.get(F.SENC_INITIALIZATION_VECTOR);
         if (iv !== undefined) result.set(F.SENC_INITIALIZATION_VECTOR, iv);
 
+        const stepDelta = delta.get(F.MFHD_SEQUENCE_NUMBER_STEP);
+        if (stepDelta?.kind === 'scalar') {
+            const previous = result.has(F.MFHD_SEQUENCE_NUMBER_STEP) ? zigzagDecode(result.scalar(F.MFHD_SEQUENCE_NUMBER_STEP)) : 0n;
+            const step = previous + zigzagDecode(stepDelta.value);
+            if (step < I32_MIN || step > I32_MAX) {
+                throw new LocmafFormatError('12.3', 0, `sequence-number step ${step} is outside the signed 32-bit range`);
+            }
+            if (step === 0n) result.delete(F.MFHD_SEQUENCE_NUMBER_STEP);
+            else result.set(F.MFHD_SEQUENCE_NUMBER_STEP, { kind: 'scalar', value: zigzagEncode(step) });
+        }
+
         result.delete(F.TFDT_BASE_MEDIA_DECODE_TIME);
+        result.delete(F.MFHD_SEQUENCE_NUMBER);
         return result;
     }
 
     /**
      * Expand represented fields plus the payload length into effective values
-     * (sections 11.2, 12.2, 15.1), applying every receiver MUST-reject rule.
+     * (sections 11.2, 12.2, 12.3, 15.1), applying every receiver MUST-reject rule.
      */
     effectiveValues(
         r: LocmafHeader,
@@ -218,11 +236,17 @@ export class LocmafReconstructor {
         const n = Number(count);
 
         let bmdt: bigint;
+        let sequenceNumber = 0;
         if (full) {
             if (!r.has(F.TFDT_BASE_MEDIA_DECODE_TIME)) {
                 throw new LocmafFormatError('11.1', 0, 'tfdtBaseMediaDecodeTime is required in a full header');
             }
             bmdt = r.scalar(F.TFDT_BASE_MEDIA_DECODE_TIME);
+            if (r.has(F.MFHD_SEQUENCE_NUMBER)) {
+                const seq = r.scalar(F.MFHD_SEQUENCE_NUMBER);
+                if (seq > U32_MAX) throw new LocmafFormatError('10.1', 0, `mfhdSequenceNumber ${seq} exceeds 0xFFFFFFFF`);
+                sequenceNumber = Number(seq);
+            }
         } else {
             const previous = state.lastEffective;
             if (previous === null) {
@@ -232,6 +256,8 @@ export class LocmafReconstructor {
             if (bmdt > MAX_VI64) {
                 throw new LocmafFormatError('12.2', 0, 'derived BMDT overflows 64 bits');
             }
+            const step = r.has(F.MFHD_SEQUENCE_NUMBER_STEP) ? Number(zigzagDecode(r.scalar(F.MFHD_SEQUENCE_NUMBER_STEP))) : 0;
+            sequenceNumber = (previous.sequenceNumber + step) >>> 0;
         }
 
         const sampleDescriptionIndex = u32Scalar(r, F.TFHD_SAMPLE_DESCRIPTION_INDEX, context.defaultSampleDescriptionIndex);
@@ -255,9 +281,10 @@ export class LocmafReconstructor {
         let compositionTimeOffsets: number[] = new Array<number>(n).fill(0);
         if (r.has(F.TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS)) {
             const signed = requireLength(r, F.TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS, n).map(zigzagDecode);
-            const anyNegative = signed.some((c) => c < 0n);
+            // Only 0.3 with no negative offset takes the unsigned range; 0.4 offsets are signed 32-bit (section 15.6).
+            const unsigned = context.version === '0.3' && !signed.some((c) => c < 0n);
             compositionTimeOffsets = signed.map((c) => {
-                if (c < I32_MIN || c > (anyNegative ? I32_MAX : U32_MAX)) {
+                if (c < I32_MIN || c > (unsigned ? U32_MAX : I32_MAX)) {
                     throw new LocmafFormatError('18', 0, `composition time offset ${c} does not fit the trun field`);
                 }
                 return Number(c);
@@ -265,7 +292,7 @@ export class LocmafReconstructor {
         }
 
         const cenc = context.isProtected ? cencValues(r, n, sizes, context) : null;
-        return { baseMediaDecodeTime: bmdt, sampleDescriptionIndex, durations, sizes, flags, compositionTimeOffsets, cenc };
+        return { baseMediaDecodeTime: bmdt, sequenceNumber, sampleDescriptionIndex, durations, sizes, flags, compositionTimeOffsets, cenc };
     }
 }
 
@@ -397,7 +424,8 @@ function cencValues(r: LocmafHeader, n: number, sizes: readonly number[], contex
 }
 
 /**
- * Build the canonical chunk (sections 15.2 to 15.8): each genBox wrapped
+ * Build the canonical chunk (sections 15.2 to 15.8) of a track packaged with
+ * `context.version`: each genBox wrapped
  * verbatim, then moof { mfhd, traf { tfhd, tfdt, trun [, saiz, saio, senc] } },
  * then mdat. Presence decisions follow the effective values only.
  *
@@ -432,7 +460,13 @@ export function buildCanonicalChunk(
     const trunDuration = n > 0 && !uniformDuration;
     const trunSize = n > 0 && !uniformSize;
     const trunCto = e.compositionTimeOffsets.some((c) => c !== 0);
-    const trunVersion = e.compositionTimeOffsets.some((c) => c < 0) ? 1 : 0;
+    const trunVersion = canonicalTrunVersion(e.compositionTimeOffsets, context);
+    if (trunVersion === 1 && e.compositionTimeOffsets.some((c) => c > 0x7fffffff)) {
+        throw new LocmafFormatError('15.6', 0, 'composition time offset does not fit a version 1 trun');
+    }
+    if (e.sequenceNumber < 0 || e.sequenceNumber > 0xffffffff || !Number.isInteger(e.sequenceNumber)) {
+        throw new LocmafFormatError('15.3', 0, `sequence number ${e.sequenceNumber} does not fit 32 bits`);
+    }
     let trFlags = 0x000001;
     if (firstFlags) trFlags |= 0x000004;
     if (trunDuration) trFlags |= 0x000100;
@@ -488,7 +522,7 @@ export function buildCanonicalChunk(
     w.u32(16);
     w.fourcc('mfhd');
     w.u32(0);
-    w.u32(0); // sequence_number = 0 (15.3)
+    w.u32(e.sequenceNumber); // 15.3
 
     w.u32(trafSize);
     w.fourcc('traf');

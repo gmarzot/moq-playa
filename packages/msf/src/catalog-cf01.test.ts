@@ -6,6 +6,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { parseCatalogFormat01, applyCf01Patch } from './catalog-cf01.js';
+import { isTrackPackagingSupported } from './selection.js';
 
 // ─── Test data: moq-rs style catalog ──────────────────────────────────
 
@@ -54,6 +55,19 @@ describe('parseCatalogFormat01', () => {
         expect(result.catalog.tracks).toHaveLength(2);
         expect(result.supportsDeltaUpdates).toBe(true);
         expect(result.rawDocument).toBeDefined();
+    });
+
+    it('leaves out a track whose own or inherited packaging is unknown', () => {
+        const { catalog } = parseCatalogFormat01(JSON.stringify({
+            ...MOQ_RS_CATALOG,
+            commonTrackFields: { ...MOQ_RS_CATALOG.commonTrackFields, packaging: 'm2ts' },
+            tracks: [
+                { ...MOQ_RS_CATALOG.tracks[0], packaging: 'cmaf' },
+                { ...MOQ_RS_CATALOG.tracks[1] },
+            ],
+        }));
+        expect(catalog.tracks.map((t) => t.name)).toEqual(['1.m4s']);
+        expect(catalog.ignoredTracks).toEqual([{ name: '2.m4s', packaging: 'm2ts' }]);
     });
 
     it('inherits commonTrackFields via generic spread', () => {
@@ -229,9 +243,10 @@ describe('parseCatalogFormat01', () => {
         expect(t.locmafVersion).toBe('0.3');
     });
 
-    it('rejects a locmaf track without locmafVersion (draft-einarsson-moq-locmaf-01 §5)', () => {
+    it('parses a locmaf track without locmafVersion but does not select it', () => {
         const catalog = { version: 1, streamingFormat: 1, tracks: [{ name: 'v', packaging: 'locmaf' }] };
-        expect(() => parseCatalogFormat01(JSON.stringify(catalog))).toThrow(/locmafVersion/);
+        const t = parseCatalogFormat01(JSON.stringify(catalog)).catalog.tracks[0]!;
+        expect(isTrackPackagingSupported(t)).toBe(false);
     });
 
     it('defaults packaging to cmaf when absent everywhere (interop mode)', () => {

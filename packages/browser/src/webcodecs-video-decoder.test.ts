@@ -66,6 +66,46 @@ describe('WebCodecsVideoDecoder', () => {
     vi.unstubAllGlobals();
   });
 
+  describe('parameter sets in the keyframe (LOC-04 §2.1.1)', () => {
+    const avcc = buildAvccDescription();
+    const sps = avcc.subarray(8, 32);
+    const pps = avcc.subarray(35, 39);
+    const idr = new Uint8Array([0x65, 0x88, 0x99, 0xaa]);
+    const lastConfig = () => (createdDecoders.at(-1) as unknown as { lastConfig: any }).lastConfig;
+
+    it('configures from an Annex B keyframe\'s SPS/PPS when no description was given', () => {
+      const decoder = new WebCodecsVideoDecoder();
+      decoder.configure(new Uint8Array(0), 'avc1.42c01f', 640, 368);
+      expect(lastConfig().description).toBeUndefined();
+
+      decoder.decode({ type: 'key', timestamp: 1, duration: 33333, data: annexb([sps, pps, idr]) }, 0);
+
+      expect(Array.from(lastConfig().description)).toEqual(Array.from(avcc));
+      expect(decodeSpy).toHaveBeenCalledOnce();
+      const chunk = decodeSpy.mock.calls[0]![0] as MockEncodedVideoChunk;
+      expect(Array.from(chunk.data.subarray(0, 5))).toEqual([0, 0, 0, sps.byteLength, 0x67]);
+    });
+
+    it('keeps a configured description over in-band parameter sets', () => {
+      const decoder = new WebCodecsVideoDecoder();
+      const given = buildAvccDescription();
+      decoder.configure(given, 'avc1.42c01f', 640, 368);
+      const otherSps = Uint8Array.from(sps);
+      otherSps[3] = 0x28;
+
+      decoder.decode({ type: 'key', timestamp: 1, duration: 33333, data: annexb([otherSps, pps, idr]) }, 0);
+
+      expect(lastConfig().description).toBe(given);
+    });
+
+    it('a keyframe without parameter sets leaves the decoder as configured', () => {
+      const decoder = new WebCodecsVideoDecoder();
+      decoder.configure(new Uint8Array(0), 'avc1.42c01f', 640, 368);
+      decoder.decode({ type: 'key', timestamp: 1, duration: 33333, data: annexb([idr]) }, 0);
+      expect(lastConfig().description).toBeUndefined();
+    });
+  });
+
   it('drops reserved NAL type 0 chunks before decode', () => {
     const decoder = new WebCodecsVideoDecoder();
     decoder.configure(buildAvccDescription(), 'avc1.42c01f', 640, 368);
@@ -462,6 +502,14 @@ describe('WebCodecsVideoDecoder', () => {
     expect(createdDecoders).toHaveLength(2);
   });
 
+  it('flushes the old decoder when only the size changes: another rendition', () => {
+    const decoder = new WebCodecsVideoDecoder();
+    decoder.onFrame = vi.fn();
+    decoder.configure(buildAvccDescription(), 'avc1.640028', 1920, 1080);
+    decoder.configure(buildAvccDescription(), 'avc1.640028', 1280, 720);
+    expect(createdDecoders[0]!.flush).toHaveBeenCalledOnce();
+  });
+
   it('old decoder NOT closed synchronously — closed after flush resolves', async () => {
     const decoder = new WebCodecsVideoDecoder();
     decoder.onFrame = vi.fn();
@@ -496,22 +544,53 @@ describe('WebCodecsVideoDecoder', () => {
     expect(oldDecoder.state).toBe('closed');
   });
 
-  it('same-codec reconfigure does NOT flush', () => {
-    /**
-     * Reconfigures with the same codec (e.g., updated SPS/PPS from LOC
-     * VideoConfig header on a keyframe) should NOT flush — it's the same
-     * track, just updated description bytes.
-     */
+  it('flushes the old decoder at another quality of equal codec and size; its frames still play', () => {
+    const decoder = new WebCodecsVideoDecoder();
+    const onFrame = vi.fn();
+    decoder.onFrame = onFrame;
+    decoder.configure(buildAvccDescription(), 'avc1.640028', 1920, 1080);
+    const old = createdDecoders[0] as unknown as { flush: ReturnType<typeof vi.fn>; output: (f: VideoFrame) => void };
+
+    decoder.configure(new Uint8Array([0x01, 0x42, 0xc0, 0x1f, 0xff]), 'avc1.640028', 1920, 1080);
+    expect(old.flush).toHaveBeenCalledOnce();
+    expect(createdDecoders).toHaveLength(2);
+
+    const tail = { timestamp: 1000, close: vi.fn() } as unknown as VideoFrame;
+    old.output(tail);
+    expect(onFrame).toHaveBeenCalledWith(tail, 0, null);
+  });
+
+  it('flush() waits for a predecessor still draining after a reconfigure', async () => {
     const decoder = new WebCodecsVideoDecoder();
     decoder.onFrame = vi.fn();
     decoder.configure(buildAvccDescription(), 'avc1.640028', 1920, 1080);
+    let drained!: () => void;
+    (createdDecoders[0] as unknown as { flush: ReturnType<typeof vi.fn> }).flush
+      .mockReturnValue(new Promise<void>((r) => { drained = r; }));
+    decoder.configure(buildAvccDescription(), 'avc1.640028', 1920, 1080);
 
-    const oldDecoder = createdDecoders[0]!;
+    let done = false;
+    const flushing = decoder.flush().then(() => { done = true; });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(done).toBe(false);
+    drained();
+    await flushing;
+    expect(done).toBe(true);
+  });
 
-    // Same codec, different description
-    decoder.configure(new Uint8Array([0x01, 0x42, 0xc0, 0x1f, 0xff]), 'avc1.640028', 1920, 1080);
+  it('reset() closes the decoder without flushing: its frames are dropped', () => {
+    const decoder = new WebCodecsVideoDecoder();
+    const onFrame = vi.fn();
+    decoder.onFrame = onFrame;
+    decoder.configure(buildAvccDescription(), 'avc1.640028', 1920, 1080);
+    const old = createdDecoders[0] as unknown as { flush: ReturnType<typeof vi.fn>; output: (f: VideoFrame) => void };
 
-    expect(oldDecoder.flush).not.toHaveBeenCalled();
+    decoder.reset();
+    expect(old.flush).not.toHaveBeenCalled();
+    const stale = { timestamp: 1000, close: vi.fn() } as unknown as VideoFrame;
+    old.output(stale);
+    expect(onFrame).not.toHaveBeenCalled();
+    expect(stale.close).toHaveBeenCalledOnce();
   });
 
   // ─── Deterministic congestion sim tests ────────────────────────

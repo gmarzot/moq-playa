@@ -20,7 +20,7 @@ const reconstructor = new LocmafReconstructor();
 let context: LocmafTrackContext;
 
 beforeEach(() => {
-    context = parseLocmafTrackContext(videoInit());
+    context = parseLocmafTrackContext(videoInit(), '0.3');
 });
 
 function chunk(header: LocmafHeader, mdat: Uint8Array, genBoxes: GenBox[] = [], state = new LocmafGroupState()) {

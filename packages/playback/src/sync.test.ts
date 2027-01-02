@@ -201,6 +201,143 @@ describe('SyncController', () => {
         expect(timing!.shouldDrop).toBe(false);
     });
 
+    // ─── Bounded re-anchor ──────────────────────────────────────────
+
+    describe('bounded audio re-anchor', () => {
+        const newSync = () => {
+            const clock = new MockClock();
+            clock.set(5_000_000);
+            const sync = new SyncController({ driftThresholdUs: DRIFT_THRESHOLD, clock });
+            sync.setAudioReference(1_000_000_000n);
+            return { clock, sync };
+        };
+
+        it('shifts render times later by the step', () => {
+            const { sync } = newSync();
+            const before = sync.computeVideoRenderTime(1_000_100_000n)!.renderTimeUs;
+
+            expect(sync.reanchorAudioBounded(40_000)).toBe(40_000);
+
+            const after = sync.computeVideoRenderTime(1_000_100_000n)!.renderTimeUs;
+            expect(after - before).toBe(40_000);
+        });
+
+        it('caps a single step, so one late frame cannot move the reference far', () => {
+            const { sync } = newSync();
+            expect(sync.reanchorAudioBounded(5_000_000)).toBe(100_000);
+            expect(sync.baselineDebtUs).toBe(100_000);
+        });
+
+        it('accumulates debt across re-anchors', () => {
+            const { sync } = newSync();
+            sync.reanchorAudioBounded(30_000);
+            sync.reanchorAudioBounded(25_000);
+            expect(sync.baselineDebtUs).toBe(55_000);
+        });
+
+        it('is inert without a reference', () => {
+            const clock = new MockClock();
+            const sync = new SyncController({ driftThresholdUs: DRIFT_THRESHOLD, clock });
+            expect(sync.reanchorAudioBounded(40_000)).toBe(0);
+            expect(sync.baselineDebtUs).toBe(0);
+        });
+
+        it('early arrivals walk the shift back and retire the debt', () => {
+            const { sync } = newSync();
+            const before = sync.computeVideoRenderTime(1_000_100_000n)!.renderTimeUs;
+            sync.reanchorAudioBounded(60_000);
+
+            // Frames now arrive 60 ms early against the shifted anchor and walk it back.
+            let offsetUs = 60_000;
+            for (let i = 0; i < 10; i++) offsetUs -= sync.lowerReference(offsetUs);
+            expect(sync.baselineDebtUs).toBe(0);
+            expect(sync.computeVideoRenderTime(1_000_100_000n)!.renderTimeUs).toBe(before);
+        });
+
+        it('a hard re-anchor clears the debt — the new reference is the truth', () => {
+            const { sync } = newSync();
+            sync.reanchorAudioBounded(60_000);
+            sync.setAudioReference(1_000_500_000n);
+            expect(sync.baselineDebtUs).toBe(0);
+        });
+
+        it('reset clears the debt', () => {
+            const { sync } = newSync();
+            sync.reanchorAudioBounded(60_000);
+            sync.reset();
+            expect(sync.baselineDebtUs).toBe(0);
+        });
+    });
+
+    describe('lower-only reference', () => {
+        // Frames that beat the reference lower it; frames that miss it are late.
+        const newSync = () => {
+            const clock = new MockClock();
+            clock.set(5_000_000);
+            const sync = new SyncController({ driftThresholdUs: DRIFT_THRESHOLD, clock });
+            sync.setAudioReference(1_000_000_000n);
+            return { clock, sync };
+        };
+        const renderOf = (sync: SyncController) =>
+            sync.computeVideoRenderTime(1_000_100_000n)!.renderTimeUs;
+
+        it('a late frame never moves the anchor', () => {
+            const { sync } = newSync();
+            const before = renderOf(sync);
+            expect(sync.lowerReference(-40_000)).toBe(0);
+            expect(sync.lowerReference(0)).toBe(0);
+            expect(renderOf(sync)).toBe(before);
+        });
+
+        it('an early frame walks the anchor down by the excess', () => {
+            const { sync } = newSync();
+            const before = renderOf(sync);
+            expect(sync.lowerReference(12_000)).toBe(12_000);
+            expect(before - renderOf(sync)).toBe(12_000);
+        });
+
+        it('leaves the tolerance in place rather than retiring it', () => {
+            const { sync } = newSync();
+            expect(sync.lowerReference(30_000, 25_000)).toBe(5_000);
+            expect(sync.lowerReference(20_000, 25_000)).toBe(0);
+        });
+
+        it('bounds one step, so a lone early stamp cannot collapse the anchor', () => {
+            const { sync } = newSync();
+            expect(sync.lowerReference(5_000_000)).toBe(20_000);
+        });
+
+        it('converges on the best delivery observed, not the first', () => {
+            const { sync } = newSync();
+            const before = renderOf(sync);
+            // 60 ms of startup slack; each step shortens the next frame's lookahead.
+            let offsetUs = 60_000;
+            for (let i = 0; i < 20; i++) offsetUs -= sync.lowerReference(offsetUs);
+            expect(offsetUs).toBe(0);
+            expect(before - renderOf(sync)).toBe(60_000);
+            // Converged: further frames arriving on time move nothing.
+            expect(sync.lowerReference(0)).toBe(0);
+        });
+
+        it('retires re-anchor debt alongside the slack, never twice', () => {
+            const { sync } = newSync();
+            sync.reanchorAudioBounded(30_000);
+            expect(sync.baselineDebtUs).toBe(30_000);
+
+            sync.lowerReference(18_000);
+            expect(sync.baselineDebtUs).toBe(12_000);
+
+            sync.lowerReference(18_000);
+            expect(sync.baselineDebtUs).toBe(0);
+        });
+
+        it('is inert without a reference', () => {
+            const clock = new MockClock();
+            const sync = new SyncController({ driftThresholdUs: DRIFT_THRESHOLD, clock });
+            expect(sync.lowerReference(50_000)).toBe(0);
+        });
+    });
+
     // ─── Live Catch-Up (§5.1.16 targetLatency) ─────────────────────
 
     describe('catch-up', () => {
@@ -271,6 +408,22 @@ describe('SyncController', () => {
 
             wallClock.set(1_002_000_000);
             expect(sync.evaluateCatchUp(1_000_000_000n)).toBeNull();
+        });
+
+        it('setCatchUp off mid-chase reports rate 1 once, then nothing; on again chases', () => {
+            const wallClock = new MockWallClock();
+            const sync = createCatchUpSync(wallClock);
+            wallClock.set(1_001_750_000);
+            expect(sync.evaluateCatchUp(1_000_000_000n)!.currentRate).toBe(MAX_RATE);
+
+            sync.setCatchUp(TARGET_MS, undefined);
+            expect(sync.evaluateCatchUp(1_000_000_000n)).toMatchObject({ active: false, currentRate: 1 });
+            expect(sync.catchUpActive).toBe(false);
+            expect(sync.currentRate).toBe(1);
+            expect(sync.evaluateCatchUp(1_000_000_000n)).toBeNull();
+
+            sync.setCatchUp(TARGET_MS, MAX_RATE);
+            expect(sync.evaluateCatchUp(1_000_000_000n)!.currentRate).toBe(MAX_RATE);
         });
 
         it('activates when latency exceeds target + threshold (§5.1.16)', () => {
@@ -375,6 +528,83 @@ describe('SyncController', () => {
             expect(sync.currentRate).toBe(1.0);
         });
 
+        describe('arrival cadence', () => {
+            function cadenceSync() {
+                const clock = new MockClock();
+                const wallClock = new MockWallClock();
+                const sync = new SyncController({
+                    driftThresholdUs: DRIFT_THRESHOLD,
+                    clock,
+                    targetLatencyMs: TARGET_MS,
+                    maxCatchUpRate: MAX_RATE,
+                    catchUpThresholdMs: THRESHOLD_MS,
+                    catchUpRecoveryMs: RECOVERY_MS,
+                    wallClock,
+                });
+                const at = (localUs: number, latencyMs: number) => {
+                    clock.set(localUs);
+                    wallClock.set(1_000_000_000 + localUs);
+                    return sync.evaluateCatchUp(BigInt(Math.round(1_000_000_000 + localUs - latencyMs * 1000)))!;
+                };
+                return { sync, at };
+            }
+
+            /** 2.5 s groups in one 20 ms burst: the first object reads a group late, the last on time. */
+            function burst(at: (us: number, ms: number) => unknown, startUs: number, baseMs: number) {
+                const states = [];
+                for (let k = 0; k < 75; k++) {
+                    states.push(at(startUs + Math.round(k * 20_000 / 75), baseMs + 2500 * (74 - k) / 75));
+                }
+                return states as ReturnType<SyncController['evaluateCatchUp']>[];
+            }
+
+            it('burst arrival on time at its low point does not toggle within a burst', () => {
+                const { at } = cadenceSync();
+                burst(at, 0, TARGET_MS);
+                for (let g = 1; g < 6; g++) {
+                    for (const state of burst(at, g * 2_500_000, TARGET_MS)) {
+                        expect(state!.active).toBe(false);
+                        expect(state!.currentRate).toBe(1);
+                    }
+                }
+            });
+
+            it('burst arrival late at its low point catches up for whole bursts', () => {
+                const { at } = cadenceSync();
+                burst(at, 0, TARGET_MS + 700);
+                for (let g = 1; g < 4; g++) {
+                    for (const state of burst(at, g * 2_500_000, TARGET_MS + 700)) {
+                        expect(state!.active).toBe(true);
+                        expect(state!.currentRate).toBe(MAX_RATE);
+                    }
+                }
+            });
+
+            it('steady arrival activates within the minimum window and releases at once', () => {
+                const { at } = cadenceSync();
+                const frameUs = 33_333;
+                let activatedUs: number | null = null;
+                let crossedUs: number | null = null;
+                for (let i = 0; i < 90; i++) {
+                    const latencyMs = 1300 + i * 5;
+                    if (crossedUs === null && latencyMs > TARGET_MS + THRESHOLD_MS) crossedUs = i * frameUs;
+                    if (at(i * frameUs, latencyMs).active && activatedUs === null) activatedUs = i * frameUs;
+                }
+                expect(activatedUs).not.toBeNull();
+                expect(activatedUs! - crossedUs!).toBeGreaterThan(0);
+                expect(activatedUs! - crossedUs!).toBeLessThanOrEqual(250_000 + frameUs);
+                expect(at(90 * frameUs, TARGET_MS + RECOVERY_MS + 1).active).toBe(true);
+                expect(at(91 * frameUs, TARGET_MS + RECOVERY_MS).active).toBe(false);
+            });
+
+            it('reset forgets measured latencies', () => {
+                const { sync, at } = cadenceSync();
+                at(0, TARGET_MS);
+                sync.reset();
+                expect(at(10_000, TARGET_MS + 700).active).toBe(true);
+            });
+        });
+
         it('latencyUs getter returns last measurement', () => {
             const wallClock = new MockWallClock();
             const sync = createCatchUpSync(wallClock);
@@ -387,111 +617,143 @@ describe('SyncController', () => {
 
     // ── Video join re-anchor ──────────────────────────────────────
 
-    describe('video join re-anchor', () => {
-        it('shifts first video frame render time to the future', () => {
-            const clock = new MockClock();
-            clock.set(100_000); // 100ms
-            const sync = new SyncController({ driftThresholdUs: DRIFT_THRESHOLD, clock });
+    describe('video join', () => {
+        const DELAY_US = 200_000;
+        const FRAME_US = 33_333;
 
-            // Audio reference set at t=100ms, captureTs=1_000_000_000 (1000s)
-            sync.setAudioReference(1_000_000_000n);
-
-            // Time passes — video keyframe arrives at t=600ms
-            clock.set(600_000);
-
-            // Video keyframe has captureTs=999_820_000 (180ms BEFORE audio reference)
-            // Naive render time = 100_000 + (999_820_000 - 1_000_000_000) = 100_000 - 180_000 = -80_000 → past!
-            const naiveTiming = sync.computeVideoRenderTime(999_820_000n)!;
-            expect(naiveTiming.offsetUs).toBeLessThan(0); // would render in the past
-
-            // Apply video join re-anchor
-            sync.onVideoJoin(999_820_000n);
-
-            // Now the same frame should render in the future
-            const adjustedTiming = sync.computeVideoRenderTime(999_820_000n)!;
-            expect(adjustedTiming.offsetUs).toBeGreaterThanOrEqual(0);
-            expect(adjustedTiming.renderTimeUs).toBeGreaterThanOrEqual(clock.now());
-        });
-
-        it('preserves inter-frame timing (33ms spacing)', () => {
+        /** Capture 1000 s renders at 100 ms; the clock stands at 600 ms. */
+        function joined() {
             const clock = new MockClock();
             clock.set(100_000);
             const sync = new SyncController({ driftThresholdUs: DRIFT_THRESHOLD, clock });
             sync.setAudioReference(1_000_000_000n);
             clock.set(600_000);
+            sync.onVideoJoin();
+            return { clock, sync };
+        }
+        /** The capture time whose slot, delay included, is `lagUs` behind the clock. */
+        const captureAtLag = (clock: MockClock, lagUs: number) =>
+            BigInt(1_000_000_000 - 100_000 - DELAY_US + clock.now() - lagUs);
 
-            sync.onVideoJoin(999_820_000n);
-
-            const t0 = sync.computeVideoRenderTime(999_820_000n)!;
-            const t1 = sync.computeVideoRenderTime(999_853_333n)!;
-            const t2 = sync.computeVideoRenderTime(999_886_666n)!;
-
-            // Inter-frame intervals should be ~33ms regardless of offset
-            const delta01 = t1.renderTimeUs - t0.renderTimeUs;
-            const delta12 = t2.renderTimeUs - t1.renderTimeUs;
-            expect(delta01).toBeCloseTo(33_333, -2);
-            expect(delta12).toBeCloseTo(33_333, -2);
+        it('frames whose slot has passed are due now', () => {
+            const { clock, sync } = joined();
+            for (let i = 0; i < 10; i++) {
+                const timing = sync.computeVideoRenderTime(999_000_000n + BigInt(i * FRAME_US), DELAY_US)!;
+                expect(timing.renderTimeUs + DELAY_US).toBe(clock.now());
+                expect(timing.shouldDrop).toBe(false);
+            }
+            expect(sync.videoJoining).toBe(true);
         });
 
-        it('offset snaps to zero when video catches up to live edge', () => {
+        it('ends with the first frame that makes its slot, the playout delay included', () => {
+            const { clock, sync } = joined();
+            sync.computeVideoRenderTime(captureAtLag(clock, 1), DELAY_US);
+            expect(sync.videoJoining).toBe(true);
+            // Render time without the delay is already past.
+            const timing = sync.computeVideoRenderTime(captureAtLag(clock, 0), DELAY_US)!;
+            expect(sync.videoJoining).toBe(false);
+            expect(timing.renderTimeUs + DELAY_US).toBe(clock.now());
+            expect(timing.offsetUs).toBe(-DELAY_US);
+        });
+
+        it('frames on their way to the decoder are not late and do not end the join', () => {
+            const { clock, sync } = joined();
+            expect(sync.computeVideoDecodeTiming(990_000_000n)).toEqual(
+                { renderTimeUs: clock.now(), offsetUs: 0, shouldDrop: false });
+            expect(sync.computeVideoDecodeTiming(1_001_000_000n)!.offsetUs).toBe(500_000);
+            expect(sync.videoJoining).toBe(true);
+            sync.computeVideoRenderTime(1_001_000_000n, DELAY_US);
+            expect(sync.computeVideoDecodeTiming(990_000_000n)!.shouldDrop).toBe(true);
+        });
+
+        it('counts the gain on the audio clock, not a change of the playout delay', () => {
+            const lagged = (clock: MockClock, lagUs: number) => BigInt(1_000_000_000 - 100_000 + clock.now() - lagUs);
+            const run = (gainPerSec: number, delayPerSec: number) => {
+                const { clock, sync } = joined();
+                for (let t = 0; t <= 4_000_000 && sync.videoJoining; t += FRAME_US) {
+                    clock.set(600_000 + t);
+                    sync.computeVideoRenderTime(
+                        lagged(clock, 1_500_000 - Math.round(gainPerSec * t)), 500_000 + Math.round(delayPerSec * t));
+                }
+                return sync.videoJoining;
+            };
+            expect(run(0.06, -0.025)).toBe(true);
+            expect(run(0, 0.1)).toBe(false);
+        });
+
+        it('goes on for as long as video gains on the audio clock', () => {
+            const { clock, sync } = joined();
+            // 1.2x real time: 1.5 s behind, in step after 7.5 s.
+            for (let t = 0; t < 7_400_000; t += FRAME_US) {
+                clock.set(600_000 + t);
+                sync.computeVideoRenderTime(captureAtLag(clock, 1_500_000 - Math.round(0.2 * t)), DELAY_US);
+                expect(sync.videoJoining).toBe(true);
+            }
+        });
+
+        it('goes on while the backlog shares the link with live frames and falls further behind', () => {
+            const { clock, sync } = joined();
+            // 2 s losing 0.4 s each, then the rest of the group is there at once.
+            for (let t = 0; t < 4_000_000; t += FRAME_US) {
+                clock.set(600_000 + t);
+                sync.computeVideoRenderTime(captureAtLag(clock, t < 2_000_000 ? 1_200_000 + Math.round(0.4 * t) : 800_000), DELAY_US);
+                expect(sync.videoJoining).toBe(true);
+            }
+        });
+
+        it('goes on through a second without gain', () => {
+            const { clock, sync } = joined();
+            for (let t = 0; t < 6_000_000; t += FRAME_US) {
+                clock.set(600_000 + t);
+                const gainUs = 0.15 * Math.min(t, 2_500_000) + 0.15 * Math.max(0, t - 3_500_000);
+                sync.computeVideoRenderTime(captureAtLag(clock, 1_500_000 - Math.round(gainUs)), DELAY_US);
+                expect(sync.videoJoining).toBe(true);
+            }
+        });
+
+        it('ends when video stops gaining', () => {
+            const { clock, sync } = joined();
+            let endedUs: number | null = null;
+            for (let t = 0; t < 5_000_000 && endedUs === null; t += FRAME_US) {
+                clock.set(600_000 + t);
+                const capture = captureAtLag(clock, 800_000);
+                const timing = sync.computeVideoRenderTime(capture, DELAY_US)!;
+                if (!sync.videoJoining) {
+                    endedUs = t;
+                    expect(timing.offsetUs).toBe(-800_000 - DELAY_US);
+                }
+            }
+            expect(endedUs).toBeGreaterThanOrEqual(3_000_000);
+            expect(endedUs).toBeLessThan(3_100_000);
+        });
+
+        it('a join before the audio reference catches up once there is one', () => {
             const clock = new MockClock();
-            clock.set(100_000);
             const sync = new SyncController({ driftThresholdUs: DRIFT_THRESHOLD, clock });
+            sync.onVideoJoin();
+            expect(sync.computeVideoRenderTime(999_000_000n, DELAY_US)).toBeNull();
+            clock.set(100_000);
             sync.setAudioReference(1_000_000_000n);
-            clock.set(600_000);
-
-            sync.onVideoJoin(999_820_000n);
-            expect(sync.videoJoinOffsetUs).toBeGreaterThan(0);
-
-            // Advance clock to 800ms. Compute for a frame whose captureTs
-            // puts the BASE render time in the future (> 800_000).
-            // Base = 100_000 + (captureTs - 1_000_000_000)
-            // Need base > 800_000 → captureTs > 1_000_700_000
-            clock.set(800_000);
-            const futureCapture = 1_000_800_000n; // base = 100_000 + 800_000 = 900_000 > 800_000
-            sync.computeVideoRenderTime(futureCapture);
-
-            // Offset should have snapped to zero
-            expect(sync.videoJoinOffsetUs).toBe(0);
+            expect(sync.computeVideoRenderTime(999_000_000n, DELAY_US)!.renderTimeUs + DELAY_US).toBe(100_000);
         });
 
-        it('does not apply offset when first frame is already in the future', () => {
-            const clock = new MockClock();
-            clock.set(100_000);
-            const sync = new SyncController({ driftThresholdUs: DRIFT_THRESHOLD, clock });
-            sync.setAudioReference(1_000_000_000n);
-
-            // Video keyframe captureTs is AFTER audio reference — already in the future
-            sync.onVideoJoin(1_000_100_000n);
-            expect(sync.videoJoinOffsetUs).toBe(0);
+        it('a reset ends it', () => {
+            const { sync } = joined();
+            sync.reset();
+            expect(sync.videoJoining).toBe(false);
         });
 
-        it('suppresses needsResync during video join phase', () => {
-            const clock = new MockClock();
-            clock.set(100_000);
-            const sync = new SyncController({ driftThresholdUs: 200_000, clock });
-            sync.setAudioReference(1_000_000_000n);
-            clock.set(600_000);
-
-            sync.onVideoJoin(999_820_000n);
-
-            // Report drift that would normally trigger resync
+        it('suppresses needsResync', () => {
+            const { sync } = joined();
             sync.reportActualRenderTime(999_820_000n, 900_000); // big drift
-            expect(sync.needsResync).toBe(false); // suppressed during join
+            expect(sync.needsResync).toBe(false);
         });
 
-        it('audio render times are unaffected by video join offset', () => {
-            const clock = new MockClock();
-            clock.set(100_000);
-            const sync = new SyncController({ driftThresholdUs: DRIFT_THRESHOLD, clock });
-            sync.setAudioReference(1_000_000_000n);
-            clock.set(600_000);
-
-            const audioBefore = sync.computeAudioRenderTime(1_000_100_000n);
-            sync.onVideoJoin(999_820_000n);
-            const audioAfter = sync.computeAudioRenderTime(1_000_100_000n);
-
-            expect(audioAfter!.renderTimeUs).toBe(audioBefore!.renderTimeUs);
+        it('leaves audio render times alone', () => {
+            const { clock, sync } = joined();
+            const before = sync.computeAudioRenderTime(1_000_100_000n);
+            sync.computeVideoRenderTime(captureAtLag(clock, 900_000), DELAY_US);
+            expect(sync.computeAudioRenderTime(1_000_100_000n)).toEqual(before);
         });
     });
 

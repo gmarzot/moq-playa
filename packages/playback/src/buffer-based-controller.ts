@@ -23,6 +23,7 @@ import type { ClockSource } from './types.js';
 /** One entry in the ABR quality ladder. */
 export interface AbrTrack {
     readonly name: string;
+    /** Zero when unknown. */
     readonly bitrateKbps: number;
 }
 
@@ -105,8 +106,9 @@ export class BufferBasedController {
         // hysteresis so upshift is much harder to trigger than downshift.
         // AND bandwidth must corroborate.
         if (this.currentIndex > 0 && signals.bufferDepthUs >= this.highThresholdUs) {
-            const higherTrack = this.ladder[this.currentIndex - 1]!;
-            if (signals.bandwidthEstimateKbps > higherTrack.bitrateKbps * this.upshiftMultiple) {
+            const target = this.ladder[this.currentIndex - 1]!.bitrateKbps;
+            // An unknown target bitrate gives the estimate nothing to corroborate.
+            if (Number.isFinite(target) && target > 0 && signals.bandwidthEstimateKbps > target * this.upshiftMultiple) {
                 return { action: 'upshift', targetIndex: this.currentIndex - 1 };
             }
         }

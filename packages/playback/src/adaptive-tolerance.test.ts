@@ -96,6 +96,17 @@ describe('AdaptiveToleranceController', () => {
 
       expect(ctrl.jitterEmaMs).toBeGreaterThan(lowJitter + 10);
     });
+
+    it('counts transit differences: none before the second arrival, none after a reset', () => {
+      const ctrl = createController();
+      expect(ctrl.jitterSamples).toBe(0);
+      ctrl.onFrameArrived(0, 1_000_000, 0);
+      expect(ctrl.jitterSamples).toBe(0);
+      ctrl.onFrameArrived(40, 1_033_333, 40);
+      expect(ctrl.jitterSamples).toBe(1);
+      ctrl.reset();
+      expect(ctrl.jitterSamples).toBe(0);
+    });
   });
 
   // ─── Sliding window max ───────────────────────────────────────────

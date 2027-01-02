@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { isTrackPackagingSupported, parseCatalogAuto, SUPPORTED_LOCMAF_VERSIONS } from '@openmoq/msf';
+import { isTrackPackagingSupported, locmafVersionOf, parseCatalogAuto, SUPPORTED_LOCMAF_VERSIONS } from '@openmoq/msf';
 import {
   LOCMAF_VERSION,
   LocmafTrackDecoder,
@@ -29,13 +29,14 @@ const AUDIO_DUR = 1024;
 
 /**
  * Already-canonical video chunks (section 15: mfhd sequence 0, uniform duration
- * in tfhd, per-sample sizes, first-sample flags plus a tfhd default): 3 samples
- * each, sync first, continuous BMDT.
+ * in tfhd, per-sample sizes, first-sample flags plus a tfhd default, trun v1 for
+ * a video track without an edit list): 3 samples each, sync first, continuous BMDT.
  */
 function videoChunks(count: number): Uint8Array[] {
   return Array.from({ length: count }, (_, c) => buildChunk({
     bmdt: c * 3 * VIDEO_DUR,
     sequenceNumber: 0,
+    trunVersion: 1,
     tfhd: { duration: VIDEO_DUR, flags: NON_SYNC_FLAGS },
     trun: { size: true, firstSampleFlags: SYNC_FLAGS },
     samples: [0, 1, 2].map((s) => ({ duration: VIDEO_DUR, size: 20 + c + s, flags: s === 0 ? SYNC_FLAGS : NON_SYNC_FLAGS })),
@@ -198,7 +199,7 @@ describe('TrackObjectSource', () => {
 
 describe('buildFixtureCatalog packaging', () => {
   for (const format of ['cmsf-01'] as const) {
-    it(`${format}: signals packaging locmaf and locmafVersion, init carried as in cmaf mode`, () => {
+    it(`${format}: signals packaging locmaf and its version in packagingMetadata, init carried as in cmaf mode`, () => {
       const f = fixture();
       const cmafRaw = JSON.parse(new TextDecoder().decode(buildFixtureCatalog(f, format)));
       const bytes = buildFixtureCatalog(f, format, 'locmaf');
@@ -208,8 +209,9 @@ describe('buildFixtureCatalog packaging', () => {
       expect(raw.initDataList).toEqual(cmafRaw.initDataList);
       raw.tracks.forEach((t: Record<string, unknown>, i: number) => {
         expect(t['packaging']).toBe('locmaf');
-        expect(t['locmafVersion']).toBe(LOCMAF_VERSION);
-        const { packaging: _p, locmafVersion: _v, ...rest } = t;
+        expect(t['packagingMetadata']).toBe(`version=${LOCMAF_VERSION}`);
+        expect('locmafVersion' in t).toBe(false);
+        const { packaging: _p, packagingMetadata: _v, ...rest } = t;
         const { packaging: _cp, ...cmafRest } = cmafRaw.tracks[i];
         expect(rest).toEqual(cmafRest);
       });
@@ -218,7 +220,7 @@ describe('buildFixtureCatalog packaging', () => {
       expect(parsed.tracks).toHaveLength(2);
       for (const t of parsed.tracks) {
         expect(t.packaging).toBe('locmaf');
-        expect(t.locmafVersion).toBe(LOCMAF_VERSION);
+        expect(locmafVersionOf(t)).toBe(LOCMAF_VERSION);
         expect(isTrackPackagingSupported(t)).toBe(true);
       }
       expect(SUPPORTED_LOCMAF_VERSIONS).toContain(LOCMAF_VERSION);

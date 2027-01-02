@@ -18,7 +18,7 @@ import type { MoqtPlayerConfig } from './config.js';
 import type { MoqtConnection } from '@openmoq/webtransport';
 import type { ControlMessage, MoqtObject } from '@openmoq/transport';
 import { ObjectStatus, varint } from '@openmoq/transport';
-import { LocmafEncoder, LocmafGroupState, LocmafTrackDecoder, parseLocmafTrackContext, serializeLocmafObject } from '@openmoq/locmaf';
+import { LocmafEncoder, LocmafGroupState, LocmafTrackDecoder, parseLocmafTrackContext, serializeLocmafObject, type LocmafVersion } from '@openmoq/locmaf';
 import { NON_SYNC_FLAGS, SYNC_FLAGS, buildChunk, videoInit } from '../../locmaf/test-support/cmaf.js';
 import { concat, isoBox, vi as vi64 } from '../../locmaf/test-support/bytes.js';
 import { malformedRawInits } from '../test-support/locmaf.js';
@@ -254,7 +254,7 @@ describe('LOCMAF bootstrap (draft-einarsson-moq-locmaf-01 §5, §6) — same CMA
     await player.destroy();
   });
 
-  it('an unsupported locmafVersion is never subscribed; the cmaf alternative of the same source is selected', async () => {
+  it('an unsupported LOCMAF version is never subscribed; the cmaf alternative of the same source is selected', async () => {
     const init = initSegmentPayload(48);
     const { player, subscribedNames } = await bootPlayer(cmsfCatalog(
       [
@@ -265,7 +265,7 @@ describe('LOCMAF bootstrap (draft-einarsson-moq-locmaf-01 §5, §6) — same CMA
     ));
 
     expect(subscribedNames()).toEqual(['catalog', 'video']);
-    await expect(player.selectVideoTrack('video-locmaf')).rejects.toThrow(/locmafVersion/);
+    await expect(player.selectVideoTrack('video-locmaf')).rejects.toThrow(/unsupported LOCMAF version "9.9"/);
     expect(subscribedNames()).not.toContain('video-locmaf');
     await player.destroy();
   });
@@ -273,20 +273,20 @@ describe('LOCMAF bootstrap (draft-einarsson-moq-locmaf-01 §5, §6) — same CMA
   // ─── LOCMAF media: reconstruction into the CMAF assembler (§15, §16) ───
 
   const locmafInit = videoInit();
-  const locmafContext = parseLocmafTrackContext(locmafInit);
 
   /** One MOQT group of single-sample LOCMAF video objects (full header first, deltas after). */
-  function locmafGroup(bmdt: number, count: number, firstFlags = SYNC_FLAGS): Uint8Array[] {
+  function locmafGroup(bmdt: number, count: number, firstFlags = SYNC_FLAGS, version: LocmafVersion = '0.3'): Uint8Array[] {
     const encoder = new LocmafEncoder();
     const state = new LocmafGroupState();
+    const context = parseLocmafTrackContext(locmafInit, version);
     return Array.from({ length: count }, (_, i) => serializeLocmafObject(encoder.encode(
-      buildChunk({ bmdt: bmdt + i * 3000, samples: [{ duration: 3000, size: 10 + i, flags: i === 0 ? firstFlags : NON_SYNC_FLAGS }] }),
-      state, locmafContext, false, BigInt(i))));
+      buildChunk({ bmdt: bmdt + i * 3000, sequenceNumber: 20 + i, samples: [{ duration: 3000, size: 10 + i, flags: i === 0 ? firstFlags : NON_SYNC_FLAGS }] }),
+      state, context, false, BigInt(i))));
   }
 
   /** The canonical chunks an independent decoder reconstructs from the same objects. */
-  function canonical(groupId: bigint, objects: Uint8Array[]): Uint8Array[] {
-    const decoder = new LocmafTrackDecoder(locmafInit);
+  function canonical(groupId: bigint, objects: Uint8Array[], version: LocmafVersion = '0.3'): Uint8Array[] {
+    const decoder = new LocmafTrackDecoder(locmafInit, version);
     return objects.map((payload, i) => {
       const r = decoder.push(groupId, BigInt(i), payload);
       if (r.kind !== 'chunk') throw new Error(`expected a chunk, got ${r.kind}`);
@@ -301,10 +301,10 @@ describe('LOCMAF bootstrap (draft-einarsson-moq-locmaf-01 §5, §6) — same CMA
     } as MoqtObject);
   }
 
-  async function bootLocmaf(withInit = true, acknowledgeMedia = true, cfg?: Partial<MoqtPlayerConfig>) {
+  async function bootLocmaf(withInit = true, acknowledgeMedia = true, cfg?: Partial<MoqtPlayerConfig>, track: Record<string, unknown> = LOCMAF_VIDEO) {
     const booted = await bootPlayer(withInit
-      ? cmsfCatalog([{ ...LOCMAF_VIDEO, initRef: 'v' }], [{ id: 'v', type: 'inline', data: b64(locmafInit) }])
-      : cmsfCatalog([{ ...LOCMAF_VIDEO }]), cfg, acknowledgeMedia);
+      ? cmsfCatalog([{ ...track, initRef: 'v' }], [{ id: 'v', type: 'inline', data: b64(locmafInit) }])
+      : cmsfCatalog([{ ...track }]), cfg, acknowledgeMedia);
     return { ...booted, alias: await booted.reqIdFor('video') };
   }
 
@@ -651,18 +651,24 @@ describe('LOCMAF bootstrap (draft-einarsson-moq-locmaf-01 §5, §6) — same CMA
     }
   });
 
-  it('locmaf objects are reconstructed into canonical CMAF chunks and fed to the assembler in order', async () => {
-    const { player, adapter, assembler, alias, errors } = await bootLocmaf();
-    const objects = locmafGroup(90000, 3);
+  it.each([
+    ['0.3', { ...LOCMAF_VIDEO }, 0],
+    ['0.4', { ...VIDEO_BASE, packaging: 'locmaf', packagingMetadata: 'version=0.4' }, 20],
+  ] as const)('LOCMAF %s objects are reconstructed into canonical CMAF chunks and fed to the assembler in order', async (version, track, firstSequence) => {
+    const { player, adapter, assembler, alias, errors } = await bootLocmaf(true, true, undefined, track);
+    const objects = locmafGroup(90000, 3, SYNC_FLAGS, version);
     objects.forEach((payload, i) => sendLocmaf(adapter, alias, 4, i, payload));
     await sleep(10);
 
-    const expected = canonical(4n, objects);
+    const expected = canonical(4n, objects, version);
     expect(assembler.push).toHaveBeenCalledTimes(3);
     assembler.push.mock.calls.forEach((call: any[], i: number) => {
       expect(call.slice(0, 3)).toEqual(['video', 'video', 4n]);
       expect(call[3]).toEqual(expected[i]);
       expect(String.fromCharCode(...(call[3] as Uint8Array).subarray(4, 8))).toBe('moof');
+      // mfhd sequence_number: restored under 0.4, 0 under 0.3.
+      expect(new DataView((call[3] as Uint8Array).buffer, (call[3] as Uint8Array).byteOffset).getUint32(20))
+        .toBe(firstSequence === 0 ? 0 : firstSequence + i);
     });
     expect(errors).toEqual([]);
     await player.destroy();

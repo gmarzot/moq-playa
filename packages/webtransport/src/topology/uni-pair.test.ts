@@ -2,13 +2,16 @@
  * UniPairTopology — draft-18 control + request streams, exercised with the
  * deterministic stream simulator (no timers, no races).
  */
-import { describe, it, expect } from 'vitest';
-import { createUniPairTopology, RequestGoawayError } from './uni-pair.js';
+import { describe, it, expect, vi } from 'vitest';
+import {
+  createUniPairTopology, isStreamCreditError, RequestCancelledError, RequestGoawayError,
+  StreamCreditUnavailableError, CREDIT_WAIT_MAX_MS, CREDIT_WAITERS_MAX,
+} from './uni-pair.js';
 import { TransportSim, SimStream, flush } from '../testkit/stream-sim.js';
 import type { WebTransportLike } from '../types.js';
 import {
   Session, EndpointRole, SessionError as SessionErrorCode, SessionState, SubscriptionState,
-  SetupOption18, createControlCodec, varint,
+  SetupOption18, createControlCodec, varint, SessionDrainingError,
 } from '@openmoq/transport';
 import type { Setup, SubscribeOk, RequestOk, RequestErrorMsg, Subscribe, FetchOk, Namespace, NamespaceDone, Goaway, ControlMessage, DecodedControlMessage, SendControlAction, OpenNamespaceStreamAction, RequestResult } from '@openmoq/transport';
 
@@ -18,7 +21,7 @@ const okBytes = (alias: bigint): Uint8Array =>
   codec18.encode({ type: 'SUBSCRIBE_OK', requestId: 0n, trackAlias: alias, parameters: new Map(), trackExtensions: new Map() } as SubscribeOk);
 const reqOkBytes = (): Uint8Array => codec18.encode({ type: 'REQUEST_OK', requestId: 0n, parameters: new Map() } as RequestOk);
 function updateMessage(session: Session, existingRequestId: bigint): ControlMessage {
-  const r = session.requestUpdate(existingRequestId, { forward: false });
+  const r = session.requestUpdate(existingRequestId, { forward: 0 });
   return (r.actions.find((a) => a.type === 'send_control') as SendControlAction).message;
 }
 const errBytes = (): Uint8Array =>
@@ -49,6 +52,33 @@ function reqMessage(r: RequestResult): ControlMessage {
 }
 const ns = (s: string) => [new TextEncoder().encode(s)];
 const nm = (s: string) => new TextEncoder().encode(s);
+
+/**
+ * A transport whose next bidi stream records when close() is called, resolves it only when
+ * the test acknowledges the FIN, and can be stopped by the peer (STOP_SENDING on our writable).
+ */
+function heldFinTransport(): {
+  transport: TransportSim; stream: SimStream; finSent: () => boolean; ackFin: () => void; peerStop: () => void;
+} {
+  const transport = new TransportSim();
+  const stream = new SimStream();
+  let ack: (() => void) | undefined;
+  let ctrl!: WritableStreamDefaultController;
+  Object.defineProperty(stream, 'writable', {
+    value: new WritableStream<Uint8Array>({
+      start: (c) => { ctrl = c; },
+      write: (chunk) => { stream.written.push(chunk.slice()); },
+      close: () => new Promise<void>((res) => { ack = () => { stream.writeClosed = true; res(); }; }),
+    }),
+  });
+  transport.createBidirectionalStream = async () => { transport.bidi.push(stream); return stream; };
+  return {
+    transport, stream, finSent: () => ack !== undefined, ackFin: () => ack?.(),
+    peerStop: () => ctrl.error(new Error('STOP_SENDING')),
+  };
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 describe('UniPairTopology — control handshake', () => {
   it('sends SETUP on the uni control stream, reads peer SETUP, reaches ESTABLISHED', async () => {
@@ -82,7 +112,31 @@ describe('UniPairTopology — control handshake', () => {
     expect(violations).toEqual([]);
   });
 
-  it('leaves the aggregate source to a transport-closing owner', async () => {
+  it('a clean transport-closing shutdown leaves the aggregate source and the control streams', async () => {
+    // A control stream reset or stopped mid-session makes the peer close the
+    // session with an error (CLOSED_CONTROL_STREAM on draft 23, section 6.3).
+    // When the transport is closing, its close must be the only thing the peer sees.
+    const client = new Session(EndpointRole.CLIENT, 18);
+    const topo = createUniPairTopology(client);
+    const transport = new TransportSim();
+    const violations: string[] = [];
+    topo.onControlStreamViolation = (reason) => violations.push(reason);
+    const control = transport.openIncomingUni();
+    control.push(setupBytes());
+    await topo.establish(transport);
+
+    topo.shutdown({ transportClosing: true, graceful: true });
+    await flush();
+
+    expect(control.readCancelled).toBe(false);
+    expect(transport.uniOut[0]!.writeAborted).toBe(false);
+    expect(transport.uniOut[0]!.writeClosed).toBe(false);
+    expect(transport.incomingUniSourceCancelled).toBe(false);
+    expect(violations).toEqual([]);
+    expect(() => transport.closeIncomingSources()).not.toThrow();
+  });
+
+  it('an error transport-closing shutdown still resets both control streams', async () => {
     const client = new Session(EndpointRole.CLIENT, 18);
     const topo = createUniPairTopology(client);
     const transport = new TransportSim();
@@ -94,8 +148,23 @@ describe('UniPairTopology — control handshake', () => {
     await flush();
 
     expect(control.readCancelled).toBe(true);
+    expect(transport.uniOut[0]!.writeAborted).toBe(true);
     expect(transport.incomingUniSourceCancelled).toBe(false);
-    expect(() => transport.closeIncomingSources()).not.toThrow();
+  });
+
+  it('a standalone shutdown still resets both control streams', async () => {
+    const client = new Session(EndpointRole.CLIENT, 18);
+    const topo = createUniPairTopology(client);
+    const transport = new TransportSim();
+    const control = transport.openIncomingUni();
+    control.push(setupBytes());
+    await topo.establish(transport);
+
+    topo.shutdown();
+    await flush();
+
+    expect(control.readCancelled).toBe(true);
+    expect(transport.uniOut[0]!.writeAborted).toBe(true);
   });
 
   it('classifies an Object stream that arrives before SETUP without stealing the control stream', async () => {
@@ -573,6 +642,42 @@ describe('UniPairTopology — request streams (FETCH)', () => {
     await flush();
     expect(errors.some((e) => /FETCH_OK\/REQUEST_ERROR/i.test(e.message))).toBe(true);
   });
+
+  it('finishRequest sends STOP_SENDING first and FINs after a grace period', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const { transport, stream, finSent, ackFin } = heldFinTransport();
+    const f = session.fetch(ns('a'), nm('1'), fetchRange);
+    const handle = await topo.openRequest(transport, reqMessage(f), () => {});
+    stream.push(fetchOkBytes());
+    await handle.response;
+
+    const finished = topo.finishRequest(handle.requestId);
+    await flush();
+    expect(stream.readCancelled).toBe(true);
+    expect(finSent()).toBe(false);
+    await sleep(300);
+    expect(finSent()).toBe(true);
+    ackFin();
+    await finished;
+    expect(stream.writeClosed).toBe(true);
+  });
+
+  it('finishRequest stops waiting once the peer answers STOP_SENDING', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const { transport, stream, peerStop } = heldFinTransport();
+    const f = session.fetch(ns('a'), nm('1'), fetchRange);
+    const handle = await topo.openRequest(transport, reqMessage(f), () => {});
+    stream.push(fetchOkBytes());
+    await handle.response;
+
+    const finished = topo.finishRequest(handle.requestId);
+    await flush();
+    expect(stream.readCancelled).toBe(true);
+    peerStop();
+    await expect(Promise.race([finished.then(() => 'done'), sleep(100).then(() => 'waiting')])).resolves.toBe('done');
+  });
 });
 
 describe('UniPairTopology — request streams (TRACK_STATUS, §10.14)', () => {
@@ -776,6 +881,24 @@ describe('UniPairTopology — continuing request stream (SUBSCRIBE_NAMESPACE, §
     expect(topo.hasContinuingRequest(requestId)).toBe(false);
   });
 
+  it('closeContinuingRequest sends STOP_SENDING first and FINs after a grace period', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const { transport, stream, finSent, ackFin } = heldFinTransport();
+    const sn = session.subscribeNamespace([new Uint8Array([1])]);
+    const { requestId } = await topo.openContinuingRequest(transport, nsRequestMessage(sn), () => {});
+
+    const closing = topo.closeContinuingRequest(requestId);
+    await flush();
+    expect(stream.readCancelled).toBe(true);
+    expect(finSent()).toBe(false);
+    await sleep(300);
+    expect(finSent()).toBe(true);
+    ackFin();
+    await closing;
+    expect(stream.writeClosed).toBe(true);
+  });
+
   it('a §10.9.2 prefix REQUEST_UPDATE response is matched (not misrouted as a continuation)', async () => {
     const { topo, transport, seen, p, requestId } = open();
     const handle = await p;
@@ -956,7 +1079,7 @@ describe('UniPairTopology — outbound request-stream cleanup (lifecycle)', () =
     const topo = createUniPairTopology(session);
     const transport = new TransportSim();
     const closed: bigint[] = [];
-    topo.onRequestClosed = (rid) => closed.push(rid);
+    topo.onRequestClosed = (rid) => { closed.push(rid); };
 
     const p = session.publish(ns('a'), nm('1'), 5n);
     const handle = await topo.openRequest(transport, reqMessage(p), () => {});
@@ -974,7 +1097,7 @@ describe('UniPairTopology — outbound request-stream cleanup (lifecycle)', () =
     const topo = createUniPairTopology(session);
     const transport = new TransportSim();
     const closed: bigint[] = [];
-    topo.onRequestClosed = (rid) => closed.push(rid);
+    topo.onRequestClosed = (rid) => { closed.push(rid); };
 
     const p = session.publish(ns('a'), nm('1'), 5n);
     const handle = await topo.openRequest(transport, reqMessage(p), () => {});
@@ -1111,6 +1234,87 @@ describe('UniPairTopology — draft-18 GOAWAY (§10.4)', () => {
     expect(streamError).toBeUndefined();
   });
 
+  it('with holdOnGoaway, an accepted request stays open after its GOAWAY until the owner closes it; a second GOAWAY is still fatal', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const transport = new TransportSim();
+    let streamError: Error | undefined;
+    let goaway: RequestGoawayError | undefined;
+    const violations: string[] = [];
+    topo.onStreamError = (e) => { streamError = e; };
+    topo.onRequestGoaway = (e) => { goaway = e; };
+    topo.onRequestGoawayViolation = (reason) => { violations.push(reason); };
+
+    const a = session.subscribe(ns('live'), nm('vid'));
+    const handle = await topo.openRequest(transport, reqMessage(a), () => {}, { holdOnGoaway: true });
+    transport.bidi[0]!.push(okBytes(7n));
+    await handle.response;
+    transport.bidi[0]!.push(codec18.encode({ type: 'GOAWAY', newSessionUri: 'https://b.example/moq', timeout: 0n } as ControlMessage));
+    await flush();
+
+    expect(goaway!.held).toBe(true);
+    expect(topo.hasRequestStream(handle.requestId)).toBe(true);
+    expect(streamError).toBeUndefined();
+
+    transport.bidi[0]!.push(codec18.encode({ type: 'GOAWAY', newSessionUri: '', timeout: 0n } as ControlMessage));
+    await flush();
+    expect(violations).toEqual(['second GOAWAY received on one request stream (§10.4)']);
+  });
+
+  it('with holdOnGoaway, a peer reset of the held stream ends the request as its GOAWAY said, not as a stream failure', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const transport = new TransportSim();
+    let streamError: Error | undefined;
+    const closed: string[] = [];
+    topo.onStreamError = (e) => { streamError = e; };
+    topo.onRequestGoaway = () => {};
+    topo.onRequestClosed = (_id, disposition) => { closed.push(disposition); };
+    const a = session.subscribe(ns('live'), nm('vid'));
+    const handle = await topo.openRequest(transport, reqMessage(a), () => {}, { holdOnGoaway: true });
+    transport.bidi[0]!.push(okBytes(7n));
+    await handle.response;
+    transport.bidi[0]!.push(codec18.encode({ type: 'GOAWAY', newSessionUri: '', timeout: 100n } as ControlMessage));
+    await flush();
+    transport.bidi[0]!.resetReadable('GOING_AWAY');
+    await flush();
+    expect(streamError).toBeUndefined();
+    expect(closed).toEqual(['goaway']);
+    expect(topo.hasRequestStream(handle.requestId)).toBe(false);
+  });
+
+  it('with holdOnGoaway, the owner closes a held request stream', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const transport = new TransportSim();
+    topo.onRequestGoaway = () => {};
+    const a = session.subscribe(ns('live'), nm('vid'));
+    const handle = await topo.openRequest(transport, reqMessage(a), () => {}, { holdOnGoaway: true });
+    transport.bidi[0]!.push(okBytes(7n));
+    await handle.response;
+    transport.bidi[0]!.push(codec18.encode({ type: 'GOAWAY', newSessionUri: '', timeout: 0n } as ControlMessage));
+    await flush();
+    expect(topo.hasRequestStream(handle.requestId)).toBe(true);
+    await topo.cancelRequest(handle.requestId);
+    expect(topo.hasRequestStream(handle.requestId)).toBe(false);
+  });
+
+  it('with holdOnGoaway, a GOAWAY before the first response still tears the request down', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const transport = new TransportSim();
+    let goaway: RequestGoawayError | undefined;
+    topo.onRequestGoaway = (e) => { goaway = e; };
+    const a = session.subscribe(ns('live'), nm('vid'));
+    const handle = await topo.openRequest(transport, reqMessage(a), () => {}, { holdOnGoaway: true });
+    handle.response.catch(() => {});
+    transport.bidi[0]!.push(codec18.encode({ type: 'GOAWAY', newSessionUri: '', timeout: 0n } as ControlMessage));
+    await flush();
+    expect(goaway!.held).toBe(false);
+    await expect(handle.response).rejects.toBeInstanceOf(RequestGoawayError);
+    expect(topo.hasRequestStream(handle.requestId)).toBe(false);
+  });
+
   it('a GOAWAY on one REQUEST stream leaves an unrelated request stream free to match its own response', async () => {
     const session = established();
     const topo = createUniPairTopology(session);
@@ -1133,5 +1337,248 @@ describe('UniPairTopology — draft-18 GOAWAY (§10.4)', () => {
     session.handleControlMessage(rB, { requestId: hB.requestId });
     expect(session.getSubscription(b.requestId)?.trackAlias).toBe(20n);
     expect(streamError).toBeUndefined();
+  });
+});
+
+describe('UniPairTopology — waiting for bidi stream credit', () => {
+  const noCredit = (): Error => new DOMException('Failed to create bidirectional stream.', 'NetworkError');
+
+  it('tells a missing-credit rejection apart from other failures', () => {
+    expect(isStreamCreditError(noCredit())).toBe(true);
+    expect(isStreamCreditError(new DOMException('no stream available', 'QuotaExceededError'))).toBe(true);
+    expect(isStreamCreditError(new DOMException('closed', 'InvalidStateError'))).toBe(false);
+    expect(isStreamCreditError(new Error('boom'))).toBe(false);
+    expect(isStreamCreditError(undefined)).toBe(false);
+  });
+
+  it('a request cancelled while its first open is in flight is torn down unsent', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const a = session.subscribe(ns('a'), nm('1'));
+    const stream = new SimStream();
+    let deliver!: (s: SimStream) => void;
+    const transport = {
+      createBidirectionalStream: () => new Promise<SimStream>((resolve) => { deliver = resolve; }),
+    } as unknown as WebTransportLike;
+
+    const opening = topo.openRequest(transport, reqMessage(a), () => {});
+    await flush();
+    await topo.cancelRequest(a.requestId);
+    deliver(stream);
+    await expect(opening).rejects.toBeInstanceOf(RequestCancelledError);
+    await flush();
+    expect(stream.written).toEqual([]);
+    expect(stream.writeAborted).toBe(true);
+    expect(stream.readCancelled).toBe(true);
+    expect(topo.hasRequestStream(a.requestId)).toBe(false);
+  });
+
+  it('a cancel that comes after the stream arrives but before the request is sent is not lost', async () => {
+    // Cancel 0 or 1 microtask turns after the transport gives the stream: in
+    // flight, then in the gap before the request's context is registered.
+    for (const turns of [0, 1]) {
+      const session = established();
+      const topo = createUniPairTopology(session);
+      const a = session.subscribe(ns('a'), nm('1'));
+      const stream = new SimStream();
+      let deliver!: (s: SimStream) => void;
+      const transport = {
+        createBidirectionalStream: () => new Promise<SimStream>((resolve) => { deliver = resolve; }),
+      } as unknown as WebTransportLike;
+
+      const opening = topo.openRequest(transport, reqMessage(a), () => {});
+      await flush();
+      deliver(stream);
+      for (let i = 0; i < turns; i++) await Promise.resolve();
+      void topo.cancelRequest(a.requestId);
+      await expect(opening, `cancel after ${turns} turns`).rejects.toBeInstanceOf(RequestCancelledError);
+      await flush();
+      expect(stream.written).toEqual([]);
+      expect(stream.writeAborted).toBe(true);
+      expect(topo.hasRequestStream(a.requestId)).toBe(false);
+    }
+  });
+
+  it('a cancel stops an open whose attempt never settles, and the next waiter goes on', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const sim = new TransportSim();
+    let calls = 0;
+    const transport = {
+      createBidirectionalStream: () => {
+        calls++;
+        if (calls === 1) return Promise.reject(noCredit());
+        if (calls === 2) return new Promise(() => {}); // the retry hangs
+        return Promise.resolve(sim.createBidirectionalStream());
+      },
+    } as unknown as WebTransportLike;
+
+    const a = session.subscribe(ns('a'), nm('1'));
+    const b = session.subscribe(ns('b'), nm('1'));
+    const openA = topo.openRequest(transport, reqMessage(a), () => {});
+    await vi.waitFor(() => expect(calls).toBe(2));
+    const openB = topo.openRequest(transport, reqMessage(b), () => {});
+    await flush();
+    expect(calls).toBe(2); // B waits behind A
+
+    await topo.cancelRequest(a.requestId);
+    await expect(openA).rejects.toBeInstanceOf(RequestCancelledError);
+    await expect(openB).resolves.toMatchObject({ requestId: b.requestId });
+    expect(sim.bidi).toHaveLength(1);
+  });
+
+  /** A topology on an established session whose GOAWAY goes to the session, as the adapter does. */
+  async function withControlStream(): Promise<{ session: Session; topo: ReturnType<typeof createUniPairTopology>; ctrl: SimStream }> {
+    const session = new Session(EndpointRole.CLIENT, 18);
+    const topo = createUniPairTopology(session);
+    topo.onControlMessage = (m) => { session.handleControlMessage(m as ControlMessage); };
+    const control = new TransportSim();
+    const ctrl = control.openIncomingUni();
+    ctrl.push(setupBytes());
+    await topo.establish(control);
+    return { session, topo, ctrl };
+  }
+  const goaway = (fields: Record<string, unknown>): Uint8Array =>
+    codec18.encode({ type: 'GOAWAY', newSessionUri: 'https://r.example', timeout: 0n, ...fields } as ControlMessage);
+
+  it('a GOAWAY stops every open that waits for credit, and no request opens after it', async () => {
+    const { session, topo, ctrl } = await withControlStream();
+    let attempts = 0;
+    const transport = {
+      createBidirectionalStream: async () => { attempts++; throw noCredit(); },
+    } as unknown as WebTransportLike;
+
+    const a = topo.openRequest(transport, reqMessage(session.subscribe(ns('a'), nm('1'))), () => {});
+    const b = topo.openRequest(transport, reqMessage(session.subscribe(ns('b'), nm('1'))), () => {});
+    const lateMessage = reqMessage(session.subscribe(ns('c'), nm('1'))); // made before the GOAWAY, opened after
+    await vi.waitFor(() => expect(attempts).toBeGreaterThanOrEqual(2));
+    ctrl.push(goaway({ requestId: 0n }));
+    await expect(a).rejects.toBeInstanceOf(SessionDrainingError);
+    await expect(b).rejects.toMatchObject({ name: 'SessionDrainingError', newUri: 'https://r.example' });
+    const settled = attempts;
+    const late = topo.openRequest(transport, lateMessage, () => {}).catch((err: unknown) => err);
+    expect(await late).toBeInstanceOf(SessionDrainingError);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(attempts).toBe(settled); // nothing tried after the GOAWAY
+  });
+
+  it('a GOAWAY the session rejects does not stop waiting opens with its URI', async () => {
+    const { session, topo, ctrl } = await withControlStream();
+    const transport = {
+      createBidirectionalStream: async () => { throw noCredit(); },
+    } as unknown as WebTransportLike;
+    const opening = topo.openRequest(transport, reqMessage(session.subscribe(ns('a'), nm('1'))), () => {})
+      .catch((err: unknown) => err);
+    await flush();
+    ctrl.push(goaway({ requestId: 1n })); // wrong parity for a client: rejected (§10.4)
+    await flush();
+    expect(session.state).not.toBe(SessionState.DRAINING);
+    topo.shutdown();
+    const err = await opening;
+    expect(err).not.toBeInstanceOf(SessionDrainingError);
+    expect(String((err as Error).message)).not.toContain('r.example');
+  });
+
+  it('a transport that closes the session inside createBidirectionalStream() fails the request', async () => {
+    for (const outcome of ['reject', 'resolve'] as const) {
+      const session = established();
+      const topo = createUniPairTopology(session);
+      const stream = new SimStream();
+      const transport = {
+        createBidirectionalStream: () => {
+          topo.shutdown();
+          return outcome === 'reject' ? Promise.reject(noCredit()) : Promise.resolve(stream);
+        },
+      } as unknown as WebTransportLike;
+      const opening = topo.openRequest(transport, reqMessage(session.subscribe(ns('a'), nm('1'))), () => {});
+      await expect(opening, outcome).rejects.toThrow(/session termination/);
+      await flush();
+      expect(stream.written).toEqual([]);
+    }
+  });
+
+  it(`a request that waits ${CREDIT_WAIT_MAX_MS} ms for credit fails and is not sent`, async () => {
+    vi.useFakeTimers();
+    try {
+      const session = established();
+      const topo = createUniPairTopology(session);
+      const transport = {
+        createBidirectionalStream: async () => { throw noCredit(); },
+      } as unknown as WebTransportLike;
+      const outcome = topo.openRequest(transport, reqMessage(session.subscribe(ns('a'), nm('1'))), () => {})
+        .then(() => 'sent', (err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(CREDIT_WAIT_MAX_MS - 100);
+      expect(await Promise.race([outcome, Promise.resolve('waiting')])).toBe('waiting');
+      await vi.advanceTimersByTimeAsync(200);
+      const err = await outcome;
+      expect(err).toBeInstanceOf(StreamCreditUnavailableError);
+      expect(err).toMatchObject({ reason: 'timeout' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it(`request number ${CREDIT_WAITERS_MAX + 1} to wait for credit fails at once`, async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const transport = {
+      createBidirectionalStream: async () => { throw noCredit(); },
+    } as unknown as WebTransportLike;
+    const base = reqMessage(session.subscribe(ns('a'), nm('1')));
+    const open = (id: number) => topo.openRequest(transport, { ...base, requestId: BigInt(id) } as ControlMessage, () => {});
+
+    const waiting = Array.from({ length: CREDIT_WAITERS_MAX }, (_, i) => open(i * 2).catch((err: unknown) => err));
+    await flush();
+    await expect(open(CREDIT_WAITERS_MAX * 2)).rejects.toMatchObject({
+      name: 'StreamCreditUnavailableError',
+      reason: 'queue-full',
+    });
+    topo.shutdown();
+    for (const err of await Promise.all(waiting)) expect(err).toBeInstanceOf(Error);
+  });
+
+  it('a SUBSCRIBE_NAMESPACE waits for credit, and closing it while it waits sends nothing', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const sim = new TransportSim();
+    let credit = 0;
+    let attempts = 0;
+    const transport = {
+      createBidirectionalStream: async () => {
+        attempts++;
+        if (credit <= 0) throw noCredit();
+        credit--;
+        return sim.createBidirectionalStream();
+      },
+    } as unknown as WebTransportLike;
+
+    const first = session.subscribeNamespace([new Uint8Array([1])]);
+    const second = session.subscribeNamespace([new Uint8Array([2])]);
+    const p1 = topo.openContinuingRequest(transport, nsRequestMessage(first), () => {});
+    const p2 = topo.openContinuingRequest(transport, nsRequestMessage(second), () => {});
+    await vi.waitFor(() => expect(attempts).toBeGreaterThanOrEqual(2));
+
+    await topo.closeContinuingRequest(first.requestId);
+    await expect(p1).rejects.toBeInstanceOf(RequestCancelledError);
+    credit = 1;
+    await expect(p2).resolves.toMatchObject({ requestId: second.requestId });
+    expect(sim.bidi).toHaveLength(1);
+    expect(sim.bidi[0]!.written.length).toBeGreaterThan(0);
+  });
+
+  it('shutdown stops every waiter', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    let attempts = 0;
+    const transport = {
+      createBidirectionalStream: async () => { attempts++; throw noCredit(); },
+    } as unknown as WebTransportLike;
+    const opening = topo.openRequest(transport, reqMessage(session.subscribe(ns('a'), nm('1'))), () => {});
+    await vi.waitFor(() => expect(attempts).toBeGreaterThanOrEqual(2));
+    topo.shutdown();
+    await expect(opening).rejects.toThrow(/session termination/);
+    const settled = attempts;
+    await new Promise((r) => setTimeout(r, 150));
+    expect(attempts).toBe(settled); // no retry after shutdown
   });
 });
