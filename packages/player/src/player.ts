@@ -1009,7 +1009,10 @@ export class MoqtPlayer {
   /** The session that sent GOAWAY: it plays on until its replacement takes over, and takes no new requests. */
   private drainingConn: MoqtConnection | null = null;
   /** What request GOAWAYs naming another relay moved there; re-issued on this session if that move fails. */
-  private leaving: { readonly conn: MoqtConnection; readonly uri: string; readonly media: Set<string>; catalog: boolean } | null = null;
+  private leaving: {
+    readonly conn: MoqtConnection; readonly uri: string;
+    readonly media: Map<string, 'video' | 'audio'>; readonly catalog: boolean;
+  } | null = null;
   /** The next try at leaving the draining session, after a failed one. */
   private goawayRetry: ReturnType<typeof setTimeout> | null = null;
   /** The draining session's media, until the replacement delivers the same tracks. */
@@ -9969,14 +9972,15 @@ export class MoqtPlayer {
       newSessionUri,
       ...(trackName !== undefined ? { trackName } : {}),
     });
-    const media = sub && (sub.mediaType === 'video' || sub.mediaType === 'audio') ? sub.trackName : undefined;
+    const media = sub && (sub.mediaType === 'video' || sub.mediaType === 'audio')
+      ? { name: sub.trackName, type: sub.mediaType } : undefined;
     const catalog = isCatalogSubscribe || isBootstrapFetch;
     if ((media === undefined && !catalog) || !this.sessionStaysUp(conn)) return;
     const uri = webTransportUri(newSessionUri);
     const moving = this.leaving;
     if (uri && moving?.conn === conn && sameUrl(moving.uri, uri)) {
-      if (media !== undefined) moving.media.add(media);
-      if (catalog) moving.catalog = true;
+      if (media !== undefined) moving.media.set(media.name, media.type);
+      this.leaving = { ...moving, catalog: moving.catalog || catalog };
       return;
     }
     const current = this.connUrls.get(conn) ?? this.movedToUrl ?? this.config.url;
@@ -9992,7 +9996,11 @@ export class MoqtPlayer {
       this.reissueHere(media, catalog, conn);
       return;
     }
-    this.leaving = { conn, uri, media: new Set(media === undefined ? [] : [media]), catalog };
+    // A move elsewhere from the same session keeps what the earlier one moved.
+    const earlier = moving?.conn === conn ? moving : null;
+    const moved = new Map(earlier?.media);
+    if (media !== undefined) moved.set(media.name, media.type);
+    this.leaving = { conn, uri, media: moved, catalog: catalog || (earlier?.catalog ?? false) };
     this.log.info('GOAWAY on a request names %s: moving there', uri);
     if (!this.currentMigration) this.startGoawayMigration(uri);
     else this.pendingGoaway ??= { uri, sourceConnection: conn };
@@ -10020,9 +10028,16 @@ export class MoqtPlayer {
   }
 
   /** Re-issue a migrated media track and/or the catalog on `conn`. */
-  private reissueHere(media: string | undefined, catalog: boolean, conn: MoqtConnection): void {
-    // After the old request's teardown, which follows this notice.
-    if (media !== undefined) setTimeout(() => this.scheduleResubscribe(media, 'publish_done', { trigger: 'going_away' }), 0);
+  private reissueHere(media: { name: string; type: 'video' | 'audio' } | undefined, catalog: boolean, conn: MoqtConnection): void {
+    if (media !== undefined) {
+      // Before the first catalog (knownTracks), its arrival resumes the track.
+      if (!this._catalogState) {
+        this.migratedMedia = { video: this.migratedMedia?.video, audio: this.migratedMedia?.audio, [media.type]: media.name };
+      } else {
+        // After the old request's teardown, which follows this notice.
+        setTimeout(() => this.scheduleResubscribe(media.name, 'publish_done', { trigger: 'going_away' }), 0);
+      }
+    }
     if (catalog) this.scheduleCatalogReissue(conn);
   }
 
@@ -10032,7 +10047,7 @@ export class MoqtPlayer {
     this.leaving = null;
     if (!left || !this.sessionStaysUp(left.conn)) return;
     this.log.info('Could not move to %s: re-issuing the moved requests here', left.uri);
-    for (const media of left.media) this.reissueHere(media, false, left.conn);
+    for (const [name, type] of left.media) this.reissueHere({ name, type }, false, left.conn);
     if (left.catalog) this.scheduleCatalogReissue(left.conn);
   }
 

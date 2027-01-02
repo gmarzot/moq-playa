@@ -314,6 +314,68 @@ describe.each([18, 22] as const)('draft-%i request-stream GOAWAY scope', (draft)
       } finally { vi.useRealTimers(); await h.destroy(); }
     });
 
+    it('moves to two different relays that both fail re-issue both tracks here', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      const fails: Array<(err: Error) => void> = [];
+      vi.spyOn(MoqtPlayer.prototype as unknown as { migrateToUrl: (c: unknown, url: string) => Promise<void> }, 'migrateToUrl')
+        .mockImplementation(() => new Promise<void>((_resolve, reject) => { fails.push(reject); }));
+      const h = await boot(draft, { createConnection: () => ({}) as unknown as MoqtConnection });
+      try {
+        await h.goaway(h.videoReq, 'https://b.example/moq');
+        await h.goaway(h.audioReq, 'https://c.example/moq');
+        expect(fails).toHaveLength(2);
+        fails[0]!(new Error('unreachable'));
+        await vi.waitFor(() => expect(h.subscribes.filter((n) => n === 'vide_1')).toHaveLength(2));
+        await vi.waitFor(() => expect(h.subscribes.filter((n) => n === 'soun_2')).toHaveLength(2));
+        fails[1]!(new Error('unreachable'));
+        await new Promise((r) => setTimeout(r, 50));
+        await flush();
+        expect(h.subscribes.filter((n) => n === 'vide_1' || n === 'soun_2')).toHaveLength(4);
+      } finally { await h.destroy(); }
+    });
+
+    it('before the first catalog (knownTracks), a moved track is subscribed again once it arrives', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      const { client, server } = await connectedPair(draft);
+      const ids = new Map<string, bigint>();
+      const subscribes: string[] = [];
+      server.onSubscribe = (id, _namespace, name) => { ids.set(td.decode(name), id); subscribes.push(td.decode(name)); };
+      const player = new MoqtPlayer({
+        url: 'https://unused.example/moq', namespace: 'live/test', connection: client as unknown as MoqtConnection,
+        createTransport: async () => ({}) as never, draftVersion: draft, catalogBootstrap: 'subscribe',
+        knownTracks: {
+          video: { name: 'vide_1', codec: 'avc1.640029', width: 1920, height: 1080 },
+          audio: { name: 'soun_2', codec: 'opus', samplerate: 48000, channels: 2 },
+        },
+        createMediaSource: () => ({
+          initialize: vi.fn(), appendChunk: vi.fn(), endOfStream: vi.fn(), reset: vi.fn(),
+          mediaElement: null, destroy: vi.fn(), onFirstFrame: null, onError: null, onStall: null,
+        }),
+        createCmafAssembler: () => ({ push: vi.fn(), getEpoch: () => null, reset: vi.fn(), destroy: vi.fn() }),
+      });
+      try {
+        await player.load();
+        await vi.waitFor(() => expect(ids.get('vide_1')).toBeDefined());
+        await vi.waitFor(() => expect(ids.get('soun_2')).toBeDefined());
+        const videoReq = ids.get('vide_1')!;
+        await server.acceptSubscribe(videoReq, 201n);
+        await server.acceptSubscribe(ids.get('soun_2')!, 202n);
+        await flush();
+        await requestStream(server, videoReq).writeMessage({ type: 'GOAWAY', newSessionUri: '', timeout: 0n });
+        await flush();
+        await new Promise((r) => setTimeout(r, 50));
+        expect(subscribes.filter((n) => n === 'vide_1')).toHaveLength(1);
+
+        await server.acceptSubscribe(ids.get('catalog')!, 100n);
+        const stream = await server.openSubgroup(100n, 1n, 0n, { publisherPriority: 128 });
+        await server.sendObject(stream, 0n, new TextEncoder().encode(JSON.stringify(CATALOG)));
+        await server.closeSubgroup(stream);
+        await flush();
+        await vi.waitFor(() => expect(subscribes.filter((n) => n === 'vide_1')).toHaveLength(2));
+        expect(subscribes.filter((n) => n === 'soun_2')).toHaveLength(1);
+      } finally { await player.destroy(); await client.close(); await server.close(); }
+    });
+
     it('with a URI naming another relay, the player moves there, and re-issues here if it cannot', async () => {
       vi.spyOn(Math, 'random').mockReturnValue(0);
       let fail!: (err: Error) => void;
