@@ -373,10 +373,11 @@ export interface RequestOwnershipOptions {
  *   before any request allocation or wire emission.
  */
 /**
- * Draft 18 and later: keep the subscription's request stream open when a GOAWAY
- * arrives on it after SUBSCRIBE_OK, so it delivers until the application has
- * re-issued it elsewhere and unsubscribes (§9.2: re-issue, then close the old
- * stream). Without it the stream is torn down as the GOAWAY arrives.
+ * Draft 18 and later: keep a request's stream open when a GOAWAY arrives on it
+ * after it was accepted (a subscription, or a namespace publication), so it
+ * serves until the application has re-issued it and closes it (§9.2: re-issue,
+ * then close the old stream). Without it the stream is torn down as the GOAWAY
+ * arrives.
  */
 export interface HoldOnGoawayOptions {
   holdOnGoaway?: boolean;
@@ -4654,14 +4655,17 @@ export class MoqtConnection {
    * @returns The request ID for this namespace publication
    * @see draft-ietf-moq-transport-16 §6.2, draft-ietf-moq-transport-18 §10.15
    */
-  async publishNamespace(namespace: Uint8Array[], options?: AuthorizationOptions): Promise<bigint> {
+  async publishNamespace(namespace: Uint8Array[], options?: AuthorizationOptions & HoldOnGoawayOptions): Promise<bigint> {
+    const { holdOnGoaway, ...rest } = options ?? {};
+    let authOptions: AuthorizationOptions | undefined = options ? rest : undefined;
     if (this.authorization) {
       namespace = namespace.map(field => Uint8Array.from(field));
-      options = await this.authorize({ operation: 'PUBLISH_NAMESPACE', namespace }, options);
+      authOptions = await this.authorize({ operation: 'PUBLISH_NAMESPACE', namespace }, authOptions);
     }
-    const { requestId, actions } = this.session.publishNamespace(namespace, options);
+    const { requestId, actions } = this.session.publishNamespace(namespace, authOptions);
     if (isRequestStreamDraft(this.session.draftVersion)) {
       const msg = (actions.find((a) => a.type === 'send_control') as SendControlAction).message;
+      if (holdOnGoaway) this.holdOnGoawayRequests.add(requestId);
       await this.openD18Request(requestId, msg);
       return requestId;
     }

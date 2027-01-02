@@ -32,7 +32,7 @@ import {
   broadcasterRequest,
 } from './analytics.js';
 import type { AnalyticsOptions, BroadcastSample, SessionEnd } from './analytics.js';
-import type { SendStreamTotals } from '@openmoq/webtransport';
+import type { GoawayNotice, SendStreamTotals } from '@openmoq/webtransport';
 import type { BroadcastCatalogParams } from './catalog-publisher.js';
 import type { MediaPublisher, MediaPublisherOptions } from './media-publisher.js';
 import { UploadBitrate } from './upload-bitrate.js';
@@ -707,6 +707,10 @@ let currentSession: BroadcastSession | null = null;
 let nsRequestId: string | null = null;
 /** Set while a namespace is published: try again after a refusal that allows it. */
 let retryRefusedNamespace: ((delayMs: number, why: string) => void) | null = null;
+/** Set while a namespace is published: the relay sent a GOAWAY on its PUBLISH_NAMESPACE. */
+let namespaceGoaway: ((notice: GoawayNotice, from: MoqtConnection) => void) | null = null;
+/** The announcement a re-announce replaces, withdrawn once the new one is accepted. */
+let withdrawReplaced: (() => void) | null = null;
 let nsBadgeState: { tone: BadgeTone; detail: string } = { tone: 'idle', detail: 'PUBLISH_NAMESPACE not sent' };
 /** The MoQT session itself: SETUP, established, or closed. */
 let setupBadgeState: { tone: BadgeTone; detail: string } = { tone: 'idle', detail: 'No session' };
@@ -1786,7 +1790,11 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       // Set before SETUP: a relay that sends new sessions on sends GOAWAY right after it.
       conn.onGoawayNotice = (notice) => {
         goawayCount++;
-        if (ctx.cancelled || notice.scope !== 'session' || connection !== conn) return;
+        if (ctx.cancelled || connection !== conn) return;
+        if (notice.scope === 'request') {
+          if (nsRequestId !== null && String(notice.requestId) === nsRequestId) namespaceGoaway?.(notice, conn);
+          return;
+        }
         if (settling) pendingGoaway = { uri: notice.newSessionUri, conn };
         else followGoaway(notice.newSessionUri, conn, 1);
       };
@@ -1807,6 +1815,9 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         if (msg.type === 'REQUEST_OK' || msg.type === 'PUBLISH_NAMESPACE_OK') {
           requests.responded('publish-namespace', BigInt(rid as bigint));
           nsBadgeState = { tone: 'ok', detail: `PUBLISH_NAMESPACE reqId=${nsRequestId} · ${msg.type}` };
+          const withdraw = withdrawReplaced;
+          withdrawReplaced = null;
+          withdraw?.();
         } else if (msg.type === 'REQUEST_ERROR' || msg.type === 'PUBLISH_NAMESPACE_ERROR') {
           requests.responded('publish-namespace', BigInt(rid as bigint), BigInt((msg as { errorCode?: bigint | number }).errorCode ?? 0));
           const why = (msg as { errorReason?: string; reasonPhrase?: string }).errorReason
@@ -2170,7 +2181,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         return;
       }
       const tally = sessionRequests;
-      const nsRid = await nsConn.publishNamespace(nsBytes);
+      // Held on a GOAWAY: it serves until the namespace is announced again.
+      const nsRid = await nsConn.publishNamespace(nsBytes, { holdOnGoaway: true });
       tally?.sent('publish-namespace', BigInt(nsRid));
       announcedOn = nsConn;
       let liveNsRid = nsRid;
@@ -2197,6 +2209,34 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         }, delayMs);
       };
       retryRefusedNamespace = retryHere;
+      // §9.2: announce again at the relay the GOAWAY names (the broadcast moves
+      // there), or here; a held announcement is withdrawn once the new one is in.
+      const onGoaway = (notice: GoawayNotice, from: MoqtConnection): void => {
+        const target = notice.newSessionUri ? webTransportUri(notice.newSessionUri) : '';
+        if (target && target !== webTransportUri(resolvedRelayUrl) && invalidGoawayUriReason(target) === null) {
+          log(`GOAWAY on PUBLISH_NAMESPACE names ${target}: moving the broadcast there`);
+          if (settling) pendingGoaway = { uri: notice.newSessionUri, conn: from };
+          else followGoaway(notice.newSessionUri, from, 1);
+          return;
+        }
+        const replaced = liveNsRid;
+        log('GOAWAY on PUBLISH_NAMESPACE: announcing it again here');
+        void nsConn.publishNamespace(nsBytes, { holdOnGoaway: true }).then((rid) => {
+          tally?.sent('publish-namespace', BigInt(rid));
+          if (nsRetired) {
+            void nsConn.publishNamespaceDone(rid).then(() => { tally?.cancelled('outgoing', BigInt(rid)); }).catch(() => {});
+            return;
+          }
+          liveNsRid = rid;
+          nsRequestId = String(rid);
+          if (notice.scope === 'request' && notice.held === true) {
+            withdrawReplaced = () => {
+              void nsConn.publishNamespaceDone(replaced).then(() => { tally?.cancelled('outgoing', BigInt(replaced)); }).catch(() => {});
+            };
+          }
+        }).catch((err: unknown) => log(`PUBLISH_NAMESPACE after GOAWAY: ${(err as Error)?.message ?? err}`));
+      };
+      namespaceGoaway = onGoaway;
       // Disposed before the session (LIFO): Stop and reconnect end each
       // subscription with PUBLISH_DONE, then withdraw the namespace, so the
       // relay drops its state through the protocol instead of holding it for a
@@ -2204,6 +2244,8 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       ctx.adopt(nsRid, async () => {
         nsRetired = true;
         if (retryRefusedNamespace === retryHere) retryRefusedNamespace = null;
+        if (namespaceGoaway === onGoaway) namespaceGoaway = null;
+        withdrawReplaced = null;
         if (nsRetryTimer !== null) clearTimeout(nsRetryTimer);
         await session.endSubscriptions();
         await Promise.race([
