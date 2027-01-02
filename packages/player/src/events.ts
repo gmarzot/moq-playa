@@ -330,12 +330,13 @@ export type PlayerRecoveryAction =
   }
   | {
     /**
-     * A replacement subscription was started after PUBLISH_DONE.
+     * A replacement subscription was started after PUBLISH_DONE, or after a
+     * GOAWAY on the subscription's request stream (`going_away`).
      * @see draft-ietf-moq-transport-16 §13.4.3 (TOO_FAR_BEHIND)
      * @see draft-ietf-moq-transport-18 §15.10.3 (renumbered)
      */
     readonly type: 'track_resubscribe';
-    readonly trigger: 'too_far_behind' | 'internal_error' | 'excessive_load' | 'update_failed' | 'expired';
+    readonly trigger: 'too_far_behind' | 'internal_error' | 'excessive_load' | 'update_failed' | 'expired' | 'going_away';
     /** The publisher's Error Reason, when it gave one. */
     readonly reason?: string;
     readonly trackName: string;

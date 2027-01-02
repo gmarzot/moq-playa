@@ -3,11 +3,10 @@
  *
  * The catalog's retrieval owns an inactivity timer and a legacy-resubscribe
  * fallback. Left running after its request is migrated away, it reissues the
- * catalog SUBSCRIBE on the OLD session — which is neither the migration the peer
+ * catalog SUBSCRIBE on the OLD session — which is not the migration the peer
  * asked for (draft-18 §10.4 and draft-22 §9.2 point the client at the supplied
- * URI, and require it when provided) nor the no-automatic-reissue policy this
- * path promises. The parsed catalog is kept; only the dead route and its
- * machinery go.
+ * URI, and require it when provided). The parsed catalog is kept; only the dead
+ * route and its machinery go.
  *
  * Also covers the ownership race: a peer that sends GOAWAY straight from its
  * TRACK_STATUS handler can be answered before the caller's `await` continuation

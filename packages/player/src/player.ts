@@ -21,7 +21,7 @@
  */
 
 import type { ControlMessage, Parameters, DraftVersion } from '@openmoq/transport';
-import { varint, PublishDoneCode, PublishDoneCode18, RequestError, RequestError18, StreamResetCode18 } from '@openmoq/transport';
+import { varint, PublishDoneCode, PublishDoneCode18, RequestError, RequestError18, SessionState, StreamResetCode18 } from '@openmoq/transport';
 import { CatalogBootstrap } from './catalog-bootstrap.js';
 import type { CatalogObjectEvent, PublishDoneReason } from './catalog-bootstrap.js';
 import type { BootstrapPhase } from './catalog-bootstrap.js';
@@ -1008,6 +1008,11 @@ export class MoqtPlayer {
   private recoveryAttempted = false;
   /** The session that sent GOAWAY: it plays on until its replacement takes over, and takes no new requests. */
   private drainingConn: MoqtConnection | null = null;
+  /** What request GOAWAYs naming another relay moved there; re-issued on this session if that move fails. */
+  private leaving: {
+    readonly conn: MoqtConnection; readonly uri: string;
+    readonly media: Map<string, 'video' | 'audio'>; readonly catalog: boolean;
+  } | null = null;
   /** The next try at leaving the draining session, after a failed one. */
   private goawayRetry: ReturnType<typeof setTimeout> | null = null;
   /** The draining session's media, until the replacement delivers the same tracks. */
@@ -5620,7 +5625,9 @@ export class MoqtPlayer {
   private startBridge(): void {
     const conn = this.connection;
     const manager = this.subscriptionManager;
-    if (!conn || !manager || conn !== this.drainingConn || this.stateMachine.state !== PlayerState.PLAYING) return;
+    const leaving = conn !== null && conn === this.leaving?.conn;
+    this.leaving = null;
+    if (!conn || !manager || (conn !== this.drainingConn && !leaving) || this.stateMachine.state !== PlayerState.PLAYING) return;
     const tracks = new Map<bigint, BridgedTrack>();
     for (const mediaType of ['video', 'audio'] as const) {
       const trackName = this.activeTrackName(mediaType);
@@ -5748,6 +5755,7 @@ export class MoqtPlayer {
       ? this.sessionDraftHint(source) : undefined;
     const newConnection = this.config.createConnection();
     this.migrateToUrl(newConnection, uri, hint).catch((err) => {
+      if (source !== null && source === this.leaving?.conn) this.reissueLeft();
       this.retryGoawayMigration(uri, attempt + 1, source);
       const cause = err instanceof Error ? err.message : String(err);
       if (attempt === 1) {
@@ -9766,7 +9774,7 @@ export class MoqtPlayer {
    * Session scope establishes a replacement session when connection factories
    * are configured — our own policy, built on a behavior the drafts say an
    * endpoint MAY implement (16 §8.4.1, 18 §9.4.1, 22 §7.4.1), not on a MUST.
-   * Request scope re-issues nothing; that remains application policy.
+   * Request scope re-issues that request: see {@link handleRequestGoaway}.
    */
   private handleGoawayNotice(notice: GoawayNotice, conn: MoqtConnection): void {
     this.factsFor(conn).goaways++;
@@ -9878,7 +9886,8 @@ export class MoqtPlayer {
   }
 
   /**
-   * Request-stream GOAWAY: retire ONLY the addressed request and report it.
+   * Request-stream GOAWAY: retire ONLY the addressed request, report it, and
+   * re-issue it if it is a media track or the catalog.
    *
    * No unrelated subscription is cancelled, the session is not drained, and
    * neither `session_goaway` nor `session_migrated` is emitted — a listener on
@@ -9886,13 +9895,19 @@ export class MoqtPlayer {
    * request migrating. The subscription's own bookkeeping is retired so no
    * apparently-active track is left behind.
    *
+   * With no URI, or one naming this relay, the request is re-issued on this
+   * session. A URI naming another relay moves the player there, as a session
+   * GOAWAY does, when connection factories are configured; if that relay cannot
+   * be reached, the request is re-issued here instead.
+   *
    * @see draft-ietf-moq-transport-18 §10.4
    * @see draft-ietf-moq-transport-22 §9.2, §6.6.1
    */
   private handleRequestGoaway(requestId: bigint, newSessionUri: string, conn: MoqtConnection): void {
-    const trackName = this.activeSubscriptions.get(requestId)?.trackName;
+    const sub = this.activeSubscriptions.get(requestId);
+    const trackName = sub?.trackName;
     this.log.info(
-      'GOAWAY on request %s (track=%s), uri=%s — re-issue is application policy',
+      'GOAWAY on request %s (track=%s), uri=%s',
       String(requestId), trackName ?? '(unknown)', newSessionUri || '(current session)',
     );
     // The adapter has already settled its own request state. Retire the
@@ -9957,6 +9972,83 @@ export class MoqtPlayer {
       newSessionUri,
       ...(trackName !== undefined ? { trackName } : {}),
     });
+    const media = sub && (sub.mediaType === 'video' || sub.mediaType === 'audio')
+      ? { name: sub.trackName, type: sub.mediaType } : undefined;
+    const catalog = isCatalogSubscribe || isBootstrapFetch;
+    if ((media === undefined && !catalog) || !this.sessionStaysUp(conn)) return;
+    const uri = webTransportUri(newSessionUri);
+    const moving = this.leaving;
+    if (uri && moving?.conn === conn && sameUrl(moving.uri, uri)) {
+      if (media !== undefined) moving.media.set(media.name, media.type);
+      this.leaving = { ...moving, catalog: moving.catalog || catalog };
+      return;
+    }
+    const current = this.connUrls.get(conn) ?? this.movedToUrl ?? this.config.url;
+    if (!uri || sameUrl(uri, current)) {
+      this.reissueHere(media, catalog, conn);
+      return;
+    }
+    // Elsewhere: the application owns the connections unless the player may make them.
+    if (!this.config.createConnection) return;
+    const invalid = invalidGoawayUriReason(uri);
+    if (invalid !== null) {
+      this.log.warn('GOAWAY on request %s names an unusable relay (%s): re-issuing here', String(requestId), invalid);
+      this.reissueHere(media, catalog, conn);
+      return;
+    }
+    // A move elsewhere from the same session keeps what the earlier one moved.
+    const earlier = moving?.conn === conn ? moving : null;
+    const moved = new Map(earlier?.media);
+    if (media !== undefined) moved.set(media.name, media.type);
+    this.leaving = { conn, uri, media: moved, catalog: catalog || (earlier?.catalog ?? false) };
+    this.log.info('GOAWAY on a request names %s: moving there', uri);
+    if (!this.currentMigration) this.startGoawayMigration(uri);
+    else this.pendingGoaway ??= { uri, sourceConnection: conn };
+  }
+
+  /** Whether `conn` is the live session and not draining. */
+  private sessionStaysUp(conn: MoqtConnection): boolean {
+    return conn === this.connection && conn !== this.drainingConn && conn.session.state === SessionState.ESTABLISHED;
+  }
+
+  /** Ask for the catalog again on `conn` after a request GOAWAY retired its retrieval. */
+  private scheduleCatalogReissue(conn: MoqtConnection): void {
+    const gen = this.bootstrapGeneration;
+    setTimeout(() => {
+      if (this._destroyed || this.isTerminalState() || gen !== this.bootstrapGeneration || !this.sessionStaysUp(conn)) return;
+      if (this.catalogReceived) {
+        this.beginCatalogRecovery(conn);
+        return;
+      }
+      this.subscribeCatalog(conn).catch((err: unknown) => {
+        this.log.warn('Catalog re-subscribe after a request GOAWAY failed: %s',
+          err instanceof Error ? err.message : String(err));
+      });
+    }, Math.random() * MoqtPlayer.RESUBSCRIBE_SPREAD_MS);
+  }
+
+  /** Re-issue a migrated media track and/or the catalog on `conn`. */
+  private reissueHere(media: { name: string; type: 'video' | 'audio' } | undefined, catalog: boolean, conn: MoqtConnection): void {
+    if (media !== undefined) {
+      // Before the first catalog (knownTracks), its arrival resumes the track.
+      if (!this._catalogState) {
+        this.migratedMedia = { video: this.migratedMedia?.video, audio: this.migratedMedia?.audio, [media.type]: media.name };
+      } else {
+        // After the old request's teardown, which follows this notice.
+        setTimeout(() => this.scheduleResubscribe(media.name, 'publish_done', { trigger: 'going_away' }), 0);
+      }
+    }
+    if (catalog) this.scheduleCatalogReissue(conn);
+  }
+
+  /** The move a request GOAWAY asked for failed: re-issue what it moved on the session still in use. */
+  private reissueLeft(): void {
+    const left = this.leaving;
+    this.leaving = null;
+    if (!left || !this.sessionStaysUp(left.conn)) return;
+    this.log.info('Could not move to %s: re-issuing the moved requests here', left.uri);
+    for (const [name, type] of left.media) this.reissueHere({ name, type }, false, left.conn);
+    if (left.catalog) this.scheduleCatalogReissue(left.conn);
   }
 
   /**
@@ -10036,8 +10128,11 @@ export class MoqtPlayer {
           [BigInt(PublishDoneCode.UPDATE_FAILED), 'update_failed'],
           [BigInt(PublishDoneCode.EXPIRED), 'expired'],
         ]).get(BigInt(statusCode));
+        // GOING_AWAY without a session GOAWAY ends only this subscription: subscribe again here.
+        const goingAway = BigInt(statusCode) === BigInt(d18Codes ? PublishDoneCode18.GOING_AWAY : PublishDoneCode.GOING_AWAY)
+          && this.sessionStaysUp(conn);
         // An unknown code counts as INTERNAL_ERROR (draft-22 §13).
-        const trigger = known
+        const trigger = known ?? (goingAway ? 'going_away' : undefined)
           ?? (this.normalizePublishDoneStatus(BigInt(statusCode)) === 'retriable' ? 'internal_error' : undefined);
         if (trigger) {
           this.onSubscriptionEnded(trackName, trigger, errorReason);
@@ -10277,7 +10372,9 @@ export class MoqtPlayer {
       },
       onCatalogPublishDone: (statusCode) => {
         if (this.catalogRequestId !== null) this.catalogEnded = { conn, requestId: this.catalogRequestId };
-        const reason = this.normalizePublishDoneStatus(statusCode);
+        const done = this.normalizePublishDoneStatus(statusCode);
+        // GOING_AWAY without a session GOAWAY: recover the catalog on this session.
+        const reason = done === 'going-away' && this.sessionStaysUp(conn) ? 'retriable' : done;
         if (reason === 'going-away') {
           // GOAWAY semantics: quarantine THIS connection's catalog delivery
           // immediately (not generation-gated — the old generation stays
